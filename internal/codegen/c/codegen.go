@@ -91,6 +91,12 @@ type gen struct {
 	// pendingMoves tracks owned pattern bindings that were copied out for a
 	// guard and must be taken (moved) once the guard succeeds.
 	pendingMoves []pendingMove
+	// subExpr counts the active value-position sub-writers (match/if/loop
+	// values built as one statement expression). Inside one, a hoisted
+	// temporary would be scoped to the expression while its destructor is
+	// registered on the enclosing frame, so receivers that must outlive a
+	// borrow stay bound inside the expression instead of being hoisted.
+	subExpr int
 	// lambdas maps each closure to its emission index, in source order.
 	lambdas map[*ast.LambdaExpr]int
 	// ret is the declared return type of the function being emitted, used to
@@ -1420,6 +1426,11 @@ func (g *gen) blockStmts(b *ast.Block, ret *types.Type) {
 		return
 	}
 	if ret != nil && ret.Kind != types.Unit {
+		// The implicit return leaves the function, so every open scope's
+		// destructors must run first — exactly like an explicit `return`
+		// does (emitReturn). The frames the caller then closes re-emit the
+		// same drops; the glue is idempotent, so that is a no-op.
+		g.emitDropsFrom(0)
 		g.w.line("return %s;", zeroValue(ret))
 	}
 }
@@ -1593,7 +1604,9 @@ func (g *gen) loopValue(x *ast.LoopExpr) string {
 	sub := &writer{indent: g.w.indent + 1}
 	save := g.w
 	g.w = sub
+	g.subExpr++
 	res := g.loopStmt(x)
+	g.subExpr--
 	g.w = save
 	if res == "" {
 		return "({ " + sub.b.String() + " 0; })"
@@ -2081,7 +2094,9 @@ func (g *gen) value(e ast.Expr) string {
 		sub := &writer{indent: g.w.indent + 1}
 		save := g.w
 		g.w = sub
+		g.subExpr++
 		g.jumpStmt(x)
+		g.subExpr--
 		g.w = save
 		return "({ " + sub.b.String() + " 0; })"
 
@@ -2397,7 +2412,9 @@ func (g *gen) ifValue(x *ast.IfExpr) string {
 		sub := &writer{indent: g.w.indent + 1}
 		save := g.w
 		g.w = sub
+		g.subExpr++
 		g.ifStmt(x)
+		g.subExpr--
 		g.w = save
 		return "({ " + sub.b.String() + " 0; })"
 	}
@@ -2442,6 +2459,7 @@ func (g *gen) blockValue(b *ast.Block) string {
 	sub := &writer{indent: g.w.indent + 1}
 	save := g.w
 	g.w = sub
+	g.subExpr++
 	g.pushScope()
 	g.openDropFrame()
 	for _, s := range b.Stmts {
@@ -2463,6 +2481,7 @@ func (g *gen) blockValue(b *ast.Block) string {
 	g.closeDropFrame()
 	g.popScope()
 	sub.line("%s;", final)
+	g.subExpr--
 	g.w = save
 	return "({ " + sub.b.String() + " })"
 }
@@ -3074,9 +3093,19 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 			case rt == nil || rt.Kind == types.Unit || rt.Kind == types.Never:
 				core = "({ " + prologue + call + "; zx_drop_String(&" + t + "); (void)0; })"
 			case x.Name == "as_str" || x.Name == "as_bytes":
-				// The result borrows the temporary's buffer, so the buffer cannot be
-				// released until the enclosing statement finishes (M0 limitation).
-				core = "({ " + prologue + call + "; })"
+				// The result borrows the temporary's buffer, so the buffer must
+				// outlive the enclosing statement. In statement position the
+				// receiver is hoisted to a real local whose destructor is
+				// registered on the enclosing scope; inside a value-position
+				// statement expression (a match/if arm) the local could not
+				// outlive it, so the receiver stays bound inside the
+				// expression, as before.
+				if g.subExpr == 0 {
+					tm := g.materialize(x.Recv)
+					core = fn + "(&" + tm + rest + ")"
+				} else {
+					core = "({ " + prologue + call + "; })"
+				}
 			default:
 				r := g.tmpName()
 				core = "({ " + prologue + ctype(rt) + " " + r + " = " + call + "; zx_drop_String(&" + t + "); " + r + "; })"
@@ -3431,6 +3460,7 @@ func (g *gen) matchValue(x *ast.MatchExpr) string {
 	sub := &writer{indent: g.w.indent + 1}
 	save := g.w
 	g.w = sub
+	g.subExpr++
 	g.pushScope()
 	orig := g.info.TypeOf(x.Scrutinee)
 	st, scrut := g.matchScrutinee(orig, g.value(x.Scrutinee))
@@ -3459,6 +3489,7 @@ func (g *gen) matchValue(x *ast.MatchExpr) string {
 		sub.line("%s;", result)
 	}
 	g.popScope()
+	g.subExpr--
 	g.w = save
 	return "({ " + sub.b.String() + " })"
 }
