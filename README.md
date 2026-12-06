@@ -106,6 +106,11 @@ This repository contains the **initial design and specification** of Zexi: the v
 > itself and its captures when the last holder goes out of scope.
 > See [`docs/15-closures.md`](docs/15-closures.md).
 >
+> **Traits:** `trait Describe { fn describe(&self) -> str; }` plus
+> `impl Describe for Dog { ... }` gives static-dispatch method sets; a bound
+> `fn f<T: Describe>(x: T)` is checked when the generic is monomorphized. No
+> `dyn Trait` or associated types. See [`docs/22-traits.md`](docs/22-traits.md).
+>
 > **Self-extension:** adding a capability is a library change, not a compiler
 > change. `extern "C" fn sqrt(x: f64) -> f64;` with `#[link("m")]` calls a system
 > library, `c """ ... """` compiles C with the program (in the same translation
@@ -128,15 +133,33 @@ This repository contains the **initial design and specification** of Zexi: the v
 > threads, blocking `i64` channels, lock-free `i64` atomics, and a task pool
 > that spreads a function over a range across threads (`Thread::spawn`,
 > `Chan::new`, `Atomic::new`, `Pool::new().map(f, lo, hi)`; see
-> [`docs/11-concurrency.md`](docs/11-concurrency.md)).
+> [`docs/11-concurrency.md`](docs/11-concurrency.md)). Channels also have
+> `recv_timeout`/`send_timeout`, a two-channel `chan_select2`, and a typed
+> `tchan_*` family that moves owning values through an i64 handle, plus
+> refcounted `shared_*` handles for sharing an owned value with a worker. The
+> `sync` module adds typed `Mutex<T>` / `RwLock<T>` with guards that carry the
+> protected value (`use sync;`, see
+> [`docs/21-typed-sync.md`](docs/21-typed-sync.md)). Generic code can ask the
+> compiler for `sizeof::<T>()` / `align_of::<T>()`, and a generic body may name
+> its own type parameter (docs/12-generics.md §12.15). For non-blocking I/O,
+> the `async` module runs tasks on fibers: `await(fd)` suspends a task until a
+> descriptor is readable, so a waiting request costs a poll entry instead of a
+> thread (see [`docs/23-async.md`](docs/23-async.md)). Four more C-backed
+> packages fill gaps a bigger language would put in its core — `bufio`
+> (buffered lines, Go `bufio.Reader`), `process` (Go `os/exec`), `path` (Go
+> `path/filepath`), `time` (strftime formatting), `sort` (with Zexi comparator
+> closures), `log`, `flag`, `strings`, `csv`, `strconv`, `glob`, `url`,
+> `container::List` and a recursive `path::walk`; see
+> [`docs/24-c-backed-stdlib.md`](docs/24-c-backed-stdlib.md).
 >
-> Not yet implemented: traits (and trait bounds, so generic parameters are
-> unconstrained), `dyn Trait`, associated types, const generics, full module
+> Not yet implemented: `dyn Trait`, associated types, const generics, full module
 > **isolation** (qualified access, `as` aliases, and `pub` checks work, but the
 > merged program is still one flat namespace, so unqualified cross-module names
 > remain visible and ignore `pub`), `Box`,
-> `Send`/`Sync` value passing across threads (today only `i64` handles, arguments,
-> and return values cross a thread boundary), match ergonomics (`ref` bindings,
+> `Send`/`Sync` value passing across threads (only `i64` handles, arguments, and
+> return values cross a thread boundary directly; typed channels and refcounted
+> `shared_*` values move/borrow owned values through such a handle, with manual
+> lifetime discipline), match ergonomics (`ref` bindings,
 > so a payload cannot be read out of a borrowed enum), user-defined `Drop`,
 > borrow-lifetime analysis (bound `&`/`*` aliases are not yet tracked), nested
 > patterns, and tuple values. See `docs/05-roadmap.md`.
@@ -278,10 +301,13 @@ go run ./cmd/zexic run tests/easy.zx      # the easy way: no semicolons, f-strin
 go run ./cmd/zexic run examples/easy.zx   # same ideas, as a small standalone demo
 go run ./cmd/zexic run tests/sugar.zx     # break-with-value, Type::new(..), print/format sugar
 go run ./cmd/zexic run tests/pi.zx        # 30 digits of π: big-int + Machin's formula
+go run ./cmd/zexic run examples/project                      # a multi-file project: mod + folder package + facade
 go run ./cmd/zexic run examples/site                        # a pooled site: templates, folders, JSON API
-go run ./cmd/zexic run examples/http_app.zx                  # Go-style default mux: handle_get + listen
+go run ./cmd/zexic run examples/http_app.zx                  # LEAN HTTP server: handle_get + listen (port 8000)
+go run ./cmd/zexic run examples/http_full.zx -- 8080 4       # FULL HTTP server: notes app, JSON API, forms, workers
 go run ./cmd/zexic run examples/static_server.zx -- .         # one-call static server
 go run ./cmd/zexic run examples/local_tools.zx -- release-42  # local os + regex helpers
+go run ./cmd/zexic run examples/zxutils -- ls examples       # BusyBox-style ls, cat, grep, wc, head, tail, find, sort, uniq
 go run ./cmd/zexic run examples/math_tools.zx                 # roots, logs, angles, and geometry
 go run ./cmd/zexic run examples/regex.zx                      # POSIX-ERE matching
 # The low-level, explicit FFI example remains available too:
@@ -291,6 +317,18 @@ go run ./cmd/zexic run examples/hello.zx
 go run ./cmd/zexic emit --emit=c tests/tour.zx   # inspect the generated C
 go run ./cmd/zexic emit --emit=mir tests/tour.zx # inspect the control-flow IR
 ```
+
+Two high-level HTTP servers are offered as ready-to-run options. Both use the
+embedded `import http.server;` module, so they need no C file:
+
+| Option | File | What it is |
+| --- | --- | --- |
+| Lean | [`examples/http_app.zx`](examples/http_app.zx) | About 80 lines: a few routes, `{name}` parameters, and the default mux. Start here. |
+| Full | [`examples/http_full.zx`](examples/http_full.zx) | The lean server grown into a notes app: an HTML page with forms, a JSON API (list, search, create, read, PUT, PATCH, DELETE), API-key checks on writes, CORS preflight, middleware, static files, JSON file storage, and a worker pool. Its design notes are in the file header, and it serves [`examples/http_full_www`](examples/http_full_www) under `/static/`. |
+
+The full server reads `ZEXI_API_KEY` (default `dev-key`) and stores its data in
+`examples/http_full_data/notes.json`, which is git-ignored. Arguments are
+`[port] [workers] [max-requests]`.
 
 `hello.zx` links to a ~18 KB native ELF. The backend emits C and hands it to the
 system C compiler; see [`docs/06-backend-strategy.md`](docs/06-backend-strategy.md)
@@ -331,6 +369,11 @@ for why, its real costs, and the plan to replace it with a native backend.
 - [`docs/17-extending.md`](docs/17-extending.md) — adding a capability as a library, not a compiler change.
 - [`docs/18-one-translation-unit.md`](docs/18-one-translation-unit.md) — measured: one C file or many, and why.
 - [`docs/19-modules.md`](docs/19-modules.md) — `zexic add`: the C-library catalog, and how to write a package.
+- [`docs/20-projects-and-modules.md`](docs/20-projects-and-modules.md) — project layout, `mod`/`use`/`import`, visibility, folder packages, and spelling suggestions.
+- [`docs/21-typed-sync.md`](docs/21-typed-sync.md) — typed `Mutex<T>` / `RwLock<T>`, channel timeouts and `select`, typed/shared channels, and the remaining §5 gaps.
+- [`docs/22-traits.md`](docs/22-traits.md) — trait declarations, impls, bounds, and static dispatch.
+- [`docs/23-async.md`](docs/23-async.md) — stackful tasks, `await`, and the readiness scheduler.
+- [`docs/24-c-backed-stdlib.md`](docs/24-c-backed-stdlib.md) — Go-style `bufio`, `process`, `path` and `time`, implemented in C.
 - [`examples/`](examples/) — ready-to-run Zexi programs plus focused feature examples.
 - [`tests/tour.zx`](tests/tour.zx) — the end-to-end program the test suite compiles and runs.
 - [`tests/syntax.zx`](tests/syntax.zx) — a runnable syntax tour; [`tests/pi.zx`](tests/pi.zx) — 30 digits of π.

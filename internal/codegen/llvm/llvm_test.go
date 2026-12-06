@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"zexi/internal/codegen/llvm"
 	"zexi/internal/diag"
 	"zexi/internal/driver"
+	"zexi/internal/mir"
 )
 
 // The LLVM backend is checked the same way the MIR interpreter is: the same
@@ -181,6 +183,40 @@ fn main() -> i32 {
     println(len(a), sum, a[0], a[7]);
     0
 }`,
+		"float_casts": `
+fn main() -> i32 {
+    let a = 3.9;
+    println(a as i64, (-3.9) as i64, 255.9 as u8);
+    let f: f32 = 3.5;
+    println(f as i32, f as f64);
+    0
+}`,
+		"float_cast_panics": `
+fn main() -> i32 {
+    let f: f64 = 1e300;
+    println("before");
+    println(f as i64);
+    0
+}`,
+		"ref_pattern": `
+enum M { A(i64, i64), P }
+fn pick(m: &M) -> i64 {
+    match m { M::A(ref a, ref b) => *a + *b, M::P => -1 }
+}
+fn pick_deref(m: &M) -> i64 {
+    match *m { M::A(ref a, ref b) => *a + *b, M::P => -1 }
+}
+fn whole_val(m: &M) -> i64 {
+    match m { ref x => match x { M::A(a, b) => a + b, M::P => -1 } }
+}
+fn main() -> i64 {
+    let m = M::A(3, 4);
+    let p = M::P;
+    println(pick(&m), pick(&p));
+    println(pick_deref(&m), pick_deref(&p));
+    println(whole_val(&m), whole_val(&p));
+    0
+}`,
 		"references_and_mutation": `
 fn bump(p: &mut i64, by: i64) { *p = *p + by; }
 fn main() -> i32 {
@@ -278,6 +314,61 @@ fn main() -> i32 {
 				t.Errorf("exit code differs: c %d, llvm %d", want.exit, got.exit)
 			}
 		})
+	}
+}
+
+// TestBoundsPanicBlockPerCheck keeps the IR verifier-clean: a panic block must
+// not be shared by several bounds checks, because the index value it uses is
+// defined in only one of them. Sharing produced "instruction does not dominate
+// all uses" on stricter clangs even though older ones accepted the IR.
+func TestBoundsPanicBlockPerCheck(t *testing.T) {
+	src := `
+fn checked(a: &mut [i64; 4], i: usize) -> i64 {
+    let mut total: i64 = 0;
+    total += (*a)[i];
+    total += (*a)[i as usize];
+    total += (*a)[0];
+    total += (*a)[2];
+    return total;
+}
+fn main() -> i32 {
+    let mut a: [i64; 4] = [1, 2, 3, 4];
+    println(checked(&mut a, 1));
+    0
+}
+`
+	path := filepath.Join(t.TempDir(), "bounds.zx")
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	em := diag.NewEmitter()
+	art, ok := driver.FrontEnd(path, driver.Options{CheckOnly: true}, em)
+	if !ok {
+		t.Fatal("front end failed")
+	}
+	res := mir.Lower(art.Info)
+	if len(res.Unsupported) > 0 {
+		t.Fatalf("MIR could not lower the program: %v", res.Unsupported)
+	}
+	ir, err := llvm.Generate(res.Prog, llvm.Options{})
+	if err != nil {
+		t.Fatalf("llvm.Generate: %v", err)
+	}
+	defs, branches := 0, 0
+	for _, line := range strings.Split(ir, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "br ") && strings.Contains(trimmed, "label %bb.panic") {
+			branches++
+		}
+		if strings.HasSuffix(trimmed, ":") && strings.Contains(trimmed, "bb.panic") {
+			defs++
+		}
+	}
+	if defs == 0 {
+		t.Fatal("no bounds panic blocks emitted")
+	}
+	if branches != defs {
+		t.Fatalf("panic blocks are shared: %d branches but %d blocks; every check must get its own block", branches, defs)
 	}
 }
 

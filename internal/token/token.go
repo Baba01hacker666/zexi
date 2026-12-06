@@ -47,8 +47,10 @@ const (
 	KindMod
 	KindMut
 	KindPub
+	KindRef
 	KindReturn
 	KindStruct
+	KindTrait
 	KindTrue
 	KindType
 	KindUnsafe
@@ -136,8 +138,10 @@ var keywords = map[string]Kind{
 	"mod":      KindMod,
 	"mut":      KindMut,
 	"pub":      KindPub,
+	"ref":      KindRef,
 	"return":   KindReturn,
 	"struct":   KindStruct,
+	"trait":    KindTrait,
 	"true":     KindTrue,
 	"type":     KindType,
 	"unsafe":   KindUnsafe,
@@ -208,8 +212,10 @@ var kindNames = map[Kind]string{
 	KindMod:        "mod",
 	KindMut:        "mut",
 	KindPub:        "pub",
+	KindRef:        "ref",
 	KindReturn:     "return",
 	KindStruct:     "struct",
+	KindTrait:      "trait",
 	KindTrue:       "true",
 	KindType:       "type",
 	KindUnsafe:     "unsafe",

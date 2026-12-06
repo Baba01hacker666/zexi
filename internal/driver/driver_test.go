@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +34,7 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../examples/static_server.zx",
 		"../../examples/regex.zx",
 		"../../examples/local_tools.zx",
+		"../../examples/zxutils/main.zx",
 		"../../examples/math_tools.zx",
 		"../../examples/result.zx",
 		"../../examples/enum_match.zx",
@@ -57,6 +60,7 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../tests/formatting.zx",
 		"../../tests/encoding.zx",
 		"../../tests/generics.zx",
+		"../../tests/traits.zx",
 		"../../tests/option_result.zx",
 		"../../tests/vec.zx",
 		"../../tests/hashmap.zx",
@@ -77,6 +81,10 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../tests/c_body.zx",
 		"../../tests/pointer_cast.zx",
 		"../../tests/vec_visit.zx",
+		"../../tests/for_borrow.zx",
+		"../../tests/ref_pattern.zx",
+		"../../tests/shift.zx",
+		"../../tests/sizeof.zx",
 	}
 	for _, f := range files {
 		em := diag.NewEmitter()
@@ -562,6 +570,15 @@ func TestRunPrograms(t *testing.T) {
 			}, "\n"),
 		},
 		{
+			// `ref` / `ref mut` bindings borrow payloads in place.
+			file: "../../tests/ref_pattern.zx",
+			want: strings.Join([]string{
+				"5", "5", "5", "5", "9", "42", "hello", "5", "30",
+				"ping-borrow", "shared", "6", "15", "hi", "8",
+				"long", "hi", "9", "100", "",
+			}, "\n"),
+		},
+		{
 			// Visiting a Vec of owning elements by borrowing each one.
 			file: "../../tests/vec_visit.zx",
 			want: strings.Join([]string{
@@ -571,6 +588,17 @@ func TestRunPrograms(t *testing.T) {
 				"7", "8", "1",
 				"z",
 				"1",
+				"",
+			}, "\n"),
+		},
+		{
+			// `for x in &v`: shared-borrow iteration over owning elements.
+			file: "../../tests/for_borrow.zx",
+			want: strings.Join([]string{
+				"alpha", "b",
+				"2", "alpha",
+				"1", "2", "3",
+				"1", "2", "3",
 				"",
 			}, "\n"),
 		},
@@ -624,6 +652,12 @@ func TestRunPrograms(t *testing.T) {
 			}, "\n"),
 		},
 		{
+			file: "../../tests/shift.zx",
+			want: strings.Join([]string{
+				"16", "-2", "9223372036854775808", "16", "0", "12", "6", "",
+			}, "\n"),
+		},
+		{
 			file: "../../tests/std_bytes.zx",
 			want: strings.Join([]string{
 				"7", "10", "3", "HeLLo, worLd", "HELLO, WORLD", "world", "padded",
@@ -674,6 +708,18 @@ func TestRunPrograms(t *testing.T) {
 			}, "\n"),
 		},
 		{
+			file: "../../tests/traits.zx",
+			want: strings.Join([]string{
+				"dog", "cat", "dog 1", "cat 2", "",
+			}, "\n"),
+		},
+		{
+			file: "../../tests/sizeof.zx",
+			want: strings.Join([]string{
+				"8 8", "1 1", "16 8", "24 8", "16", "",
+			}, "\n"),
+		},
+		{
 			file: "../../examples/result.zx",
 			want: "42\n",
 		},
@@ -713,6 +759,7 @@ func TestHTTPServerAndClient(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	lib := "../../lib/http.zx"
 	srvBin := filepath.Join(dir, "http_server")
@@ -730,7 +777,7 @@ func TestHTTPServerAndClient(t *testing.T) {
 	}
 
 	var srvOut bytes.Buffer
-	server := exec.Command(srvBin)
+	server := exec.Command(srvBin, strconv.Itoa(port))
 	server.Stdout = &srvOut
 	server.Stderr = &srvOut
 	if err := server.Start(); err != nil {
@@ -738,11 +785,11 @@ func TestHTTPServerAndClient(t *testing.T) {
 	}
 	defer func() { _ = server.Process.Kill() }()
 
-	if !waitPort("127.0.0.1:18081") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
-	out, err := exec.Command(cliBin).Output()
+	out, err := exec.Command(cliBin, strconv.Itoa(port)).Output()
 	if err != nil {
 		t.Fatalf("running client: %v", err)
 	}
@@ -780,13 +827,13 @@ func TestWorkerPoolServerServesConcurrently(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		port string
-		src  string
+		name    string
+		wasPort int
+		src     string
 	}{
 		{
-			name: "router",
-			port: "18083",
+			name:    "router",
+			wasPort: 18083,
 			src: `use http;
 
 fn hello(req: &Request) -> Response {
@@ -803,8 +850,8 @@ fn main() -> i32 {
 `,
 		},
 		{
-			name: "default_mux",
-			port: "18084",
+			name:    "default_mux",
+			wasPort: 18084,
 			src: `use http;
 
 fn hello(req: &Request) -> Response {
@@ -823,14 +870,16 @@ fn main() -> i32 {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			port, addr := freePort(t)
+			src := setPort(tc.src, tc.wasPort, port)
 			dir := t.TempDir()
-			src := filepath.Join(dir, "server.zx")
-			if err := os.WriteFile(src, []byte(tc.src), 0o644); err != nil {
+			srcPath := filepath.Join(dir, "server.zx")
+			if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			bin := filepath.Join(dir, "server")
 			em := diag.NewEmitter()
-			if _, ok := driver.Build(src, bin, driver.Options{}, em); !ok {
+			if _, ok := driver.Build(srcPath, bin, driver.Options{}, em); !ok {
 				em.Render(os.Stderr, em.FirstFileID())
 				t.Fatal("failed to build the worker-pool server")
 			}
@@ -844,7 +893,6 @@ fn main() -> i32 {
 			}
 			defer func() { _ = server.Process.Kill() }()
 
-			addr := "127.0.0.1:" + tc.port
 			if !waitPort(addr) {
 				t.Fatalf("server never started listening; output:\n%s", out.String())
 			}
@@ -912,6 +960,7 @@ func TestWebAppProject(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	files := map[string]string{
 		"main.zx": `use web;
@@ -946,6 +995,7 @@ fn main() -> i32 {
 		"public/about.html":    "<p>about</p>\n",
 		"public/style.css":     "body { color: red; }\n",
 	}
+	files["main.zx"] = setPort(files["main.zx"], 18087, port)
 	for name, body := range files {
 		path := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -973,7 +1023,6 @@ fn main() -> i32 {
 	}
 	defer func() { _ = server.Process.Kill() }()
 
-	const addr = "127.0.0.1:18087"
 	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", out.String())
 	}
@@ -1019,6 +1068,10 @@ func TestHTTPExamplesTypeCheck(t *testing.T) {
 	}{
 		{[]string{"../../examples/http_server.zx", "../../lib/http.zx"}, "http_server.zx + lib/http.zx"},
 		{[]string{"../../examples/http_client.zx", "../../lib/http.zx"}, "http_client.zx + lib/http.zx"},
+		// The two high-level servers use the embedded `http.server` module, so
+		// they compile without lib/http.zx.
+		{[]string{"../../examples/http_app.zx"}, "http_app.zx (lean)"},
+		{[]string{"../../examples/http_full.zx"}, "http_full.zx (full)"},
 		// The site project uses the standard library only (no extra C source
 		// and no on-disk library), so it compiles on its own.
 		{[]string{"../../examples/site/main.zx"}, "site/main.zx"},
@@ -1045,6 +1098,7 @@ func TestStdNetHTTPRoundTrip(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	serverSrc := `use http;
 
@@ -1105,6 +1159,8 @@ fn main() -> i32 {
     0
 }
 `
+	serverSrc = setPort(serverSrc, 18082, port)
+	clientSrc = setPort(clientSrc, 18082, port)
 	serverPath := filepath.Join(dir, "server.zx")
 	clientPath := filepath.Join(dir, "client.zx")
 	if err := os.WriteFile(serverPath, []byte(serverSrc), 0o644); err != nil {
@@ -1135,7 +1191,7 @@ fn main() -> i32 {
 	}
 	defer func() { _ = server.Process.Kill() }()
 
-	if !waitPort("127.0.0.1:18082") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
@@ -1271,6 +1327,7 @@ func TestStdHTTPHighLevelAPI(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	serverSrc := `use http;
 
@@ -1384,6 +1441,8 @@ fn main() -> i32 {
     0
 }
 `
+	serverSrc = setPort(serverSrc, 18088, port)
+	clientSrc = setPort(clientSrc, 18088, port)
 	serverPath := filepath.Join(dir, "server.zx")
 	clientPath := filepath.Join(dir, "client.zx")
 	if err := os.WriteFile(serverPath, []byte(serverSrc), 0o644); err != nil {
@@ -1414,7 +1473,7 @@ fn main() -> i32 {
 	}
 	defer func() { _ = server.Process.Kill() }()
 
-	if !waitPort("127.0.0.1:18088") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
@@ -1425,7 +1484,7 @@ fn main() -> i32 {
 	want := "200 text/html; charset=utf-8 hello sid=abc <h1>hello</h1>\n" +
 		"200 <h1>hello</h1>\n" +
 		"200 hi there:body text\n" +
-		"0 https is not supported (this client is plaintext HTTP only)\n" +
+		"0 https needs libcurl: run `zexic add curl`, then use curl::get (TLS handled by the library)\n" +
 		"200 abc\n" +
 		"200 zexi lang\n" +
 		"200\n" +
@@ -1457,6 +1516,7 @@ func TestStdHTTPStaticFiles(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	web := filepath.Join(dir, "web")
 	if err := os.MkdirAll(web, 0o755); err != nil {
@@ -1511,6 +1571,7 @@ fn main() -> i32 {
     0
 }
 `
+	serverSrc = setPort(serverSrc, 18089, port)
 	serverPath := filepath.Join(dir, "server.zx")
 	if err := os.WriteFile(serverPath, []byte(serverSrc), 0o644); err != nil {
 		t.Fatal(err)
@@ -1531,11 +1592,11 @@ fn main() -> i32 {
 	}
 	defer func() { _ = server.Process.Kill() }()
 
-	if !waitPort("127.0.0.1:18089") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
-	base := "http://127.0.0.1:18089"
+	base := "http://" + addr
 	get := func(path string) (int, string, []byte) {
 		resp, err := stdhttp.Get(base + path)
 		if err != nil {
@@ -1618,8 +1679,29 @@ func tcpPort(t *testing.T, ln net.Listener) int {
 	return addr.Port
 }
 
-// waitPort reports whether addr accepts a TCP connection within the startup
-// timeout used by the integration tests.
+// freePort reserves a loopback port for an integration test. Tests must not
+// hard-code ports: a stray daemon (or a second `go test` process) can already
+// own one, and the test then talks to that process instead of its own server —
+// a confusing failure that also makes the suite non-reentrant. The listener is
+// closed immediately so the Zexi server can bind the port; the window is small
+// and the OS does not hand the same ephemeral port to two callers back to back.
+func freePort(t *testing.T) (int, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, "127.0.0.1:" + strconv.Itoa(port)
+}
+
+// setPort rewrites a test's Zexi source, replacing the fixed port literal it
+// was written with by the ephemeral port the test actually reserved.
+func setPort(src string, was, port int) string {
+	return strings.ReplaceAll(src, strconv.Itoa(was), strconv.Itoa(port))
+}
+
 // TestKeepAliveAndPartialHead drives the embedded http server with raw TCP:
 // two requests on one keep-alive connection must both be answered with
 // `Connection: keep-alive`, a `Connection: close` request must close the
@@ -1635,6 +1717,7 @@ func TestKeepAliveAndPartialHead(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	src := `use http;
 
@@ -1650,6 +1733,7 @@ fn main() -> i32 {
     0
 }
 `
+	src = setPort(src, 18096, port)
 	mainPath := filepath.Join(dir, "main.zx")
 	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -1669,7 +1753,7 @@ fn main() -> i32 {
 		t.Fatalf("starting server: %v", err)
 	}
 	defer func() { _ = server.Process.Kill() }()
-	if !waitPort("127.0.0.1:18096") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
@@ -1716,7 +1800,7 @@ fn main() -> i32 {
 	}
 
 	// One connection, two requests: both must be keep-alive.
-	c, err := net.DialTimeout("tcp", "127.0.0.1:18096", 2*time.Second)
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1738,7 +1822,7 @@ fn main() -> i32 {
 
 	// A stalled half-head must get a prompt 400 and a close (not a keep-alive
 	// idle hold): it counts as the third budgeted request, so the server exits.
-	c2, err := net.DialTimeout("tcp", "127.0.0.1:18096", 2*time.Second)
+	c2, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1784,6 +1868,7 @@ func TestPoolBudgetShutdownKeepAlive(t *testing.T) {
 		t.Skip("no C compiler available")
 	}
 
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	src := `use http;
 
@@ -1796,6 +1881,7 @@ fn main() -> i32 {
     0
 }
 `
+	src = setPort(src, 18097, port)
 	mainPath := filepath.Join(dir, "main.zx")
 	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
@@ -1815,12 +1901,12 @@ fn main() -> i32 {
 		t.Fatalf("starting server: %v", err)
 	}
 	defer func() { _ = server.Process.Kill() }()
-	if !waitPort("127.0.0.1:18097") {
+	if !waitPort(addr) {
 		t.Fatalf("server never started listening; output:\n%s", srvOut.String())
 	}
 
 	// All 3 budgeted requests over ONE keep-alive connection.
-	c, err := net.DialTimeout("tcp", "127.0.0.1:18097", 2*time.Second)
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1858,6 +1944,8 @@ fn main() -> i32 {
 	}
 }
 
+// waitPort reports whether addr accepts a TCP connection within the startup
+// timeout used by the integration tests.
 func waitPort(addr string) bool {
 	const timeout = 5 * time.Second
 	deadline := time.Now().Add(timeout)
@@ -1983,6 +2071,101 @@ fn main() -> i32 {
 	}
 }
 
+// TestZxutilsExample runs the multicall example end to end: directory listing
+// with markers, byte-preserving cat, grep exit codes, wc/head/tail, recursive
+// find, sort/uniq, echo, and the stdin paths shared by the line tools.
+func TestZxutilsExample(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	entry, root, err := driver.ResolveEntry("../../examples/zxutils")
+	if err != nil {
+		t.Fatalf("ResolveEntry: %v", err)
+	}
+	out := filepath.Join(t.TempDir(), "zxutils")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(entry, out, driver.Options{Root: root}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("zxutils example build failed")
+	}
+
+	listDir := t.TempDir()
+	listFile := filepath.Join(listDir, "a.txt")
+	if err := os.Mkdir(filepath.Join(listDir, "dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(listFile, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dataDir := t.TempDir()
+	data := filepath.Join(dataDir, "data.txt")
+	content := "alpha\nbeta\ngamma\n"
+	if err := os.WriteFile(data, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(dataDir, "second.txt")
+	if err := os.WriteFile(second, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sortFile := filepath.Join(dataDir, "sort.txt")
+	if err := os.WriteFile(sortFile, []byte("b\na\nc\na\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	uniqFile := filepath.Join(dataDir, "uniq.txt")
+	if err := os.WriteFile(uniqFile, []byte("a\na\nb\na\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		args     []string
+		stdin    string
+		want     string
+		wantCode int
+	}{
+		{"ls", []string{"ls", listDir}, "", "a.txt\ndir/\n", 0},
+		{"cat", []string{"cat", data, second}, "", content + "two", 0},
+		{"grep match", []string{"grep", "beta", data}, "", "beta\n", 0},
+		{"grep no match", []string{"grep", "zzzz", data}, "", "", 1},
+		{"wc", []string{"wc", data}, "", "3 3 17 " + data + "\n", 0},
+		{"head", []string{"head", "-n", "2", data}, "", "alpha\nbeta\n", 0},
+		{"tail", []string{"tail", "-n", "2", data}, "", "beta\ngamma\n", 0},
+		{"find", []string{"find", listDir}, "", listDir + "\n" + listFile + "\n" + filepath.Join(listDir, "dir") + "\n", 0},
+		{"sort", []string{"sort", sortFile}, "", "a\na\nb\nc\n", 0},
+		{"uniq", []string{"uniq", uniqFile}, "", "a\nb\na\n", 0},
+		{"echo", []string{"echo", "hello", "zexi"}, "", "hello zexi\n", 0},
+		{"stdin wc", []string{"wc"}, "a b\nc\n", "2 3 6\n", 0},
+		{"stdin grep", []string{"grep", "ok"}, "ok\nno\nok\n", "ok\nok\n", 0},
+		{"stdin sort", []string{"sort"}, "b\na\n", "a\nb\n", 0},
+		{"stdin head", []string{"head", "-n", "1"}, "x\ny\n", "x\n", 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(out, tc.args...)
+			if tc.stdin != "" {
+				cmd.Stdin = strings.NewReader(tc.stdin)
+			}
+			raw, err := cmd.Output()
+			code := 0
+			if err != nil {
+				ee, ok := err.(*exec.ExitError)
+				if !ok {
+					t.Fatalf("run: %v", err)
+				}
+				code = ee.ExitCode()
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d", code, tc.wantCode)
+			}
+			if string(raw) != tc.want {
+				t.Fatalf("output mismatch\n got: %q\nwant: %q", string(raw), tc.want)
+			}
+		})
+	}
+}
+
 // TestProgramArgs builds a program that echoes its command line through
 // arg_count()/arg_at(i) and checks the output.
 func TestProgramArgs(t *testing.T) {
@@ -2039,6 +2222,89 @@ fn main() -> i32 {
 	}
 	if want := "prompt> got: hello zexi (10)\n"; string(raw) != want {
 		t.Fatalf("output mismatch\n got: %q\nwant: %q", string(raw), want)
+	}
+}
+
+// TestBufferedStdin checks that read_line, read_byte, and read_all share one
+// buffer: bytes read ahead by one are still visible to the next, and CRLF input
+// is normalized.
+func TestBufferedStdin(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.zx")
+	src := `use io;
+fn main() -> i32 {
+    let first = match io::read_line() { Ok(s) => s, Err(e) => String::new() };
+    let b = match io::read_byte() { Ok(x) => x, Err(e) => 0 };
+    let rest = match io::read_all() { Ok(s) => s, Err(e) => String::new() };
+    let eof = match io::read_line() { Ok(s) => s, Err(e) => String::new() };
+    println(first.len(), b, rest.len(), eof.len());
+    0
+}
+`
+	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("buffered stdin build failed")
+	}
+	cmd := exec.Command(out)
+	cmd.Stdin = strings.NewReader("one\r\ntwo\nrest")
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("running buffered stdin program: %v", err)
+	}
+	if want := "3 116 7 0\n"; string(raw) != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", string(raw), want)
+	}
+}
+
+// TestStdFSMetadataAndRename covers the small predicates and rename wrapper
+// added to the filesystem module.
+func TestStdFSMetadataAndRename(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.zx")
+	src := `use fs;
+fn main() -> i32 {
+    let from = arg_at(1);
+    let to = arg_at(2);
+    let ignored = fs::write(from.as_str(), "abc".as_bytes());
+    println(fs::is_file(from.as_str()), fs::is_dir(from.as_str()), fs::file_len(from.as_str()).unwrap());
+    match fs::rename(from.as_str(), to.as_str()) {
+        Ok(_) => println(fs::exists(from.as_str()), fs::is_file(to.as_str())),
+        Err(e) => println(false, false),
+    }
+    let data = match fs::read(to.as_str()) { Ok(s) => s, Err(e) => String::new() };
+    println(data.as_str());
+    let gone = fs::remove(to.as_str());
+    0
+}
+`
+	if err := os.WriteFile(mainPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("fs metadata build failed")
+	}
+	from := filepath.Join(dir, "from.txt")
+	to := filepath.Join(dir, "to.txt")
+	raw, err := exec.Command(out, from, to).Output()
+	if err != nil {
+		t.Fatalf("running fs metadata program: %v", err)
+	}
+	if got, want := string(raw), "true false 3\nfalse true\nabc\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
 	}
 }
 
@@ -2406,6 +2672,958 @@ fn main() -> i32 {
 	}
 }
 
+// TestAsyncTasksAwaitReadiness checks the non-blocking I/O path: two tasks
+// suspend in `await` on different sockets and are resumed by the scheduler's
+// poll() when the connections arrive. A blocked read would hold two threads;
+// these tasks share one.
+func TestAsyncTasksAwaitReadiness(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	p1, _ := freePort(t)
+	p2, _ := freePort(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "async_tasks.zx")
+	src := `use async;
+use net;
+
+fn task_a(fd: i64) -> i64 { await(fd); println("A"); 0 }
+fn task_b(fd: i64) -> i64 { await(fd); println("B"); 0 }
+
+fn main() -> i32 {
+    let p1 = String::from(arg_at(1)).parse_i64() as i32;
+    let p2 = String::from(arg_at(2)).parse_i64() as i32;
+    let s1 = listen_tcp("127.0.0.1", p1);
+    let s2 = listen_tcp("127.0.0.1", p2);
+    async_spawn(task_a, s1.fd as i64);
+    async_spawn(task_b, s2.fd as i64);
+    let c1 = connect("127.0.0.1", p1, 1000);
+    let c2 = connect("127.0.0.1", p2, 1000);
+    async_run();
+    println("done");
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "async_tasks")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build async program")
+	}
+	raw, err := exec.Command(out, strconv.Itoa(p1), strconv.Itoa(p2)).Output()
+	if err != nil {
+		t.Fatalf("running async program: %v", err)
+	}
+	if got, want := string(raw), "A\nB\ndone\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestThreadChannelTimeoutAndSelect pins the deadline and select APIs added
+// for next_http.md §5: a timed receive that expires, one that succeeds, a
+// two-channel select, and close waking both a select and a timed receiver.
+func TestThreadChannelTimeoutAndSelect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "select.zx")
+	src := `use thread;
+
+fn main() -> i32 {
+    let a = Chan::new(1);
+    let b = Chan::new(1);
+    let mut which: i64 = -1;
+    let mut v: i64 = 0;
+
+    println(chan_select2(a.id(), b.id(), 20, &mut which, &mut v));  // 2 timeout
+    b.send(7);
+    println(chan_select2(a.id(), b.id(), 100, &mut which, &mut v)); // 1
+    println(which, v);                                              // 1 7
+
+    println(a.recv_timeout(&mut v, 20));                            // 2
+    println(a.send_timeout(9, 20));                                 // 1
+    println(a.recv_timeout(&mut v, 20), v);                         // 1 9
+
+    a.close();
+    println(a.recv_timeout(&mut v, 20));                            // 0
+    b.close();
+    println(chan_select2(a.id(), b.id(), 100, &mut which, &mut v)); // 0
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "select")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build channel timeout/select program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running channel timeout/select program: %v", err)
+	}
+	want := "2\n1\n1 7\n2\n1\n1 9\n0\n0\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestThreadTypedChan checks the compiler-backed typed channel: sizeof::<T>()
+// sizes a C-allocated queue, a worker sends owning Strings through an i64
+// handle, and close wakes the receiver after the buffer drains.
+func TestThreadTypedChan(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "typed_chan.zx")
+	src := `use thread;
+
+fn producer(h: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i < 3 {
+        let s = String::from("item");
+        tchan_send::<String>(h, s);
+        i += 1;
+    }
+    tchan_close::<String>(h);
+    0
+}
+
+fn main() -> i32 {
+    let ch = tchan_new::<i64>(2);
+    tchan_free::<i64>(ch);
+
+    let strch = tchan_new::<String>(2);
+    let t = Thread::spawn(producer, strch);
+    let mut v = String::from("");
+    while tchan_recv::<String>(strch, &mut v) { println(v); }
+    t.join();
+    tchan_free::<String>(strch);
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "typed_chan")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build typed-channel program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running typed-channel program: %v", err)
+	}
+	if got, want := string(raw), "item\nitem\nitem\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestThreadSharedValue checks that a refcounted owning value can be shared
+// with a worker through an i64 handle: clone keeps it alive, get borrows it,
+// and the last drop destroys the String once.
+func TestThreadSharedValue(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "shared.zx")
+	src := `use thread;
+
+fn worker(h: i64) -> i64 {
+    println(shared_get::<String>(h));
+    shared_drop::<String>(h);
+    0
+}
+
+fn main() -> i32 {
+    let h = shared_new::<String>(String::from("payload"));
+    let h2 = shared_clone::<String>(h);
+    let t = Thread::spawn(worker, h2);
+    t.join();
+    shared_drop::<String>(h);
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "shared")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build shared-value program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running shared-value program: %v", err)
+	}
+	if got, want := string(raw), "payload\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdSyncTypedLocks checks the typed Mutex<T>/RwLock<T> wrappers from the
+// embedded sync module: guards carry the protected T, get_mut reaches it, and
+// try_lock reports contention instead of blocking.
+func TestStdSyncTypedLocks(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "locks.zx")
+	src := `use sync;
+
+fn main() -> i32 {
+    let counter = Mutex::<i64>::new(0);
+    println(counter.ok());
+
+    let mut g = counter.lock();
+    *g.get_mut() += 1;
+    println(g.get());
+    // A second lock would deadlock; try_lock must report it instead.
+    match counter.try_lock() {
+        Some(_h) => println("unexpected"),
+        None => println("busy"),
+    }
+    g.unlock();
+
+    let g2 = counter.lock();
+    println(g2.get());
+    g2.unlock();
+
+    let cfg = RwLock::<String>::new(String::from("ready"));
+    let r = cfg.read();
+    println(r.get());
+    r.unlock();
+
+    let mut w = cfg.write();
+    w.get_mut().push_str("!");
+    println(w.get());
+    w.unlock();
+
+    let ro = cfg.try_read();
+    match ro {
+        Some(h) => { println(h.get()); h.unlock(); },
+        None => println("busy"),
+    }
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "locks")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build typed-lock program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running typed-lock program: %v", err)
+	}
+	want := "true\n1\nbusy\n1\nready\nready!\nready!\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdBufioReadsLines checks that the C-backed buffered reader returns whole
+// lines with their terminators stripped, including CRLF, and reports EOF once.
+func TestStdBufioReadsLines(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "lines.txt")
+	if err := os.WriteFile(data, []byte("alpha\nbeta\r\ngamma\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "main.zx")
+	src := `use bufio;
+use sys;
+
+fn main() -> i32 {
+    let f = sys::open_read(arg_at(1).as_str());
+    match f {
+        Ok(fd) => {
+            let r = Reader::from_fd(fd);
+            println(r.ok(), r.buffered());
+            loop {
+                let line = r.read_line();
+                if line.len() == 0 { break; }
+                println(line);
+            }
+            r.close();
+            sys::close_fd(fd);
+        },
+        Err(_) => println("open failed"),
+    }
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build bufio program")
+	}
+	raw, err := exec.Command(out, data).Output()
+	if err != nil {
+		t.Fatalf("running bufio program: %v", err)
+	}
+	if got, want := string(raw), "true 0\nalpha\nbeta\ngamma\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdProcessCapture checks the C fork/exec wrapper: exit status, captured
+// stdout and stderr, and arguments with spaces.
+func TestStdProcessCapture(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use process;
+
+fn main() -> i32 {
+    let c = Command::new("/bin/echo");
+    c.arg("hello");
+    c.arg("big world");
+    let out = c.output();
+    println(out.status, out.stdout.trim(), out.stderr.len());
+    c.free();
+
+    let d = Command::new("/bin/sh");
+    d.arg("-c");
+    d.arg("echo err >&2; exit 7");
+    let r = d.output();
+    println(r.status, r.stderr.trim());
+    d.free();
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build process program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running process program: %v", err)
+	}
+	if got, want := string(raw), "0 hello big world 0\n7 err\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdPathQueries checks the C-backed filepath helpers and stat queries.
+func TestStdPathQueries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use path;
+
+fn main() -> i32 {
+    println(path::join("/tmp", "a.txt"));
+    println(path::base("/tmp/a.txt"), path::dir("/tmp/a.txt"), path::ext("/tmp/a.txt"));
+    println(path::clean("/tmp/./x/../a.txt"));
+    println(path::exists("/tmp"), path::is_dir("/tmp"), path::is_file("/tmp"));
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build path program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running path program: %v", err)
+	}
+	if got, want := string(raw), "/tmp/a.txt\na.txt /tmp .txt\n/tmp/a.txt\ntrue true false\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdTimeFormat checks strftime-based formatting from the time module.
+func TestStdTimeFormat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use time;
+
+fn main() -> i32 {
+    println(time::format(0, "%F"));
+    println(time::now_s() > 0, time::now_ms() > 0);
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build time program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running time program: %v", err)
+	}
+	if got, want := string(raw), "1970-01-01\ntrue true\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdSort checks the C-backed sort package: ascending, a Zexi closure as
+// the less function, reverse, and floating point.
+func TestStdSort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use sort;
+
+fn main() -> i32 {
+    let mut v: [i64; 5] = [3, 1, 4, 1, 5];
+    sort::i64(&mut v[0..5]);
+    println(v[0], v[1], v[2], v[3], v[4]);
+    sort::by_i64(&mut v[0..5], |a, b| a > b);
+    println(v[0], v[1], v[2], v[3], v[4]);
+    sort::reverse_i64(&mut v[0..5]);
+    println(v[0], v[1], v[2], v[3], v[4]);
+    let mut f: [f64; 3] = [2.5, 1.5, 3.5];
+    sort::f64(&mut f[0..3]);
+    println(f[0], f[1], f[2]);
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build sort program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running sort program: %v", err)
+	}
+	want := "1 1 3 4 5\n5 4 3 1 1\n1 1 3 4 5\n1.5 2.5 3.5\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdLog checks leveled logging: INFO/WARN are emitted, a raised level
+// suppresses INFO, and ERROR still gets through. The timestamp is C-formatted.
+func TestStdLog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use log;
+
+fn main() -> i32 {
+    log::info("server started");
+    log::warn(f"slow request: {42}ms");
+    log::set_level(3);
+    log::info("not printed");
+    log::error("boom");
+    println(log::level());
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build log program")
+	}
+	raw, err := exec.Command(out).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running log program: %v", err)
+	}
+	got := string(raw)
+	for _, want := range []string{"INFO: server started", "WARN: slow request: 42ms", "ERROR: boom", "3\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in output %q", want, got)
+		}
+	}
+	if strings.Contains(got, "not printed") {
+		t.Errorf("INFO was emitted after raising the level: %q", got)
+	}
+}
+
+// TestStdFlag checks the C-backed flag parser across all accepted spellings.
+func TestStdFlag(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use flag;
+
+fn main() -> i32 {
+    flag::int("n", 10, "how many");
+    flag::str("name", "world", "who");
+    flag::bool("verbose", false, "chatty");
+    flag::parse();
+    println(flag::get_i64("n"), flag::get_str("name"), flag::get_bool("verbose"));
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build flag program")
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "10 world false\n"},
+		{[]string{"-n", "7", "--name=Zexi", "-verbose"}, "7 Zexi true\n"},
+		{[]string{"--n=3", "-name", "hi"}, "3 hi false\n"},
+	} {
+		raw, err := exec.Command(out, tc.args...).Output()
+		if err != nil {
+			t.Fatalf("running flag program with %v: %v", tc.args, err)
+		}
+		if got := string(raw); got != tc.want {
+			t.Fatalf("args %v: got %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+// TestStdStrings checks the C-backed Go-style string helpers, including a
+// multi-field split with a trailing empty field and a join over the result.
+func TestStdStrings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use strings;
+
+fn main() -> i32 {
+    println(strings::contains("hello world", "world"));
+    println(strings::has_prefix("hello", "he"), strings::has_suffix("hello", "lo"));
+    println(strings::index("hello", "ll"));
+    println(strings::to_upper("hello"), strings::to_lower("HeLLo"));
+    println(strings::trim("  hi \t"));
+    println(strings::replace("a-b-c", "-", "+"));
+    let parts = strings::split("a,b,c", ",");
+    println(parts.len(), parts[0], parts[1], parts[2]);
+    println(strings::join(&parts, ":"));
+    let e = strings::split("a,b,", ",");
+    println(e.len(), e[2].len());
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build strings program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running strings program: %v", err)
+	}
+	want := "true\ntrue true\n2\nHELLO hello\nhi\na+b+c\n3 a b c\na:b:c\n3 0\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdPathWalk checks the recursive directory walk and its callback, which
+// runs in Zexi from a C readdir loop.
+func TestStdPathWalk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "tree", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tree", "a.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tree", "sub", "b.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "main.zx")
+	src := `use path;
+
+fn visit(p: str, is_dir: i32) -> i32 {
+    println(path::base(p), is_dir);
+    0
+}
+
+fn main() -> i32 {
+    println(path::walk(arg_at(1).as_str(), visit));
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build walk program")
+	}
+	raw, err := exec.Command(out, filepath.Join(dir, "tree")).Output()
+	if err != nil {
+		t.Fatalf("running walk program: %v", err)
+	}
+	// readdir order is filesystem-dependent, so compare as a set of lines.
+	gotLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	sort.Strings(gotLines)
+	wantLines := []string{"0", "a.txt 0", "b.txt 0", "sub 1", "tree 1"}
+	if !reflect.DeepEqual(gotLines, wantLines) {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", gotLines, wantLines)
+	}
+}
+
+// TestStdCSV checks the C-backed CSV parser and writer, including doubled
+// quotes and automatic quoting of fields that contain a comma or space.
+func TestStdCSV(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use csv;
+
+fn main() -> i32 {
+    let f = csv::parse_line("a,\"b,c\",d");
+    println(f.len(), f[0], f[1], f[2]);
+    println(csv::write(&f));
+    let q = csv::parse_line("\"x\"\"y\", z");
+    println(q.len(), q[0], q[1]);
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build csv program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running csv program: %v", err)
+	}
+	want := "3 a b,c d\na,\"b,c\",d\n2 x\"y  z\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdStrconv checks Option-returning parsers and C-formatted numbers.
+func TestStdStrconv(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use strconv;
+
+fn main() -> i32 {
+    match strconv::parse_i64("42") { Some(n) => println(n), None => println("bad") }
+    match strconv::parse_i64("abc") { Some(n) => println(n), None => println("bad") }
+    match strconv::parse_f64("3.5") { Some(x) => println(x), None => println("bad") }
+    println(strconv::format_i64(-12), strconv::format_u64(9));
+    println(strconv::format_f64(3.14159, 2));
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build strconv program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running strconv program: %v", err)
+	}
+	want := "42\nbad\n3.5\n-12 9\n3.14\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdGlob checks fnmatch-style matching and single-directory enumeration.
+func TestStdGlob(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt", "c.md"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "main.zx")
+	src := `use glob;
+
+fn main() -> i32 {
+    println(glob::match_("*.txt", "notes.txt"), glob::match_("*.txt", "notes.md"));
+    let f = glob::files(f"{arg_at(1)}/*.txt");
+    let mut names = String::new();
+    let mut i: usize = 0;
+    while i < f.len() { names.push_str(f[i].as_str()); names.push_str(" "); i += 1; }
+    println(f.len(), names.trim());
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build glob program")
+	}
+	raw, err := exec.Command(out, dir).Output()
+	if err != nil {
+		t.Fatalf("running glob program: %v", err)
+	}
+	got := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(got, "true false\n2 ") {
+		t.Fatalf("unexpected output %q", got)
+	}
+	if !strings.Contains(got, "a.txt") || !strings.Contains(got, "b.txt") || strings.Contains(got, "c.md") {
+		t.Fatalf("unexpected matches in %q", got)
+	}
+}
+
+// TestStdURL checks Go-style URL parsing and percent encoding.
+func TestStdURL(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use url;
+
+fn main() -> i32 {
+    let u = url::parse("https://example.com:8080/a/b?x=1&y=2#top");
+    println(u.scheme, u.host, u.port, u.path, u.query, u.fragment);
+    println(url::query_get(u.query.as_str(), "x"));
+    println(url::encode("a b&c"), url::decode("a%20b%26c"));
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build url program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running url program: %v", err)
+	}
+	want := "https example.com 8080 /a/b x=1&y=2 top\n1\na%20b%26c a b&c\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdContainerList checks the C-backed doubly linked list.
+func TestStdContainerList(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use container;
+
+fn main() -> i32 {
+    let l = List::new();
+    l.push_back(2);
+    l.push_front(1);
+    l.push_back(3);
+    println(l.len(), l.front(), l.back());
+    println(l.contains(2), l.contains(9));
+    println(l.pop_front(), l.pop_back());
+    println(l.remove(2), l.len());
+    l.free();
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build list program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running list program: %v", err)
+	}
+	want := "3 1 3\ntrue false\n1 3\ntrue 0\n"
+	if got := string(raw); got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdContainerHeap checks the C min-heap: peek returns the smallest value
+// and pops come out in sorted order.
+func TestStdContainerHeap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.zx")
+	src := `use container;
+
+fn main() -> i32 {
+    let h = Heap::new();
+    h.push(5); h.push(1); h.push(9); h.push(3);
+    println(h.len(), h.peek());
+    println(h.pop(), h.pop(), h.pop(), h.pop(), h.len());
+    h.free();
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build heap program")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running heap program: %v", err)
+	}
+	if got, want := string(raw), "4 1\n1 3 5 9 0\n"; got != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
 // TestStdMathConvenience exercises the high-level dependency-free numerical
 // surface: conventional aliases, transcendental helpers, geometry, domain
 // fallbacks, and floating-point classification.
@@ -2567,6 +3785,35 @@ fn main() -> i32 {
 	}
 	if got := serverOut.String(); got != "" {
 		t.Fatalf("unexpected server output: %q", got)
+	}
+}
+
+// TestExampleProjectRuns keeps the multi-file example honest: a sibling `mod`
+// and a folder package with a facade must build and run from the directory.
+func TestExampleProjectRuns(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	entry, root, err := driver.ResolveEntry("../../examples/project")
+	if err != nil {
+		t.Fatalf("ResolveEntry: %v", err)
+	}
+	bin := filepath.Join(t.TempDir(), "project")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(entry, bin, driver.Options{Root: root}, em); !ok {
+		var buf bytes.Buffer
+		em.Render(&buf, em.FirstFileID())
+		t.Fatalf("build failed:\n%s", buf.String())
+	}
+	out, err := exec.Command(bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, out)
+	}
+	if got := string(out); got != "big: 50\n" {
+		t.Fatalf("output = %q, want %q", got, "big: 50\n")
 	}
 }
 
@@ -3026,6 +4273,61 @@ func TestModuleQualifiedDiagnostics(t *testing.T) {
 	}
 }
 
+// TestModuleDiagnosticsSuggestFixes checks the module layer's messages: a
+// misspelled item and a misspelled import both name the likely target, and a
+// privacy error says how to export it.
+func TestModuleDiagnosticsSuggestFixes(t *testing.T) {
+	files := map[string]string{
+		"math.zx": "pub fn double(n: i64) -> i64 { n * 2 }\nfn hidden() -> i64 { 1 }\n",
+	}
+	cases := []struct {
+		name, src string
+		want      []string
+	}{
+		{
+			name: "item-typo",
+			src:  "mod math;\nfn main() -> i32 { println(math::doulbe(2)); 0 }\n",
+			want: []string{"E0412", "did you mean `double`"},
+		},
+		{
+			name: "private-item",
+			src:  "mod math;\nfn main() -> i32 { println(math::hidden()); 0 }\n",
+			want: []string{"E0603", "mark the declaration `pub`"},
+		},
+		{
+			name: "import-typo",
+			src:  "use mat;\nfn main() -> i32 { 0 }\n",
+			want: []string{"E9022", "did you mean `math`"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			caseDir := t.TempDir()
+			for name, src := range files {
+				if err := os.WriteFile(filepath.Join(caseDir, name), []byte(src), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mainPath := filepath.Join(caseDir, "main.zx")
+			if err := os.WriteFile(mainPath, []byte(tc.src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			em := diag.NewEmitter()
+			if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+				t.Fatalf("expected diagnostics for:\n%s", tc.src)
+			}
+			var buf bytes.Buffer
+			em.Render(&buf, em.FirstFileID())
+			got := buf.String()
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("expected %q in diagnostics, got:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
 // TestStdRegexHelpers exercises the opt-in POSIX ERE facade, including its
 // compatible span ABI, invalid-pattern behavior, and string replacement.
 func TestStdRegexHelpers(t *testing.T) {
@@ -3378,7 +4680,7 @@ func TestStandardLibraryNeedsNoCompilerC(t *testing.T) {
 		t.Error("driver.go embeds a library C file again; the module should carry its own C")
 	}
 
-	shippingC := []string{"http.zx", "json.zx", "net.zx", "regex.zx", "sys.zx", "thread.zx"}
+	shippingC := []string{"http.zx", "json.zx", "net.zx", "regex.zx", "sync.zx", "sys.zx", "thread.zx"}
 	for _, name := range shippingC {
 		src, err := os.ReadFile(filepath.Join("std", name))
 		if err != nil {
@@ -3409,6 +4711,7 @@ func TestServerRejectsBadRequests(t *testing.T) {
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
+	port, addr := freePort(t)
 	dir := t.TempDir()
 	src := filepath.Join(dir, "server.zx")
 	program := `use web;
@@ -3426,6 +4729,7 @@ fn main() -> i32 {
     return app.serve_local(18090);
 }
 `
+	program = setPort(program, 18090, port)
 	if err := os.WriteFile(src, []byte(program), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3447,7 +4751,7 @@ fn main() -> i32 {
 	// exchange sends payload and returns whatever the server wrote before it
 	// closed the connection, waiting at most `wait`.
 	exchange := func(payload []byte, wait time.Duration) string {
-		conn, err := net.DialTimeout("tcp", "127.0.0.1:18090", 2*time.Second)
+		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		if err != nil {
 			return ""
 		}
@@ -3479,7 +4783,9 @@ fn main() -> i32 {
 		payload []byte
 		want    string
 	}{
-		{"half-head", []byte("GET / HTT"), "400"},
+		// A partial head that never finishes is timed out in the poller with
+		// 408 (NEXT_STEPS §1), without tying up a worker.
+		{"half-head", []byte("GET / HTT"), "408"},
 		{"no-terminator", []byte(strings.Repeat("A", 9000)), "431"},
 		{"empty-request-line", []byte("\r\n\r\n"), "400"},
 	}

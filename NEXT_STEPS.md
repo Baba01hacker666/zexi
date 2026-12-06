@@ -5,6 +5,25 @@ forward most. Ordered by value per unit of risk, not by ambition.
 
 ## Where things stand
 
+- **`zexic run` reuses a built binary.** The cache is content-addressed over
+  the compiler version, the effective flags, every source file the loader read
+  (entry points, imports, `mod` files), extra `--csrc` contents, and the C
+  compiler's identity. A hit execs the stored binary; a miss builds once and
+  publishes atomically. `--no-cache` skips it, and `ZEXI_CACHE_DIR` moves it.
+  Measured on `examples/hello.zx`: 81 ms cold, 3 ms warm.
+- **Bounds checks are elided where they are provably dead.** The C backend
+  proves a `for i in 0..hi` index is in range when `hi` is constant and the
+  receiver is a fixed array of at least `hi` elements, or when `hi` is the
+  length of the same shared slice; assigning the loop variable or the slice
+  (or taking `&mut` of it) drops the proof. `--report-bounds` prints
+  `N elided, M kept`. `bench/bounds` is the target: 2 of 2 checks elided, and
+  at `-O0` the loop went 1.48 s → 0.83 s (1.78×) at scale 4. At `-O2` GCC
+  already removes this shape, so the row is unchanged there.
+- **The benchmark harness compares three languages at three sizes.**
+  `bench/run_bench.py` builds the Zexi, C, and (when `rustc` exists) Rust
+  twins of each benchmark, runs a warmup plus `--reps` timed rounds, reports
+  whole-process time and peak RSS, refuses to rank differing checksums, and
+  writes both `results.md` and `results.json`. See `bench/README.md`.
 - **C libraries install with one command.** `zexic add` writes a bound module
   (`sqlite`, `zlib`, `crypto`, `curl`, `microhttpd`) into the project's `lib/`,
   reporting whether the system half is installed by compiling and linking a
@@ -92,11 +111,159 @@ forward most. Ordered by value per unit of risk, not by ambition.
 - **Borrowed map lookups.** `HashMap<String, V>` has `get_str`/`contains_str`
   that hash and compare over the borrowed bytes, so a template lookup no
   longer allocates a key for every `{{name}}`.
+- **A `match` on a borrowed enum binds a pointer, not a copy.** `match self`
+  through `&self` (or any `&T`/`*T` scrutinee, a dereference, or a field of one)
+  now matches the referent in place: `ref s` in a pattern borrows the payload
+  instead of moving it out (`E0507`), `ref mut s` borrows exclusively through a
+  `&mut`/raw-pointer path (`E0596` otherwise, like a `&mut` method call), and
+  `ref` works in `if let` and `while let` too. The old lowering shallow-copied
+  the enum per match; the discard-per-arm copy is gone entirely.
+- **A function's locals are dropped before its implicit `return 0`.** A `main`
+  (or any valued function ending by falling off its end) had its destructors
+  emitted *after* the implicit `return` as unreachable C, leaking every
+  owning local at exit — caught by `scripts/leaks.sh`. A function body that
+  reaches an explicit `return` always runs its destructors there first; the
+  closing frames then re-emit the drops as dead code after the `return`
+  (unreachable C, harmless).
+- **A project is a tree of files, and diagnostics help you name the right one.**
+  `mod`, `use`, `import`, aliases, `pub` re-exports, inline modules, and folder
+  packages are one loader; a directory entry (`zexic run .`) derives the project
+  root and loads only what is reachable. Spelling mistakes now get a consistent
+  "did you mean" hint for files, module items, functions, fields, methods,
+  variants, and types, and privacy/import errors say what to change. See
+  `docs/20-projects-and-modules.md` and `examples/project/`.
+- **Safe code has a defined lowering.** Integer shifts are checked in every
+  profile (`E0073` for a constant count outside the width, a panic for a
+  run-time one) and `<<=`/`>>=` use the same check; bitwise operators are
+  integer-only; division, remainder, and the signed `min / -1` case panic
+  instead of trapping; float → integer and narrowing `f64 as f32` casts panic
+  when C's conversion would be undefined. `scripts/ubsan.sh` sweeps every
+  shippable program's generated C through UBSan at `-O0` and `-O2` and fails
+  on the first runtime error.
 - **Verification in place:** unit tests, an end-to-end demo site, ASan/UBSan
   builds, a truncation fuzzer over every `.zx` file, and adversarial socket
   probes. The worker pool's `map` no longer loses a batch when the queue
   wraps: it banks its results at the real wrap point, measured against the
   queue's actual occupancy (including jobs an earlier caller left queued).
+
+## 0. The road to 1.0 — ordered gates, each with an exit criterion
+
+The compiler is useful today, but "mature" is a promise about what will not
+break. These gates are ordered: each one makes the next measurable, and none is
+closed by a feature landing without its check. The state that makes gate 1 the
+first gate: `go test ./...` still has three loopback HTTP tests that fail in
+this sandbox, `tests/closures.zx` still reports 184 leaked bytes, and the
+benchmark report is generated by hand rather than compared against a baseline.
+
+**Gate 1 — a test signal that cannot lie.**
+
+- Make `go test ./...` green in CI on Linux amd64 and arm64, including the HTTP
+  round-trip, worker-pool, and `net` tests. If a test needs a network namespace
+  or a privileged port, the test must create what it needs or the failure must
+  be an explicit skip; "fails in this environment" stops being acceptable.
+- Add `go test -race ./...` for the runtime files and a nightly `-count=50` run
+  for the flaky-prone packages (`internal/driver`, `internal/mir`, `cmd/zexic`).
+- Keep the doc-example gate (`scripts/check_doc_examples.py --run`) and the
+  ASan/UBSan sweeps in CI; a doc block that stops compiling should fail a PR.
+- Exit: a red build always means a real regression, and a green build on two
+  architectures means the same thing.
+
+**Gate 2 — memory that a long-running process can trust.**
+
+- Give the closure environment a release path (`zx_clo_release`), deciding
+  first whether a copied `fn` moves or bumps a count (§2 has the design note).
+- Replace the print-only temporary drop with statement-scoped drops plus escape
+  information, so `let s = t.as_str()` stops keeping `t` alive without creating
+  a dangling borrow.
+- Add the whole corpus to `scripts/leaks.sh` and fail CI on any nonzero leaked
+  byte count. A new leak should be a build failure, not a paragraph in a doc.
+- Then measure peak RSS on `bench/strbuild` and `bench/sort`; `Vec`/`HashMap`
+  already free correctly, so this phase is about shrink-on-clear and table
+  release, not correctness.
+- Exit: the ASan corpus reports 0 bytes leaked and no sanitizer errors, and the
+  benchmark RSS column stays within 1.25× the C twin.
+
+**Gate 3 — soundness under generated input.**
+
+- Keep the existing truncation fuzzer, and add a differential fuzzer that runs
+  the same generated program through the C backend and the MIR interpreter and
+  compares output and exit status. This is the cheapest way to find the codegen
+  divergence that hand-written tests miss.
+- Define and test the panic contract: every checked operation either succeeds
+  or exits with a documented status and a diagnostic that names the operation;
+  no undefined behavior may be reachable from safe code. `scripts/ubsan.sh` is
+  the current evidence, not a proof.
+- Add a regression test for every soundness bug fixed, in the shape that would
+  have caught it (the bounds-fact alias test added with BCE is the model).
+- Exit: 24 hours of differential fuzzing with no mismatch and no sanitizer
+  report, and every fixed soundness bug has a named regression test.
+
+**Gate 4 — concurrency that degrades fairly.**
+
+- Finish §1: poll pending partial heads between accepts, add
+  `zxn_recv_available`, and expire with `408`. The acceptance test is the one
+  already written down: a stalled head must not delay a normal request by more
+  than one poll interval, not `n / workers × timeout`.
+- Decide the `Send`/`Sync` story before widening `spawn`: either a `Shared<T>`
+  guard plus the compile-time non-`Send`-able capture check (§7), or a
+documented "integers and closures only" boundary that the checker enforces.
+- Exit: the HTTP fairness test passes at 2 and 8 workers, and `-race` is clean
+  on the server and pool tests.
+
+**Gate 5 — a language surface that is closed enough to document.**
+
+- Pick the 1.0 surface and write it into `docs/02-language-spec.md` as normative
+  text: today that means no traits, no `dyn`, no user `Drop`, no lifetimes, and
+  a documented borrow model. Anything listed as "not yet implemented" in
+  `docs/05-roadmap.md` is explicitly out of 1.0 unless it is promoted here.
+- `for s in &v` / `for s in &arr` now binds `&T` to the live element, so a
+  `Vec<String>` can be visited without a copy. `&mut` iteration is rejected with
+  `E0900` until the borrow-checked protocol in §8 exists. The remaining gap is
+  an owning-accumulator `Vec::fold`; either land it or document it as out of
+  1.0.
+- Turn every example in `docs/` and `examples/` into a conformance case whose
+  output is checked, not just compiled.
+- Exit: the spec and the compiler agree on every normative sentence, and no
+  error code is reachable only by reading the implementation.
+
+**Gate 6 — performance measured against a baseline, not a memory.**
+
+- Turn `bench/results.json` into a checked-in baseline and make the harness
+  compare against it (`--baseline`), failing on a regression beyond a stated
+  tolerance. Today the report is regenerated by hand, so a slowdown can land
+  unnoticed.
+- Widen bounds-check elimination only where there is a benchmark that shows the
+  win: `while i < s.len()` loops, indexes derived from a proven range, and
+  slice lengths that are loop-invariant. Keep the current rule that a fact dies
+  on assignment or `&mut` borrow.
+- Measure the distance to C on every row at `-O2`; the current gaps (sort 596 ms
+  vs 543 ms at scale 4, bounds 41 ms vs 32 ms) are the working list. Investigate
+  before optimizing: some of the gap is `String`/`Vec` call overhead, which is
+  Gate 2 and inlining work, not a codegen trick.
+- Exit: every benchmark row is within 1.25× of its C twin at `-O2`, or the
+  remaining gap has a written cause and an owning step.
+
+**Gate 7 — tooling and distribution that a stranger can use.**
+
+- `zexi fmt` and a complete LSP (completion, go-to-definition, rename, code
+  actions) driven by the same analysis the compiler uses; no second parser.
+- Debug info: emit `-g` line tables that map generated C back to `.zx` spans so
+  a debugger and a panic report point at source.
+- Versioned releases with prebuilt binaries for Linux amd64/arm64 and macOS,
+  an install script, and a `zexic --version` that matches the tag. Add a Windows
+  build or state plainly in the README that Windows is unsupported.
+- Exit: a clean machine can install a tagged release, build `examples/site`,
+  and run the test suite without reading a contributor doc.
+
+**Gate 8 — the 1.0 declaration.**
+
+- Freeze the language and the CLI; every subsequent breaking change needs a
+  deprecation window and a migration note.
+- Publish a stability policy: which parts of `docs/` are normative, how error
+  codes are versioned, and what counts as a security bug (memory unsafety,
+  sandbox escape through `c """..."""`, or a panic that corrupts output).
+- Tag `v1.0.0` only when gates 1–7 are closed and the release checklist is in
+  the repository, not in someone's head.
 
 ## 1. A connection engine that cannot be stalled — keep-alive landed, fairness open
 
@@ -223,8 +390,9 @@ fixtures in `tests/errors/`.
 ## 6. Language gaps worth closing
 
 Collected while writing the library, each small, each has bitten. Each row was
-re-checked against the current compiler rather than trusted: one was fixed this
-round, two turned out to be stale claims (they already work), and the rest are
+re-checked against the current compiler rather than trusted: some were fixed
+this round (`Vec` closure helpers, variadic `push_str`, and the `ref` binding),
+two turned out to be stale claims (they already work), and the rest are
 still open.
 
 | Gap | State |
@@ -234,10 +402,10 @@ still open.
 | Matching an enum through a borrow reported `E0507` | **stale claim** for `Copy` payloads — `match s { Shape::Circle(r) => … }` on `s: &Shape` binds by value and works. The real restriction is binding an *owning* payload, listed below |
 | `HashMap::get` allocated a key per lookup | **fixed earlier** — `get_str`/`contains_str` hash the borrowed bytes |
 | `Vec::fold` over owning elements | **open** — its accumulator is an element value and the generated loop cannot drop the values it replaces, so it stays `Copy`-only; fold into an owned accumulator with an index instead |
-| `for x in v` copies each element | **open** — iterating a `Vec<String>` is `E0507`; `v.each(|s: &String| …)` is the way today. A `for s in &v` form is the fix, and it needs the borrow-checked iterator idea below |
-| No `ref`-style pattern | **open** — an owning payload cannot be bound by reference out of a borrowed scrutinee (`Msg::Text(s) => …` on `&Msg` is `E0507`). A `ref s` pattern is the smallest fix; `_` is the workaround |
+| `for x in v` copies each element | **fixed for the common case** — `for s in &v` (and `for s in &arr`) binds `&T`, so a `Vec<String>` is visited without a copy; `&mut` iteration is still `E0900`, and a bare `for s in v` remains `E0507` for owning elements |
+| No `ref`-style pattern | **fixed** — `ref s` binds a shared reference and `ref mut s` an exclusive one, borrowing the payload in place; `ref mut` needs a `&mut` (or raw pointer, or the match's own ownership) along the path, `E0596` otherwise. A borrowed match now binds a pointer to the referent instead of copying the enum, and `ref` works in `if let` / `while let` too. `let ref` and `for ref` are still rejected (`E0900`) |
 | Variadic string building | **fixed** — `push_str` takes one or more arguments (`s.push_str("a", "b", "c")`); each is appended in order and a `String` argument is borrowed, not moved |
-| `io::read_line` does one `read` syscall per byte | **open** — a line needs a buffered-reader type (buffer + consumed mark); the type is the work, not the syscalls |
+| `io::read_line` does one `read` syscall per byte | **fixed** — `use bufio;` provides a Go-style `Reader` with an 8 KiB C window; `read_line` refills only when the window runs dry (docs/24-c-backed-stdlib.md) |
 | `str` is C-ABI-shaped at the boundary | **open, deliberate** — NUL-terminated with no independent length. Slices cover buffers and `str::as_bytes()` covers borrowing; length-prefixing `str` is an ABI change with no forcing need yet |
 | Pointer identity comparison | **not a gap by choice** — a comparison through a borrow compares values, never addresses; two `*T` cannot be compared at all. Use integer addresses if that is what you mean |
 
@@ -260,10 +428,10 @@ still open.
   the language today would mean implementing a protocol, not using one.
 - Windows. The C blocks are POSIX; a Windows port means per-platform blocks,
   which the inline-C mechanism now makes possible without touching the driver.
-- A borrow-checked iterator protocol (`for s in &v`). Every other item in §6 is
-  a widening of an existing builtin; this one needs a trait, or an equivalent
-  hand-rolled protocol the compiler knows about, and it is the only item here
-  that would grow the type system.
+- A borrow-checked iterator protocol (`for s in &mut v`, custom iterators).
+  Shared-borrow iteration over `&Vec` and `&[T; N]` is now a compiler-known
+  form; widening it to mutable iteration or a user type needs a trait, or an
+  equivalent hand-rolled protocol the compiler knows about.
 
 ## How to verify a change here
 
@@ -274,11 +442,17 @@ python3 scripts/check_doc_examples.py --run     # every doc block compiles/runs
 zexic run tests/cinline.zx        # inline C, #[link], #[no_mangle]
 zexic run tests/c_body.zx         # a function body written in C
 zexic run tests/pointer_cast.zx   # &t as *T
+zexic build bench/bounds/bounds.zx --report-bounds  # 2 elided, 0 kept
+python3 bench/run_bench.py --only bounds  # three sizes, Zexi vs C (vs Rust)
+zexic run --no-cache examples/hello.zx    # bypass the warm-run cache
 zexic run tests/vec_visit.zx      # visiting a Vec<String> by borrow
 zexic run tests/prelude_methods.zx  # unwrap / is_ok / panic
+zexic run tests/ref_pattern.zx   # ref / ref mut bindings borrow payloads
 
 scripts/leaks.sh tests/closures.zx   # ASan + LeakSanitizer summary
 scripts/leaks.sh tests/vec.zx        # ... and a clean control
+scripts/ubsan.sh                     # UBSan sweep over every shipped program
+scripts/ubsan.sh tests/shift.zx      # ... or one program
 ```
 
 `scripts/leaks.sh` builds the program as one translation unit with

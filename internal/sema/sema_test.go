@@ -2,6 +2,7 @@ package sema_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"zexi/internal/diag"
@@ -1243,6 +1244,58 @@ func TestDidYouMeanStillErrors(t *testing.T) {
 	}
 }
 
+// TestSuggestionsCoverFieldsVariantsMethodsAndTypes checks that a spelling
+// mistake gets a suggestion at every name-shaped diagnostic, not just for bare
+// function names.
+func TestSuggestionsCoverFieldsVariantsMethodsAndTypes(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "field",
+			src: `struct Point { x: i64, y: i64 }
+fn main() -> i32 { let p = Point { x: 1, y: 2 }; println(p.xx); 0 }`,
+			want: "did you mean `x`",
+		},
+		{
+			name: "method",
+			src: `struct Point { x: i64 }
+impl Point { fn norm(&self) -> i64 { self.x } }
+fn main() -> i32 { let p = Point { x: 1 }; println(p.nrom()); 0 }`,
+			want: "did you mean `norm`",
+		},
+		{
+			name: "variant",
+			src: `enum Color { Red, Green }
+fn main() -> i32 { let c = Color::Red; match c { Color::Reed => {}, _ => {} } 0 }`,
+			want: "did you mean `Red`",
+		},
+		{
+			name: "type",
+			src: `struct Point { x: i64 }
+fn main() -> i32 { let p: Pont = Point { x: 1 }; 0 }`,
+			want: "did you mean `Point`",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file, pd := parser.Parse(0, 0, []byte(tc.src))
+			if len(pd) > 0 {
+				t.Fatalf("unexpected parse diagnostics: %v", codesOf(pd))
+			}
+			_, ds := sema.Check(file)
+			for _, d := range ds {
+				if strings.Contains(d.Message, tc.want) {
+					return
+				}
+			}
+			t.Fatalf("no diagnostic contained %q; got %v", tc.want, ds)
+		})
+	}
+}
+
 func TestGenericTemplatesAreDeclaredNotEmitted(t *testing.T) {
 	src := `struct Pair<A, B> { first: A, second: B }
 enum Opt<T> { Some(T), None }
@@ -1295,11 +1348,19 @@ fn main() -> i32 {
 	}
 }
 
-func TestGenericBoundsRejected(t *testing.T) {
+func TestGenericBoundsValidateTrait(t *testing.T) {
+	// A bound naming an undefined trait is rejected; a defined one is accepted
+	// and checked when the generic is instantiated with a concrete type.
 	_, codes := check(t, `fn max<T: Ord>(a: T, b: T) -> T { a }
 fn main() -> i32 { 0 }`)
-	if !has(codes, "E0900") {
-		t.Fatalf("expected E0900 for a bound, got %v", codes)
+	if !has(codes, "E0405") {
+		t.Fatalf("expected E0405 for an unknown trait bound, got %v", codes)
+	}
+	_, codes = check(t, `trait Ord { fn cmp(&self) -> i64; }
+fn max<T: Ord>(a: T, b: T) -> T { a }
+fn main() -> i32 { 0 }`)
+	if len(codes) != 0 {
+		t.Fatalf("a defined trait bound should type-check, got %v", codes)
 	}
 }
 

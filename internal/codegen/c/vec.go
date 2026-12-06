@@ -310,7 +310,7 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	vn := vecTypeName(t)
 	recv := g.vecReceiverValue(x.Recv)
 	var prologue, epilogue string
-	if !isPlaceExpr(x.Recv) && !vecBorrowedReceiver(g.info.TypeOf(x.Recv)) {
+	if !ast.IsPlace(x.Recv) && !vecBorrowedReceiver(g.info.TypeOf(x.Recv)) {
 		tm := g.tmpName()
 		prologue = ctype(t) + " " + tm + " = " + recv + "; "
 		recv = tm
@@ -496,7 +496,7 @@ func (g *gen) vecForLoop(x *ast.LoopExpr) string {
 		return ""
 	}
 	recv := g.vecReceiverValue(x.Iter)
-	if !isPlaceExpr(x.Iter) && !vecBorrowedReceiver(g.info.TypeOf(x.Iter)) {
+	if !ast.IsPlace(x.Iter) && !vecBorrowedReceiver(g.info.TypeOf(x.Iter)) {
 		// Materialize the temporary and register it in the *enclosing* drop
 		// frame, so a `break` out of the loop still frees it at scope exit.
 		tm := g.tmpName()
@@ -504,12 +504,19 @@ func (g *gen) vecForLoop(x *ast.LoopExpr) string {
 		g.registerDrop(tm, it)
 		recv = tm
 	}
+	// `for s in &v` binds `&T` to the live element, so an owning element type
+	// can be visited without copying or moving it.
+	borrowed := borrowIterElem(g.info.TypeOf(x.Iter)) != nil
 	g.pushScope()
 	name := g.bindLoopVar(x.Pat)
 	ctr := g.tmpName()
 	g.w.line("for (size_t %s = 0; %s < (size_t)(%s).len; %s++) {", ctr, ctr, recv, ctr)
 	g.w.indent++
-	g.w.line("%s %s = (%s).ptr[%s];", ctype(it.Elem), name, recv, ctr)
+	if borrowed {
+		g.w.line("%s %s = &(%s).ptr[%s];", ctype(types.RefTo(it.Elem, false)), name, recv, ctr)
+	} else {
+		g.w.line("%s %s = (%s).ptr[%s];", ctype(it.Elem), name, recv, ctr)
+	}
 	res := g.loopResult(x)
 	brk, cont := g.openLoop(res)
 	g.blockStmts(x.Body, nil)
@@ -527,7 +534,7 @@ func (g *gen) vecLenValue(x *ast.CallExpr) string {
 	if len(x.Args) != 1 {
 		return "0"
 	}
-	if isPlaceExpr(x.Args[0]) || vecBorrowedReceiver(g.info.TypeOf(x.Args[0])) {
+	if ast.IsPlace(x.Args[0]) || vecBorrowedReceiver(g.info.TypeOf(x.Args[0])) {
 		return "(" + g.vecReceiverValue(x.Args[0]) + ").len"
 	}
 	t := g.info.TypeOf(x.Args[0])

@@ -211,16 +211,18 @@ only.
 
 ## 13.7 What is not lowered yet
 
-As of this writing, `tests/`+`examples/`+`bench/` lower 413 of 444 reachable
-functions. Interpolation removed eight previous blockers; four functions that
-previously lowered are now reported because their partial moves could otherwise
-double-drop. The remaining causes include:
+`tests/`+`examples/`+`bench/` lower most reachable functions; the
+unsupported list is the progress metric, and lowering reports the exact count
+per program (`zexic emit --emit=mir <file>`). A `match` reached through a
+borrow now lowers (a pointer to the referent is matched in place, and `ref`
+bindings arrive as `Ref{Place: ..}` over a deref projection); the remaining
+causes include:
 
 | Cause | Notes |
 | --- | --- |
 | Indirect calls through function values | needs a callee *operand* in `Call`, not just a `FuncRef` |
 | `defer` | needs scope-exit action lists ordered before drops |
-| `for x in collection` | needs an iterator protocol (or an index loop over `len`) |
+| `for x in collection` | the C backend lowers arrays, slices, `Vec`, and `&Vec`/`&[T; N]`; MIR still needs an iterator protocol (or an index loop over `len`) |
 | Indexing `Vec`/`HashMap` | currently array-only; would become a runtime intrinsic |
 | Tuple values | tuples are not implemented in the language yet |
 | Partial moves | see §13.4 |

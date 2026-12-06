@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	zenc "zexi/internal/codegen/c"
 	"zexi/internal/diag"
 	"zexi/internal/driver"
 )
@@ -51,6 +52,169 @@ func wantOutput(t *testing.T, name, src, want string) {
 	if got != want {
 		t.Fatalf("%s output mismatch\n got: %q\nwant: %q", name, got, want)
 	}
+}
+
+// TestBoundsCheckElimination checks the conservative subset: a fixed array
+// indexed by a `for i in 0..N` variable, and a shared slice indexed by a
+// `for i in 0..s.len()` variable, need no run-time check. The counters must
+// agree with the emitted C.
+func TestBoundsCheckElimination(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "bce.zx")
+	prog := `fn main() -> i32 {
+    let mut a: [i64; 16] = [0; 16];
+    for i in 0..16 {
+        a[i] = i as i64;
+    }
+    let s: &[i64] = &a;
+    let mut n: i64 = 0;
+    for i in 0..s.len() {
+        n += s[i];
+    }
+    println(n);
+    0
+}
+`
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stats zenc.BoundsStats
+	em := diag.NewEmitter()
+	art, ok := driver.FrontEndFiles([]string{src}, driver.Options{Bounds: &stats}, em)
+	if !ok {
+		var sb strings.Builder
+		em.Render(&sb, em.FirstFileID())
+		t.Fatalf("front end reported errors:\n%s", sb.String())
+	}
+	if stats.Elided != 2 || stats.Checked != 0 {
+		t.Fatalf("bounds stats = %d elided, %d kept; want 2 and 0", stats.Elided, stats.Checked)
+	}
+	// One occurrence is the helper's definition; a second would be a call.
+	if got := strings.Count(art.CSrc, "zx_bounds("); got != 1 {
+		t.Fatalf("generated C has %d zx_bounds occurrences, want only the definition", got)
+	}
+}
+
+// TestBoundsCheckRequiresSameObject is the aliasing guard: a fact about
+// `s.len()` where s views a different array must not elide the check on `a`.
+func TestBoundsCheckRequiresSameObject(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "bce_alias.zx")
+	prog := `fn main() -> i32 {
+    let a: [i64; 2] = [0; 2];
+    let b: [i64; 4] = [0; 4];
+    let s: &[i64] = &b;
+    for i in 0..s.len() {
+        println(a[i]);
+    }
+    0
+}
+`
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stats zenc.BoundsStats
+	em := diag.NewEmitter()
+	if _, ok := driver.FrontEndFiles([]string{src}, driver.Options{Bounds: &stats}, em); !ok {
+		var sb strings.Builder
+		em.Render(&sb, em.FirstFileID())
+		t.Fatalf("front end reported errors:\n%s", sb.String())
+	}
+	if stats.Elided != 0 || stats.Checked != 1 {
+		t.Fatalf("bounds stats = %d elided, %d kept; want 0 and 1", stats.Elided, stats.Checked)
+	}
+}
+
+// TestBoundsCheckStaysAfterAssignment makes sure the proof is dropped when the
+// loop variable is written inside the body, and that a genuinely dynamic index
+// still panics rather than reading out of bounds.
+func TestBoundsCheckStaysAfterAssignment(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "bce_mut.zx")
+	prog := `fn main() -> i32 {
+    let mut a: [i64; 4] = [0; 4];
+    for i in 0..4 {
+        a[i] = 0;
+        i = 9;
+        a[i] = 1;
+    }
+    0
+}
+`
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stats zenc.BoundsStats
+	em := diag.NewEmitter()
+	if _, ok := driver.FrontEndFiles([]string{src}, driver.Options{Bounds: &stats}, em); !ok {
+		var sb strings.Builder
+		em.Render(&sb, em.FirstFileID())
+		t.Fatalf("front end reported errors:\n%s", sb.String())
+	}
+	if stats.Elided != 1 || stats.Checked != 1 {
+		t.Fatalf("bounds stats = %d elided, %d kept; want 1 and 1", stats.Elided, stats.Checked)
+	}
+
+	got, ee := buildAndRun(t, "bce_oob", `fn main() -> i32 {
+    let a: [i64; 4] = [0; 4];
+    let i: i64 = 9;
+    println(a[i as usize]);
+    0
+}
+`, driver.Options{})
+	if ee == nil {
+		t.Fatalf("out-of-bounds index did not fail; output %q", got)
+	}
+	if !strings.Contains(got, "index 9 out of bounds for length 4") {
+		t.Fatalf("missing bounds panic, got %q", got)
+	}
+}
+
+// TestStdTextCounters covers the text helpers used by wc-style tools,
+// including the no-trailing-newline case and ASCII whitespace runs.
+func TestStdTextCounters(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use text;
+fn main() {
+    println(text::count_lines(""));
+    println(text::count_lines("a"));
+    println(text::count_lines("a\n"));
+    println(text::count_lines("a\nb\n"));
+    println(text::count_lines("a\nb"));
+    println(text::count_words(""));
+    println(text::count_words("  \n\t"));
+    println(text::count_words("a b\nc"));
+    println(text::count_words("a  b"));
+}
+`
+	wantOutput(t, "text_counters", src, "0\n0\n1\n2\n1\n0\n0\n3\n2\n")
+}
+
+// TestPrintBorrowedStringTemporary covers the print path that binds a
+// `String` temporary behind `as_str()` and drops it after printing. The value
+// has to be printed correctly, and the generated code must release the receiver
+// rather than leaking it.
+func TestPrintBorrowedStringTemporary(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    println((String::from("a") + "bc").as_str());
+    println(f"value={(String::from("x") + "yz").as_str()}");
+}
+`
+	wantOutput(t, "borrowed_temporary", src, "abc\nvalue=xyz\n")
+
+	// The same expression must still produce a valid result when it escapes
+	// as a `str`; that path intentionally keeps the temporary alive.
+	escape := `fn make() -> str {
+    return (String::from("a") + "bc").as_str();
+}
+fn main() { println(make()); }
+`
+	wantOutput(t, "borrowed_escape", escape, "abc\n")
 }
 
 // TestNestedLoopVariablesKeepTheirScope is a regression test for a
@@ -129,6 +293,25 @@ fn main() -> i32 {
 }
 `
 	wantOutput(t, "match_shadow", src, "100 99\n5 1\n5\n")
+}
+
+// TestFloatToIntCastInRange checks that the guard on float-to-integer casts
+// accepts every value whose truncation fits, including negative fractions and
+// the top of an unsigned range, for both float widths.
+func TestFloatToIntCastInRange(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() -> i32 {
+    println(3.9 as i64);
+    println(-3.9 as i64);
+    println(255.9 as u8);
+    let f: f32 = 3.5;
+    println(f as i32);
+    0
+}
+`
+	wantOutput(t, "float_cast", src, "3\n-3\n255\n3\n")
 }
 
 // TestRuntimePanics checks that a run-time fault reports itself, keeps the
@@ -215,6 +398,66 @@ func TestRuntimePanics(t *testing.T) {
 }
 `,
 			want: "before\nzexi panic: attempt to divide with overflow\n",
+		},
+		{
+			name: "compound_shift_count",
+			src: `fn main() -> i32 {
+    let mut x: i64 = 1;
+    let n = arg_count() as i64 + 63;
+    println("before");
+    x <<= n;
+    println(x);
+    0
+}
+`,
+			want: "before\nzexi panic: attempt to shift left with overflow\n",
+		},
+		{
+			name: "compound_shift_count_right",
+			src: `fn main() -> i32 {
+    let mut x: i64 = 1;
+    let n = arg_count() as i64 + 63;
+    println("before");
+    x >>= n;
+    println(x);
+    0
+}
+`,
+			want: "before\nzexi panic: attempt to shift right with overflow\n",
+		},
+		{
+			name: "float_to_int_out_of_range",
+			src: `fn main() -> i32 {
+    let f: f64 = 1e300;
+    println("before");
+    println(f as i64);
+    0
+}
+`,
+			want: "before\nzexi panic: attempt to cast a float out of range\n",
+		},
+		{
+			name: "float_to_float_overflow",
+			src: `fn main() -> i32 {
+    let f: f64 = 1e300;
+    println("before");
+    let g = f as f32;
+    println(g);
+    0
+}
+`,
+			want: "before\nzexi panic: attempt to cast a float out of range\n",
+		},
+		{
+			name: "float_to_int_nan",
+			src: `fn main() -> i32 {
+    let f: f64 = 0.0 / 0.0;
+    println("before");
+    println(f as i64);
+    0
+}
+`,
+			want: "before\nzexi panic: attempt to cast a float out of range\n",
 		},
 		{
 			name: "vec_capacity_overflow",

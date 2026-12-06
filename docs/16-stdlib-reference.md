@@ -2,7 +2,7 @@
 
 Every module below is built into the compiler: `use <module>;` needs no project
 setup, no package download, and no extra C file. A module whose work is done in
-C (`sys`, `regex`, `json`, `net`, `http`, `thread`) carries that C inside its own
+C (`sys`, `regex`, `json`, `net`, `http`, `thread`, `sync`, `async`) carries that C inside its own
 `.zx` file as a `c """..."""` block, so importing the module is all it takes to
 link it. Any library can do the same — see [`17-extending.md`](17-extending.md).
 
@@ -162,7 +162,7 @@ Template rules: `{{name}}` is escaped, `{{name|raw}}` is inserted verbatim,
 | `serve_file(path)`, `serve_static(root, url_path)`, `serve_page(root, url_path)` | file responses |
 | `serve_dir(root, port)`, `serve_dir_n`, `serve_dir_local` | serve a folder with no code |
 | `project_path(path)` | resolve a relative folder against the entry directory |
-| `parse_request(raw) -> Request`, `read_request(&conn)`, `send_response(&conn, &resp)` | low level |
+| `parse_request(raw) -> Request`, `read_request(&conn)`, `send_response(&conn, &resp)`, `send_response_head(&conn, &resp)` | low level (`send_response_head` writes headers only, for HEAD) |
 | `requests_served()`, `connections_served()`, `stop_serving()`, `serving_stopped()`, `reset_stats()` | pool control |
 
 `Request` exposes `method`, `path`, `body`, `headers`, `query`, and methods
@@ -215,11 +215,56 @@ and object key order is preserved.
 | `Thread::new/spawn/join` | the handle form |
 | `chan_new(cap)` → `Chan` | bounded channel |
 | `Chan::send/recv/try_recv/close/len/closed` | channel operations |
+| `Chan::recv_timeout/send_timeout`, `chan_send_timeout`, `chan_select2` | bounded waits and two-channel select (see [`21-typed-sync.md`](21-typed-sync.md)) |
 | `atomic_new`, `Atomic::add/get/set` | atomics |
 | `Pool::new(workers)`, `.submit(f, arg)`, `.wait()`, `.result(seq)`, `.map(f, lo, hi)`, `.free()` | fixed-size worker pool |
 | `cpu_count()` | available cores |
 
 Closures work as task bodies: `pool.map(|x| x * x, 0, 100)`.
+
+### 16.6a `async`
+
+| function | description |
+| --- | --- |
+| `async_spawn(f, arg)` | run `f(arg)` on a fiber; returns a task handle |
+| `await(fd)` | compiler builtin: suspend until descriptor `fd` is readable |
+| `yield_now()` | give other tasks a turn |
+| `async_run()` | drive the scheduler until all tasks finish |
+
+See [`23-async.md`](23-async.md) for the fiber model and its limits.
+
+### 16.6b `sync`
+
+| type / function | description |
+| --- | --- |
+| `Mutex::<T>::new(v)`, `.lock()`, `.try_lock()`, `.ok()`, `.free()` | typed mutual exclusion |
+| `MutexGuard::<T>::get()/get_mut()/unlock()` | the borrow handed out by `lock` |
+| `RwLock::<T>::new(v)`, `.read()/write()/try_read()/try_write()`, `.ok()/free()` | typed reader/writer lock |
+| `RwLockReadGuard` / `RwLockWriteGuard`: `get()`, `get_mut()`, `unlock()` | the two read/write guards |
+
+Guards carry the protected `T` in their type and must be released explicitly
+with `unlock()` (user-defined `Drop` is not implemented yet). Full semantics in
+[`21-typed-sync.md`](21-typed-sync.md).
+
+## 16.6c Go-style C-backed packages
+
+Go-shaped, C-backed packages. See [`24-c-backed-stdlib.md`](24-c-backed-stdlib.md).
+
+| module | surface |
+| --- | --- |
+| `bufio` | `Reader::from_fd`, `read_line`, `read_bytes`, `buffered`, `close` |
+| `process` | `Command::new`, `.arg`, `.output()`, `Output { status, stdout, stderr }` |
+| `path` | `join`, `base`, `dir`, `ext`, `clean`, `realpath`, `exists`, `is_dir`, `is_file`, `walk` |
+| `time` | `now_s`, `now_ms`, `format(epoch, strftime_layout)` |
+| `sort` | `i64`, `f64`, `by_i64`, `reverse_i64` (in-place on slices) |
+| `log` | `debug`, `info`, `warn`, `error`, `set_level`, `level` |
+| `flag` | `int`, `str`, `bool`, `parse`, `get_i64`, `get_str`, `get_bool` |
+| `strings` | `contains`, `has_prefix`, `has_suffix`, `index`, `to_upper`, `to_lower`, `trim`, `replace`, `split`, `join` |
+| `csv` | `parse_line`, `write` |
+| `strconv` | `parse_i64`, `parse_f64`, `format_i64`, `format_u64`, `format_f64`, `itoa` |
+| `glob` | `match_`, `files` |
+| `url` | `parse`, `query_get`, `encode`, `decode`, `Url` fields |
+| `container` | `List`: `push_front/back`, `pop_front/back`, `front`, `back`, `len`, `contains`, `remove`, `free`; `Heap`: `push`, `peek`, `pop`, `len`, `free` |
 
 ## 16.7 `sys`, `io`, `fs`
 
@@ -231,7 +276,12 @@ fail.
 | --- | --- |
 | `sys` | `errno`, `error_string(code)`, `error_of(code)`, `message(e)`, `read_fd`, `write_fd`, `open_read`, `open_write`, `open_append`, `close_fd`, `file_size`, `path_kind`, `write_str_fd`, `remove_path_status`, `env_get`, `env_has`, `env_or`, `env_set`, `env_unset`, `time_ms`, `time_s`, `mono_ms`, `sleep_ms`, `pid`, `millis_since`, `cwd`, `hostname`, `home_dir`, `temp_dir`, `chdir`, `mkdir`, `remove_path`, `rename_path`, `cpu_count` |
 | `io` | `read_byte`, `read_line`, `read_line_into`, `read_all`, `write(&[u8])`, `write_err(&[u8])`, `eprint`, `eprintln`, `input(prompt = "")` |
-| `fs` | `exists`, `file_len`, `read`, `write(path, &[u8])`, `append`, `copy`, `remove`, `create_dir`, `create_dir_all`, `metadata`, `MAX_BYTES` |
+| `fs` | `exists`, `is_file`, `is_dir`, `file_len`, `read`, `write(path, &[u8])`, `append`, `copy`, `remove`, `rename`, `create_dir`, `create_dir_all`, `metadata`, `MAX_BYTES` |
+
+Standard input is buffered in an 8 KiB window shared by `read_byte`,
+`read_line`, and `read_all`: reading a long file line by line costs one read
+syscall per window, not one per byte. The reader is process-global, so do not
+call it concurrently from several threads.
 
 `IoError` is `Eof`, `Interrupted`, `NotFound`, `Permission`, `IsDir`,
 `TooLarge`, or `Other(errno)`. `sys` also exports the errno constants `EINTR`,
@@ -267,7 +317,7 @@ fn main() {
 | module | functions |
 | --- | --- |
 | `fmt` | `hex(n, upper)`, `radix(n, base)`, `hex_pad`, `thousands`, `thousands_sep`, `fixed`, `sci`, `percent`, `bytes`, `duration`, `ordinal`, `pad_left/right/center(s, width, fill = ' ')`; the earlier names (`hex_lower`, `hex_upper`, `bin_str`, `oct_str`, `radix_str`, `fixed_point`, `sci_notation`, `percent_str`, `byte_size`, `duration_ms`, `align_left/right/center`) remain as aliases |
-| `text` | `to_upper`, `to_lower`, `trim_start/end/strip/trim`, `replace_all`, `replace`, `index_of`, `last_index_of`, `count_occurrences`, `contains`, `starts_with`, `ends_with`, `pad_start`, `pad_end`, `slice_text`, `compare`, `repeat_text`, `join_with`, `join`, `split`, `lines`, `is_blank`, `is_digits_only`, `is_digit/alpha/alnum/space`, `format_bool`, plus the borrowed search primitives `find_bytes(&[u8], &[u8], from)` and `match_at` |
+| `text` | `to_upper`, `to_lower`, `trim_start/end/strip/trim`, `replace_all`, `replace`, `index_of`, `last_index_of`, `count_occurrences`, `contains`, `starts_with`, `ends_with`, `pad_start`, `pad_end`, `slice_text`, `compare`, `repeat_text`, `join_with`, `join`, `split`, `lines`, `count_lines`, `count_words`, `is_blank`, `is_digits_only`, `is_digit/alpha/alnum/space`, `format_bool`, plus the borrowed search primitives `find_bytes(&[u8], &[u8], from)` and `match_at` |
 | `codec` | `hex_encode`, `hex_encode_upper`, `hex_decode`, `base64_encode`, `base64_encode_url`, `base64_decode`, `crc32`, `adler32`, `fnv1a32`, `fnv1a64`, `djb2` (each with a `_hex` form where useful); every encoder and checksum also has a `_bytes(&[u8])` form, and `hex_decode_bytes`/`base64_decode_bytes` return `Result<String, String>` instead of `""` on bad input |
 | `math` | `min(max, clamp, abs, sign, gcd, lcm, pow, sqrt, isqrt, log2_floor, popcount, trailing_zeros, leading_zeros, is_pow2, div_floor, mod_floor, div_ceil, sin, cos, tan, hypot, lerp, inverse_lerp, remap, approx_eq, floor, ceil, round, trunc, mean2)` — integer forms take an `i`/`_i` suffix or plain names (`mini`/`min_i`), float forms are unprefixed |
 | `random` | `seed_random`, `seed_from_time`, `rand_int(lo, hi)`, `rand_bool`, `rand_float`, `Rng::new` |

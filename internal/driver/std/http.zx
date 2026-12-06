@@ -169,7 +169,7 @@ pub fn parse_url(raw: str) -> Url {
     let scheme = http_lower(&scheme_raw);
     if scheme.as_str() != "http" {
         if scheme.as_str() == "https" {
-            return empty_url("https is not supported (this client is plaintext HTTP only)");
+            return empty_url("https needs libcurl: run `zexic add curl`, then use curl::get (TLS handled by the library)");
         }
         return empty_url("unsupported URL scheme");
     }
@@ -711,6 +711,7 @@ pub fn reason_phrase(status: i32) -> str {
     if status == 307 { return "Temporary Redirect"; }
     if status == 308 { return "Permanent Redirect"; }
     if status == 400 { return "Bad Request"; }
+    if status == 408 { return "Request Timeout"; }
     if status == 401 { return "Unauthorized"; }
     if status == 403 { return "Forbidden"; }
     if status == 404 { return "Not Found"; }
@@ -780,12 +781,23 @@ pub fn render_response(r: &Response) -> String {
 
 // send_response writes a complete response. Returns bytes sent, or -1.
 pub fn send_response(c: &Conn, r: &Response) -> i64 {
+    return send_response_mode(c, r, false);
+}
+
+// send_response_head writes only the status line and headers, with the same
+// Content-Length the body would have had. It is the response a HEAD request
+// gets: the client learns the size and metadata without a body on the wire.
+pub fn send_response_head(c: &Conn, r: &Response) -> i64 {
+    return send_response_mode(c, r, true);
+}
+
+fn send_response_mode(c: &Conn, r: &Response, head_only: bool) -> i64 {
     let head = response_head(r);
     let sent = c.write(head);
     if sent < 0 {
         return -1;
     }
-    if r.body.len() == 0 {
+    if head_only || r.body.len() == 0 {
         return sent;
     }
     let body_sent = c.write_raw(r.body.as_str(), r.body.len());
@@ -844,14 +856,33 @@ fn request_keep_alive(req: &Request) -> bool {
     return req.version.as_str() == "HTTP/1.1";
 }
 
+//
+// Both reads run under absolute deadlines (monotonic ms). The head gets head_ms
+// from the call; the body gets DEFAULT_TIMEOUT_MS from the end of the head. A
+// per-recv timeout restarts on every byte, so a client sending one byte at a
+// time would hold its worker forever; a deadline does not.
 pub fn read_request(c: &Conn) -> Request {
-    let head = c.read_head();
-    let mut req = parse_request(&head);
+    return read_request_within(c, HEAD_TIMEOUT_MS);
+}
+
+// read_request_within is read_request with the head budget chosen by the caller
+// (a server passes its header_timeout).
+pub fn read_request_within(c: &Conn, head_ms: i32) -> Request {
+    let head_deadline = zxh_now_ms() + (head_ms as i64);
+    let head = c.read_head_until(head_deadline);
+    return read_request_from(c, &head);
+}
+
+// read_request_from parses a head the caller has already accumulated and then
+// reads any body. The worker pool's poller buffers a slow head a piece at a
+// time, so a half-sent request never occupies a worker while it trickles in.
+pub fn read_request_from(c: &Conn, head: &String) -> Request {
+    let mut req = parse_request(head);
     req.head_bytes = head.len();
     // read_head stops one byte short of its buffer, so the last possible
     // length is MAX_HEAD - 1.
-    req.head_overflow = head.len() >= MAX_HEAD - 1 && head_end(&head) < 0;
-    req.head_incomplete = head_end(&head) < 0;
+    req.head_overflow = head.len() >= MAX_HEAD - 1 && head_end(head) < 0;
+    req.head_incomplete = head_end(head) < 0;
     // The head deadline is short; a body is being sent by a client that already
     // spoke, so it gets the ordinary I/O timeout.
     c.set_timeout(DEFAULT_TIMEOUT_MS);
@@ -860,7 +891,8 @@ pub fn read_request(c: &Conn) -> Request {
         let have = req.body.len() as i64;
         if have < want {
             let take = want - have;
-            let more = c.read_exact(take as usize);
+            let body_deadline = zxh_now_ms() + (DEFAULT_TIMEOUT_MS as i64);
+            let more = c.read_exact_until(take as usize, body_deadline);
             req.body.push_str(more);
         }
     }
@@ -1478,6 +1510,77 @@ impl Router {
         return serve_workers_n(self, workers, max_requests, a.port, a.host.as_str());
     }
 
+    // try_route matches one method against the route table and runs its
+    // handler. It returns None when no route for that method matches.
+    fn try_route(&self, method: str, path: &String, req: &mut Request) -> Option<Response> {
+        let mut i: usize = 0;
+        while i < (self.count as usize) {
+            if self.methods[i] == method {
+                let mut captured = String::new();
+                if route_match(self.paths[i], path, &mut captured) {
+                    req.params = captured;
+                    let handler = self.handlers[i];
+                    return Some(handler(req));
+                }
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    // allowed_methods is the Allow header for a path that matched no route:
+    // every method registered for that path, with HEAD implied by GET. A
+    // static mount is read-only, so it contributes GET and HEAD. An empty
+    // result means the path is genuinely unknown.
+    fn allowed_methods(&self, path: &String) -> String {
+        let mut get = false;
+        let mut head = false;
+        let mut extras = String::new();
+        let mut seen = String::new();
+        let mut i: usize = 0;
+        while i < (self.count as usize) {
+            let mut captured = String::new();
+            if route_match(self.paths[i], path, &mut captured) {
+                let m = self.methods[i];
+                if m == "GET" {
+                    get = true;
+                } else if m == "HEAD" {
+                    head = true;
+                } else if !allow_seen(&seen, m) {
+                    allow_mark(&mut seen, m);
+                    push_allow(&mut extras, m);
+                }
+            }
+            i += 1;
+        }
+        let mut mounted = false;
+        let mut k: usize = 0;
+        while k < (self.mount_count as usize) {
+            if path.starts_with(self.mounts[k]) {
+                mounted = true;
+            }
+            k += 1;
+        }
+        if mounted {
+            get = true;
+        }
+
+        let mut out = String::new();
+        if get {
+            push_allow(&mut out, "GET");
+        }
+        if get || head {
+            push_allow(&mut out, "HEAD");
+        }
+        if extras.len() > 0 {
+            if out.len() > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(extras.as_str());
+        }
+        return out;
+    }
+
     pub fn add(&mut self, method: str, path: str, handler: fn(&Request) -> Response) {
         if self.count >= MAX_ROUTES {
             return;
@@ -1535,26 +1638,31 @@ impl Router {
             }
             b += 1;
         }
-
         let mut res = Response::empty(404);
         let mut matched = false;
-        let mut i: usize = 0;
-        while i < (self.count as usize) {
-            if self.methods[i] == req.method.as_str() {
-                let mut captured = String::new();
-                if route_match(self.paths[i], &path, &mut captured) {
-                    req.params = captured;
-                    let handler = self.handlers[i];
-                    res = handler(req);
-                    matched = true;
-                    break;
-                }
+        let method = req.method.clone();
+        match self.try_route(method.as_str(), &path, req) {
+            Some(r) => {
+                res = r;
+                matched = true;
             }
-            i += 1;
+            None => {}
         }
-        if !matched {
+        // HEAD is a GET without the response body. An explicit HEAD route wins;
+        // otherwise the GET handler supplies the headers and Content-Length.
+        if !matched && method.as_str() == "HEAD" {
+            match self.try_route("GET", &path, req) {
+                Some(r) => {
+                    res = r;
+                    matched = true;
+                }
+                None => {}
+            }
+        }
+        if !matched && (method.as_str() == "GET" || method.as_str() == "HEAD") {
             // The longest matching prefix wins, so `/static` beats a `/` mount
-            // no matter which was registered first.
+            // no matter which was registered first. A mount is a read-only
+            // resource, so other methods fall through to 405 below.
             let mut best: i64 = -1;
             let mut best_len: usize = 0;
             let mut m: usize = 0;
@@ -1569,6 +1677,17 @@ impl Router {
             if best >= 0 {
                 let rest = path.substr(best_len, SUBSTR_ALL);
                 res = serve_page(self.roots[best as usize], rest.as_str());
+                matched = true;
+            }
+        }
+        if !matched {
+            // The path exists under another method (or as a static mount), so
+            // this is 405 with the methods that would work, not a plain 404.
+            let allow = self.allowed_methods(&path);
+            if allow.len() > 0 {
+                let mut r = Response::empty(405);
+                r.set_header("Allow", allow.as_str());
+                res = r;
                 matched = true;
             }
         }
@@ -1592,33 +1711,20 @@ impl Router {
     // what happened: 1 = a request was served and the connection stays open
     // (keep-alive), 0 = a request was served and the connection must close,
     // -1 = nothing arrived (a probe or a clean EOF) and nothing was sent.
-    fn serve_one(&self, c: &Conn, first: bool) -> i32 {
-        if first {
-            if !c.wait_readable(FIRST_BYTE_MS) {
-                return -1;
-            }
-        } else {
-            let mut waited: i32 = 0;
-            while waited < KEEPALIVE_IDLE_MS {
-                if zxh_stopping() == 1 {
-                    return -1;
-                }
-                let slice = if KEEPALIVE_IDLE_MS - waited < WORKER_POLL_MS {
-                    KEEPALIVE_IDLE_MS - waited
-                } else {
-                    WORKER_POLL_MS
-                };
-                if c.wait_readable(slice) {
-                    break;
-                }
-                waited += slice;
-            }
-            if waited >= KEEPALIVE_IDLE_MS {
-                return -1;
-            }
-        }
+    //
+    // serve_one does not wait for the first byte: the caller has already seen
+    // the socket readable (the pool poller, or await_request on the serial path).
+    fn serve_one(&self, c: &Conn, served: i64, started: i64) -> i32 {
         c.set_timeout(self.header_timeout_ms);
-        let mut req = read_request(c);
+        let head = c.read_head_until(zxh_now_ms() + (self.header_timeout_ms as i64));
+        return self.serve_one_with_head(c, served, started, &head);
+    }
+
+    // serve_one_with_head dispatches a request whose head is already in memory.
+    // The serial path reads the head above; the worker pool's poller accumulates
+    // it with non-blocking reads so a trickling client holds no worker.
+    fn serve_one_with_head(&self, c: &Conn, served: i64, started: i64, head: &String) -> i32 {
+        let mut req = read_request_from(c, head);
         if req.head_overflow {
             let too_big = Response::empty(431);
             send_response(c, &too_big);
@@ -1657,10 +1763,20 @@ impl Router {
         }
         // A chunked request body is not consumed byte-exact, so the connection
         // cannot be reused safely: answer, drain, and close.
-        let keep = request_keep_alive(&req) && !req.chunked();
+        // The decision is made before the response is written, so the response
+        // that uses up the connection's last slot says `Connection: close`. A
+        // client that is told keep-alive must be able to send another request.
+        let within_limits = served + 1 < MAX_REQUESTS_PER_CONN
+            && zxh_now_ms() - started < (CONNECTION_LIFETIME_MS as i64)
+            && zxh_stopping() == 0;
+        let keep = request_keep_alive(&req) && !req.chunked() && within_limits;
         let mut res = self.dispatch(&mut req);
         res.keep_alive = keep;
-        send_response(c, &res);
+        if req.method.as_str() == "HEAD" {
+            send_response_head(c, &res);
+        } else {
+            send_response(c, &res);
+        }
         if req.chunked() {
             // A malformed chunked body can leave bytes in the socket; draining
             // makes close() send FIN, so the status line survives.
@@ -1671,6 +1787,36 @@ impl Router {
             return 1;
         }
         return 0;
+    }
+
+    // await_request blocks until the connection has a request to read, or gives
+    // up: the first byte gets the header budget, a keep-alive connection gets
+    // KEEPALIVE_IDLE_MS. It returns false when nothing arrived in time. Only the
+    // serial path waits this way; pool workers are handed ready connections.
+    fn await_request(&self, c: &Conn, first: bool) -> bool {
+        if first {
+            // A real client may take longer than FIRST_BYTE_MS to send its
+            // request (slow links, a busy peer), so the first byte gets the same
+            // budget as the whole head. A silent socket is still dropped without
+            // an answer once that budget runs out.
+            return c.wait_readable(self.header_timeout_ms);
+        }
+        let mut waited: i32 = 0;
+        while waited < KEEPALIVE_IDLE_MS {
+            if zxh_stopping() == 1 {
+                return false;
+            }
+            let slice = if KEEPALIVE_IDLE_MS - waited < WORKER_POLL_MS {
+                KEEPALIVE_IDLE_MS - waited
+            } else {
+                WORKER_POLL_MS
+            };
+            if c.wait_readable(slice) {
+                return true;
+            }
+            waited += slice;
+        }
+        return false;
     }
 
     // serve handles one connection, following keep-alive: it serves requests
@@ -1697,7 +1843,10 @@ impl Router {
             if zxh_now_ms() - start > (CONNECTION_LIFETIME_MS as i64) {
                 break;
             }
-            let r = self.serve_one(c, first);
+            if !self.await_request(c, first) {
+                break;
+            }
+            let r = self.serve_one(c, served, start);
             if r < 0 {
                 break;
             }
@@ -1918,6 +2067,21 @@ extern "C" fn zxh_stop();
 extern "C" fn zxh_clear_stop();
 extern "C" fn zxh_stopping() -> i32;
 extern "C" fn zxh_now_ms() -> i64;
+extern "C" fn zxh_pool_begin();
+extern "C" fn zxh_poll_run(listen_fd: i32, header_ms: i32, idle_ms: i32, life_ms: i32) -> i64;
+extern "C" fn zxh_pool_next() -> i64;
+extern "C" fn zxh_conn_fd(h: i64) -> i32;
+// Copies the head bytes the poller accumulated for `h` into `buf` and returns
+// their count (0 for a connection closed before it sent anything).
+extern "C" fn zxh_take_head(h: i64, buf: &mut [u8; 8192], cap: usize) -> i32;
+extern "C" fn zxh_conn_served(h: i64) -> i64;
+extern "C" fn zxh_conn_started(h: i64) -> i64;
+extern "C" fn zxh_conn_done(h: i64, code: i32);
+// The connection engine lives in C: it owns accept(), polling, partial-head
+// buffering, and the worker threads, and calls the generated request handler
+// above for each finished head. Returns non-zero when it could not start.
+extern "C" fn zxh_engine_run(listen_fd: i32, workers: i32, mux: *Router, idle_ms: i32, life_ms: i32) -> i32;
+extern "C" fn zxh_pool_end();
 
 // WORKER_POLL_MS bounds how long a worker waits on an idle listener before it
 // re-checks the stop flag, so a pool shuts down promptly instead of hanging on
@@ -1973,41 +2137,62 @@ fn pin_router(src: &Router, dst: *Router) {
     (*dst).header_timeout_ms = src.header_timeout_ms;
 }
 
-// drain is the worker loop: accept bounded so the stop flag is noticed, serve
-// one request per connection, count it, and repeat. It returns how many
-// requests this worker served.
-fn drain(mux: *Router, listener_fd: i64) -> i64 {
-    let mut server = Server::from_fd(listener_fd as i32);
+// pool_worker answers requests for the router in `slot` (slot 0 is the default
+// mux). It takes a connection from the poller only when a request is waiting,
+// answers one request, and hands the connection back for keep-alive or closes
+// it. It never sleeps on an idle client, so a keep-alive connection does not
+// hold a worker. It returns how many requests this worker answered.
+fn pool_worker(_listener_fd: i64, slot: i64) -> i64 {
+    let mux = zxh_mux_slot(slot as i32);
     let mut served: i64 = 0;
     loop {
-        if zxh_stopping() == 1 {
+        let h = zxh_pool_next();
+        if h == 0 {
             break;
         }
-        let mut conn = server.accept_timeout(WORKER_POLL_MS);
-        if !conn.is_open() {
-            continue;
+        let conn = Conn::from_fd(zxh_conn_fd(h));
+        let before = zxh_conn_served(h);
+        let started = zxh_conn_started(h);
+        // The poller owns head accumulation: by the time a connection reaches
+        // a worker its full head is already buffered, so dispatch never waits
+        // on a slow sender. A peer that only opened the socket (n == 0) is
+        // answered with nothing and closed.
+        let mut buf: [u8; 8192] = [0; 8192];
+        let n = zxh_take_head(h, &mut buf, 8192);
+        let mut head = String::new();
+        if n > 0 {
+            head.push_bytes(buf[0..n as usize]);
         }
-        zxh_count_conn();
-        served += mux.serve_count(&conn);
-        conn.close();
+        let r = mux.serve_one_with_head(&conn, before, started, &head);
+        if r >= 0 {
+            zxh_count_requests(1);
+            served += 1;
+            let budget = zxh_budget();
+            if budget > 0 && zxh_requests_served() >= budget {
+                // Pool-wide budget reached: this request is answered, so stop
+                // the pool instead of letting more connections in.
+                zxh_stop();
+            }
+        }
+        // 1 = keep the connection (back to the poller), 0 = close after the
+        // answer, -1 = nothing was sent (probe or EOF): close.
+        zxh_conn_done(h, r);
     }
     return served;
 }
 
-// worker_slot serves a router that was pinned into a slot.
-fn worker_slot(listener_fd: i64, slot: i64) -> i64 {
-    return drain(zxh_mux_slot(slot as i32), listener_fd);
+// pool_poller owns accept() and idle keep-alive sockets for the pool (see
+// zxh_poll_run). It returns when the pool stops.
+fn pool_poller(listener_fd: i64, slot: i64) -> i64 {
+    let mux = zxh_mux_slot(slot as i32);
+    zxh_poll_run(listener_fd as i32, (*mux).header_timeout_ms, KEEPALIVE_IDLE_MS, CONNECTION_LIFETIME_MS);
+    return 0;
 }
 
-// worker_default serves the process-wide default mux, which lives in a fixed
-// slot already, so nothing needs pinning.
-fn worker_default(listener_fd: i64, slot: i64) -> i64 {
-    return drain(default_router(), listener_fd);
-}
-
-// run_pool starts `workers` threads on one listener and joins them. A
-// max_requests of 0 means "serve until stopped".
-fn run_pool(fd: i64, workers: i32, max_requests: i64, entry: fn(i64, i64) -> i64, slot: i32) -> i32 {
+// run_pool hands the listener to the C engine. A max_requests of 0 means
+// "serve until stopped". The engine owns accept, polling, head buffering, and
+// the worker threads; it calls `Router::serve_one_with_head` for each request.
+fn run_pool(fd: i64, workers: i32, max_requests: i64, slot: i32) -> i32 {
     let mut n = workers;
     if n <= 0 {
         // Two threads per core covers the common case where a handler waits on
@@ -2021,34 +2206,19 @@ fn run_pool(fd: i64, workers: i32, max_requests: i64, entry: fn(i64, i64) -> i64
         n = MAX_WORKERS;
     }
     zxh_set_budget(max_requests);
-    let mut handles: [i64; 64] = [0; 64];
-    let mut started: i32 = 0;
-    let mut i: i32 = 0;
-    while i < n {
-        let h = thread::spawn2(entry, fd, slot as i64);
-        if h == 0 {
-            break;
-        }
-        handles[i as usize] = h;
-        started += 1;
-        i += 1;
-    }
-    if started == 0 {
-        // The thread table is full or pthread_create failed: serve inline so
-        // the program still makes progress.
-        let mux = zxh_mux_slot(slot);
+    zxh_pool_begin();
+    let mux = zxh_mux_slot(slot);
+    let rc = zxh_engine_run(fd as i32, n, mux, KEEPALIVE_IDLE_MS, CONNECTION_LIFETIME_MS);
+    zxh_pool_end();
+    zxh_set_budget(0);
+    zxh_clear_stop();
+    if rc != 0 {
+        // pthread_create failed: fall back to the serial loop so the program
+        // still makes progress instead of hanging on a listener nobody serves.
         drain_until_budget(mux, fd, max_requests);
         zxh_set_budget(0);
         zxh_clear_stop();
-        return 0;
     }
-    let mut j: i32 = 0;
-    while j < started {
-        thread::join(handles[j as usize]);
-        j += 1;
-    }
-    zxh_set_budget(0);
-    zxh_clear_stop();
     return 0;
 }
 
@@ -2103,7 +2273,7 @@ pub fn serve_workers_n(router: &Router, workers: i32, max_requests: i32, port: i
     }
     pin_router(router, zxh_mux_slot(slot));
     zxh_stats_reset();
-    let rc = run_pool(listener.fd() as i64, workers, max_requests as i64, worker_slot, slot);
+    let rc = run_pool(listener.fd() as i64, workers, max_requests as i64, slot);
     listener.close();
     zxh_mux_release(slot);
     return rc;
@@ -2194,6 +2364,29 @@ pub fn collect_query_into(raw: &String, out: &mut HashMap<String, String>) {
     }
 }
 
+// allow_seen reports whether method was already collected. The seen string is
+// `,METHOD,METHOD,`, so a method name cannot match part of another one.
+fn allow_seen(seen: &String, method: str) -> bool {
+    let mut needle = String::from(",");
+    needle.push_str(method);
+    needle.push_byte(44); // ','
+    return seen.contains(needle.as_str());
+}
+
+fn allow_mark(seen: &mut String, method: str) {
+    seen.push_byte(44); // ','
+    seen.push_str(method);
+    seen.push_byte(44); // ','
+}
+
+// push_allow appends a method to an Allow header, comma-separated.
+fn push_allow(out: &mut String, method: str) {
+    if out.len() > 0 {
+        out.push_str(", ");
+    }
+    out.push_str(method);
+}
+
 // last_slash is the index of the final "/" in s, or -1.
 fn last_slash(s: &String) -> i64 {
     let mut i: usize = 0;
@@ -2228,7 +2421,7 @@ pub fn listen_workers(addr: str = "0.0.0.0:8000", workers: i32 = 0) -> i32 {
     // blocking.
     listener.set_nonblocking(true);
     zxh_stats_reset();
-    let rc = run_pool(listener.fd() as i64, workers, 0, worker_default, 0);
+    let rc = run_pool(listener.fd() as i64, workers, 0, 0);
     listener.close();
     return rc;
 }
@@ -2248,7 +2441,7 @@ pub fn listen_workers_n(addr: str, workers: i32, max_requests: i32) -> i32 {
     // the budget shutdown never completes.
     listener.set_nonblocking(true);
     zxh_stats_reset();
-    let rc = run_pool(listener.fd() as i64, workers, max_requests as i64, worker_default, 0);
+    let rc = run_pool(listener.fd() as i64, workers, max_requests as i64, 0);
     listener.close();
     return rc;
 }
@@ -2621,8 +2814,21 @@ fn serve_dir_connection(c: &Conn, root: str) -> bool {
         return true;
     }
     let request_path = req.path_only();
+    if req.method.as_str() != "GET" && req.method.as_str() != "HEAD" {
+        let mut r = Response::empty(405);
+        r.set_header("Allow", "GET, HEAD");
+        send_response(c, &r);
+        if req.chunked() {
+            c.drain(DRAIN_MS);
+        }
+        return true;
+    }
     let res = serve_static(root, request_path.as_str());
-    send_response(c, &res);
+    if req.method.as_str() == "HEAD" {
+        send_response_head(c, &res);
+    } else {
+        send_response(c, &res);
+    }
     if req.chunked() {
         c.drain(DRAIN_MS);
     }
@@ -2945,10 +3151,25 @@ fn push_int(s: &mut String, n: i64) {
 // travels into a thread as a slot number.
 c """
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 
 #define ZXH_MUX_SLOTS 4
+
+/* A half-read head is bounded by the same cap as the serial path. Keeping it
+ * in the poller (not in a worker's stack) is what makes slow senders cheap. */
+#define ZXH_MAX_HEAD 8192
 
 /* Slots are written once, when a router is pinned, then read-only; 64-byte
  * alignment keeps the default mux off a pinned slot's cache line. */
@@ -3024,7 +3245,399 @@ void zxh_set_budget(int64_t n) { atomic_store(&zxh_budget_requests, n); }
 
 int64_t zxh_budget(void) { return atomic_load(&zxh_budget_requests); }
 
+/* Monotonic wall time in milliseconds. (clock() measures CPU time, which
+ * stops while every connection is idle, so it cannot time a keep-alive.) */
 int64_t zxh_now_ms(void) {
-    return (int64_t)(clock() * 1000 / CLOCKS_PER_SEC);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* ---- readiness pool ------------------------------------------------------
+ * One poller thread owns accept() and every idle keep-alive socket. It moves a
+ * socket to the ready queue only when a request is waiting on it, so a worker
+ * never sleeps on an idle client. Idle sockets cost a poll slot, not a thread.
+ * The tables grow on demand: there is no connection cap. */
+typedef struct zxh_conn {
+    int fd;
+    int64_t served;      /* requests answered on this connection */
+    int64_t started;     /* monotonic ms when accepted */
+    int64_t idle_since;  /* monotonic ms when it last went idle */
+    char *head;          /* bytes of a head received so far (lazily allocated) */
+    size_t head_len;
+    int64_t head_deadline; /* budget for a head that has started arriving */
+} zxh_conn;
+
+static pthread_mutex_t zxh_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t zxh_pool_cv = PTHREAD_COND_INITIALIZER;
+static zxh_conn **zxh_idle = NULL;
+static size_t zxh_idle_n = 0, zxh_idle_cap = 0;
+static zxh_conn **zxh_ready = NULL;
+static size_t zxh_ready_n = 0, zxh_ready_cap = 0;
+static int zxh_wake[2] = {-1, -1};
+
+static int zxh_grow(zxh_conn ***arr, size_t *n, size_t *cap) {
+    if (*n < *cap) return 1;
+    size_t nc = *cap ? *cap * 2 : 64;
+    zxh_conn **p = realloc(*arr, nc * sizeof *p);
+    if (!p) return 0;
+    *arr = p;
+    *cap = nc;
+    return 1;
+}
+
+static void zxh_wake_poller(void) {
+    char b = 1;
+    if (zxh_wake[1] >= 0) {
+        ssize_t r = write(zxh_wake[1], &b, 1);
+        (void)r;
+    }
+}
+
+static void zxh_idle_remove(zxh_conn *c) {
+    for (size_t i = 0; i < zxh_idle_n; i++) {
+        if (zxh_idle[i] == c) {
+            zxh_idle[i] = zxh_idle[--zxh_idle_n];
+            return;
+        }
+    }
+}
+
+static void zxh_conn_free(zxh_conn *c) {
+    if (c->fd >= 0) close(c->fd);
+    free(c->head);
+    free(c);
+}
+
+/* Offset just past the first blank line, or -1 while the head is partial.
+ * Scanning the prefix together with the new bytes handles a CRLFCRLF split
+ * across non-blocking reads. */
+static ptrdiff_t zxh_head_end(const char *b, size_t n) {
+    for (size_t i = 3; i < n; i++) {
+        if (b[i-3] == '\r' && b[i-2] == '\n' && b[i-1] == '\r' && b[i] == '\n')
+            return (ptrdiff_t)(i + 1);
+    }
+    return -1;
+}
+
+static void zxh_timeout_reply(int fd) {
+    static const char msg[] =
+        "HTTP/1.1 408 Request Timeout\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    size_t off = 0, total = sizeof(msg) - 1;
+    while (off < total) {
+#ifdef MSG_NOSIGNAL
+        ssize_t n = send(fd, msg + off, total - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, msg + off, total - off, 0);
+#endif
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+/* Accumulate the bytes available right now without waiting. 1 means the head
+ * is complete (or too large for the worker to answer 431), 0 means still
+ * partial, -1 means EOF/error and the socket should be closed. */
+static int32_t zxh_pending_read(zxh_conn *c, int32_t header_ms) {
+    if (c->head_len >= ZXH_MAX_HEAD) return 1; /* worker sends 431 */
+    char tmp[ZXH_MAX_HEAD];
+    ssize_t peek = recv(c->fd, tmp, ZXH_MAX_HEAD - c->head_len, MSG_PEEK | MSG_DONTWAIT);
+    if (peek < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        return -1;
+    }
+    if (peek == 0) {
+        /* A partial head on EOF still gets a 400 from the worker; an empty
+         * socket was a readiness probe and is closed silently. */
+        return c->head_len > 0 ? 1 : -1;
+    }
+    if (!c->head) {
+        c->head = (char *)malloc(ZXH_MAX_HEAD);
+        if (!c->head) return -1;
+    }
+    char both[ZXH_MAX_HEAD];
+    memcpy(both, c->head, c->head_len);
+    memcpy(both + c->head_len, tmp, (size_t)peek);
+    ptrdiff_t end = zxh_head_end(both, c->head_len + (size_t)peek);
+    size_t need = end >= 0 ? (size_t)end - c->head_len : (size_t)peek;
+    size_t got = 0;
+    while (got < need) {
+        ssize_t r = recv(c->fd, c->head + c->head_len + got, need - got, MSG_DONTWAIT);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    c->head_len += got;
+    if (c->head_len == 0) return 0;
+    if (c->head_deadline == 0) c->head_deadline = zxh_now_ms() + (int64_t)header_ms;
+    if (end >= 0 && c->head_len == (size_t)end) return 1;
+    if (c->head_len >= ZXH_MAX_HEAD) return 1; /* worker sends 431 */
+    return 0;
+}
+
+/* Hand a finished head to a worker: copy it out and release the C buffer. */
+#define ZXH_BYTES(arr) ((char *)((arr)->e))
+int32_t zxh_take_head(int64_t h, zx_arr8192_u8 *bp, size_t cap) {
+    zxh_conn *c = (zxh_conn *)(intptr_t)h;
+    int32_t n = c->head_len < cap ? (int32_t)c->head_len : (int32_t)cap;
+    if (n > 0 && c->head) memcpy(ZXH_BYTES(bp), c->head, (size_t)n);
+    free(c->head);
+    c->head = NULL;
+    c->head_len = 0;
+    c->head_deadline = 0;
+    return n;
+}
+
+static void zxh_socket_setup(int c) {
+    int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl >= 0) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+}
+
+/* zxh_pool_begin prepares the wake-up pipe. It is called once per pool. */
+void zxh_pool_begin(void) {
+    pthread_mutex_lock(&zxh_pool_mu);
+    if (zxh_wake[0] < 0 && pipe(zxh_wake) == 0) {
+        for (int i = 0; i < 2; i++) {
+            int fl = fcntl(zxh_wake[i], F_GETFL, 0);
+            fcntl(zxh_wake[i], F_SETFL, fl | O_NONBLOCK);
+        }
+    }
+    pthread_mutex_unlock(&zxh_pool_mu);
+}
+
+/* zxh_poll_run is the poller thread. It returns once the stop flag is set. */
+int64_t zxh_poll_run(int32_t listen_fd, int32_t header_ms, int32_t idle_ms, int32_t life_ms) {
+    for (;;) {
+        pthread_mutex_lock(&zxh_pool_mu);
+        if (atomic_load(&zxh_stop_flag)) {
+            for (size_t i = 0; i < zxh_idle_n; i++) zxh_conn_free(zxh_idle[i]);
+            zxh_idle_n = 0;
+            pthread_cond_broadcast(&zxh_pool_cv);
+            pthread_mutex_unlock(&zxh_pool_mu);
+            return 0;
+        }
+        size_t n = zxh_idle_n;
+        struct pollfd *pfds = malloc((n + 2) * sizeof *pfds);
+        zxh_conn **snap = malloc((n ? n : 1) * sizeof *snap);
+        if (!pfds || !snap) {
+            free(pfds);
+            free(snap);
+            pthread_mutex_unlock(&zxh_pool_mu);
+            usleep(10000);
+            continue;
+        }
+        pfds[0].fd = listen_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = zxh_wake[0];
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        for (size_t i = 0; i < n; i++) {
+            snap[i] = zxh_idle[i];
+            pfds[i + 2].fd = snap[i]->fd;
+            pfds[i + 2].events = POLLIN;
+            pfds[i + 2].revents = 0;
+        }
+        pthread_mutex_unlock(&zxh_pool_mu);
+
+        poll(pfds, n + 2, 50);
+
+        pthread_mutex_lock(&zxh_pool_mu);
+        if (pfds[1].revents & POLLIN) {
+            char buf[64];
+            while (read(zxh_wake[0], buf, sizeof buf) > 0) {
+            }
+        }
+        if (pfds[0].revents & (POLLIN | POLLERR)) {
+            for (;;) {
+                int c = accept(listen_fd, NULL, NULL);
+                if (c < 0) {
+                    /* EAGAIN ends the burst. Out of descriptors: back off so the
+                     * listener does not spin the poller until one is freed. */
+                    if (errno == EMFILE || errno == ENFILE) usleep(10000);
+                    break;
+                }
+                zxh_socket_setup(c);
+                zxh_conn *rec = calloc(1, sizeof *rec);
+                if (!rec) {
+                    close(c);
+                    break;
+                }
+                rec->fd = c;
+                rec->started = zxh_now_ms();
+                rec->idle_since = rec->started;
+                zxh_count_conn();
+                if (!zxh_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
+                    zxh_conn_free(rec);
+                    break;
+                }
+                zxh_idle[zxh_idle_n++] = rec;
+            }
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (!(pfds[i + 2].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            zxh_conn *c = snap[i];
+            /* Read what is here now. A partial head stays in this table and
+             * costs another poll, not a worker for the whole head timeout. */
+            int32_t state = zxh_pending_read(c, header_ms);
+            if (state == 0) continue;
+            zxh_idle_remove(c);
+            if (state < 0 || !zxh_grow(&zxh_ready, &zxh_ready_n, &zxh_ready_cap)) {
+                zxh_conn_free(c);
+                continue;
+            }
+            zxh_ready[zxh_ready_n++] = c;
+            pthread_cond_signal(&zxh_pool_cv);
+        }
+        /* A new connection that never speaks is closed without an answer; a
+         * keep-alive one is closed after idle_ms. A head that started arriving
+         * but did not finish gets 408, so a stalled client cannot hold a slot
+         * until the absolute connection lifetime expires. */
+        int64_t now = zxh_now_ms();
+        for (size_t i = 0; i < zxh_idle_n;) {
+            zxh_conn *c = zxh_idle[i];
+            int64_t limit = c->served == 0 ? (int64_t)header_ms : (int64_t)idle_ms;
+            int64_t since = c->idle_since;
+            if (c->head_len > 0 && c->head_deadline > 0) {
+                limit = (int64_t)header_ms;
+                since = c->head_deadline;
+            }
+            if (now - since >= limit || now - c->started >= (int64_t)life_ms) {
+                if (c->head_len > 0) zxh_timeout_reply(c->fd);
+                zxh_idle[i] = zxh_idle[--zxh_idle_n];
+                zxh_conn_free(c);
+            } else {
+                i++;
+            }
+        }
+        free(pfds);
+        free(snap);
+        pthread_mutex_unlock(&zxh_pool_mu);
+    }
+}
+
+/* zxh_pool_next blocks a worker until a connection has a request waiting. It
+ * returns a handle, or 0 once the pool is stopping. */
+int64_t zxh_pool_next(void) {
+    pthread_mutex_lock(&zxh_pool_mu);
+    for (;;) {
+        if (atomic_load(&zxh_stop_flag)) {
+            pthread_mutex_unlock(&zxh_pool_mu);
+            return 0;
+        }
+        if (zxh_ready_n > 0) {
+            zxh_conn *c = zxh_ready[0];
+            memmove(zxh_ready, zxh_ready + 1, (zxh_ready_n - 1) * sizeof *zxh_ready);
+            zxh_ready_n--;
+            pthread_mutex_unlock(&zxh_pool_mu);
+            return (int64_t)(intptr_t)c;
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000L;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&zxh_pool_cv, &zxh_pool_mu, &ts);
+    }
+}
+
+int32_t zxh_conn_fd(int64_t h) { return ((zxh_conn *)(intptr_t)h)->fd; }
+int64_t zxh_conn_served(int64_t h) { return ((zxh_conn *)(intptr_t)h)->served; }
+int64_t zxh_conn_started(int64_t h) { return ((zxh_conn *)(intptr_t)h)->started; }
+
+/* zxh_conn_done ends one request. code 1 keeps the connection (it goes back to
+ * the poller), 0 closes it after an answer, -1 closes it with nothing sent. */
+void zxh_conn_done(int64_t h, int32_t code) {
+    zxh_conn *c = (zxh_conn *)(intptr_t)h;
+    pthread_mutex_lock(&zxh_pool_mu);
+    if (code >= 0) c->served++;
+    if (code == 1 && !atomic_load(&zxh_stop_flag) &&
+        zxh_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
+        c->idle_since = zxh_now_ms();
+        c->head_len = 0;
+        c->head_deadline = 0;
+        zxh_idle[zxh_idle_n++] = c;
+        zxh_wake_poller();
+        pthread_mutex_unlock(&zxh_pool_mu);
+        return;
+    }
+    pthread_mutex_unlock(&zxh_pool_mu);
+    zxh_conn_free(c);
+}
+
+/* ---- C serving engine -----------------------------------------------------
+ * The poller above owns the sockets; these worker threads own the request
+ * handling. A finished head is turned into the generated `zx_String` / `zx_Conn`
+ * ABI and passed to the compiler-generated `serve_one_with_head`, so handlers
+ * remain ordinary Zexi functions while no worker ever waits on a slow client.
+ */
+static void *zxh_engine_worker(void *arg) {
+    zx_Router *mux = (zx_Router *)arg;
+    for (;;) {
+        int64_t h = zxh_pool_next();
+        if (h == 0) break;
+        zxh_conn *c = (zxh_conn *)(intptr_t)h;
+        zx_String head = zx_string_new();
+        if (c->head && c->head_len) {
+            zx_slice_u8 sl = { (uint8_t *)c->head, c->head_len };
+            zx_string_push_bytes(&head, sl);
+        }
+        free(c->head);
+        c->head = NULL;
+        c->head_len = 0;
+        c->head_deadline = 0;
+        zx_Conn conn = { c->fd };
+        int32_t r = zx_Router_serve_5fone_5fwith_5fhead(
+            mux, &conn, zxh_conn_served(h), zxh_conn_started(h), &head);
+        zx_drop_String(&head);
+        if (r >= 0) {
+            zxh_count_requests(1);
+            int64_t budget = zxh_budget();
+            if (budget > 0 && zxh_requests_served() >= budget) zxh_stop();
+        }
+        /* 1 keeps the connection for another request, 0/-1 closes it. */
+        zxh_conn_done(h, r);
+    }
+    return NULL;
+}
+
+/* One C engine per listener: N workers plus this thread's poll loop. */
+int32_t zxh_engine_run(int32_t listen_fd, int32_t workers, zx_Router *mux,
+                       int32_t idle_ms, int32_t life_ms) {
+    if (workers <= 0 || !mux) return -1;
+    pthread_t *th = (pthread_t *)calloc((size_t)workers, sizeof *th);
+    if (!th) return -1;
+    int32_t started = 0;
+    for (int32_t i = 0; i < workers; i++) {
+        if (pthread_create(&th[i], NULL, zxh_engine_worker, mux) != 0) break;
+        started++;
+    }
+    if (started == 0) {
+        free(th);
+        return -1;
+    }
+    zxh_poll_run(listen_fd, mux->header_5ftimeout_5fms, idle_ms, life_ms);
+    zxh_stop();
+    for (int32_t i = 0; i < started; i++) pthread_join(th[i], NULL);
+    free(th);
+    return 0;
+}
+
+/* zxh_pool_end closes whatever is still queued or idle. */
+void zxh_pool_end(void) {
+    pthread_mutex_lock(&zxh_pool_mu);
+    for (size_t i = 0; i < zxh_idle_n; i++) zxh_conn_free(zxh_idle[i]);
+    zxh_idle_n = 0;
+    for (size_t i = 0; i < zxh_ready_n; i++) zxh_conn_free(zxh_ready[i]);
+    zxh_ready_n = 0;
+    pthread_mutex_unlock(&zxh_pool_mu);
 }
 """

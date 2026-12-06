@@ -355,12 +355,13 @@ every owning instantiation.
 
 **Borrowed scrutinees.** A scrutinee reached through a borrow — `match *e` with
 `e: &E`, or `match self.field`/`match (*p).field` where the receiver is a
-reference or pointer — is never consumed or dropped: codegen copies the value
-shallowly for the switch and the caller keeps ownership. `Info.PlaceThroughBorrow`
-(shared by sema's `inferMatch` and codegen's `matchOwnsScrutinee`) recognizes
-the bare reference/pointer case, a dereference of one, and a field/element
-reached by auto-dereferencing one. Binding an owned payload in such a match is
-`E0507`, because a borrow cannot transfer ownership.
+reference or pointer — is never consumed or dropped: codegen binds a pointer to
+the borrowed referent instead of copying the enum. `Info.PlaceThroughBorrow`
+(shared by sema's `inferMatch` and codegen's match lowering) recognizes the
+bare reference/pointer case, a dereference of one, and a field/element reached
+by auto-dereferencing one. Binding an owned payload in such a match reports
+`E0507`, because a borrow cannot transfer ownership; bind it with `ref s` (or
+`ref mut s` through a `&mut`) to borrow it in place.
 
 ## 12.8 Codegen changes
 
@@ -488,10 +489,42 @@ Known limits (deliberate for M1):
   payload and match again, or match the inner enum directly.
 - `?` cannot convert between error types; the error type must match the
   enclosing function exactly.
-- Borrowed payloads cannot be moved (`E0507`); bind by value or ignore them.
-  This includes matching through `match *e` and `match self.field` in a
-  `&self` method, which are otherwise safe (the caller keeps ownership).
+- Borrowed payloads cannot be moved (`E0507`); bind them by reference with
+  `ref`/`ref mut`, or ignore them. This includes matching through `match *e`
+  and `match self.field` in a `&self` method, which are otherwise safe (the
+  caller keeps ownership).
 - The ASan leak/double-free check could not run in the Alpine/musl CI image
   (no libasan/clang). Drop behavior is covered by the runtime tests in
   `tests/generics.zx`, `tests/enums.zx`, `tests/option_result.zx`, and
   `tests/drop.zx`.
+
+## 12.15 Type-level size and alignment
+
+A monomorphized body needs the machine size of its own type parameter to talk
+to C — a typed channel, for instance, has to allocate exactly one element.
+`sizeof::<T>()` and `align_of::<T>()` are compiler builtins for this. They take
+exactly one type argument, no value arguments, and return `usize`. The aliases
+`size_of`/`alignof` are accepted too:
+
+```zx
+fn slot<T>() -> i64 {
+    return sizeof::<T>() as i64 + align_of::<T>() as i64;
+}
+```
+
+Sema resolves the type argument and records it on the callee. The C backend
+then emits `(size_t)sizeof(<concrete C type>)` (or `_Alignof`), and MIR folds a
+constant with `internal/layout` — the same layout rules the LLVM backend uses,
+so both backends agree. `tests/sizeof.zx` is the acceptance test.
+
+To make this usable in a generic function, instantiation bindings are now
+carried into body checking (`sema.Fn.Bindings`, layered in by `checkBodies`).
+That removes an older restriction: a generic body may name its own type
+parameter in an annotation, so `let x: T = v;` and `sizeof::<T>()` both work
+inside `fn f<T>(v: T)`. Generic *templates* are still checked once with opaque
+parameters and are never emitted; every call site gets its own monomorphized
+body with concrete bindings.
+
+What is still missing is trait bounds (`T: Ord`, `T: Trait`): a type parameter
+remains unconstrained, so a generic body cannot call methods on `T` without a
+concrete type. See `next_http.md` §5.
