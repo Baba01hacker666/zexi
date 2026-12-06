@@ -274,6 +274,57 @@ fn main() {
 	}
 }
 
+// TestOwningTemporariesDoNotLeak pins the fix for owning rvalues that were
+// projected from without being destroyed: `f().field` and `f()[i]` used to
+// leave the temporary's buffer (and every field the projection did not take)
+// allocated forever.
+func TestOwningTemporariesDoNotLeak(t *testing.T) {
+	cases := []struct {
+		name   string
+		prog   string
+		stdout string
+	}{
+		{
+			name: "field of a returned struct",
+			prog: `struct Pair { key: String, value: String }
+fn make() -> Pair {
+    return Pair { key: String::from("k"), value: String::from("v") };
+}
+fn main() {
+    println(make().value);
+}`,
+			stdout: "v\n",
+		},
+		{
+			name: "element of a returned Vec",
+			prog: `fn make() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("elem"));
+    return v;
+}
+fn main() {
+    println(make()[0]);
+}`,
+			stdout: "elem\n",
+		},
+		{
+			name: "element of a returned array",
+			prog: `fn make() -> [String; 2] {
+    return [String::from("a"), String::from("b")];
+}
+fn main() {
+    println(make()[1]);
+}`,
+			stdout: "b\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compileLeakCase(t, tc.prog, tc.stdout)
+		})
+	}
+}
+
 // TestLeakCorpus runs ASan + LeakSanitizer over the programs NEXT_STEPS §2
 // uses as the clean controls, so a new leak in a common path cannot go
 // unnoticed. Each file must run cleanly; output is not pinned here (the
@@ -289,6 +340,7 @@ func TestLeakCorpus(t *testing.T) {
 		"../../tests/function_values.zx",
 		"../../tests/threads.zx",
 		"../../tests/pool.zx",
+		"../../tests/fs_lib.zx",
 		"../../examples/hello.zx",
 		"../../examples/result.zx",
 	}

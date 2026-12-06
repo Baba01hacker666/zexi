@@ -1,0 +1,157 @@
+// tests/fs_lib.zx
+// Coverage for the `fs` module: path helpers, File handles (write, sync,
+// seek, read, close), metadata/permissions, symlinks, read_dir, copy
+// safeguards, and recursive removal.
+
+use fs;
+use sys;
+
+fn show(e: IoError) -> String {
+    return sys::message(e);
+}
+
+fn main() -> i32 {
+    let dir = "/tmp/zx_fs_lib_test";
+    match fs::remove_dir_all(dir) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    match fs::create_dir_all("/tmp/zx_fs_lib_test/sub/deep") {
+        Ok(_) => println("mkdir ok"),
+        Err(e) => println("mkdir:", show(e)),
+    }
+    println(fs::is_dir(dir), fs::exists(dir), fs::is_file(dir));
+
+    // File handle: write, sync, size, seek, read back, close.
+    match fs::create(dir + "/a.txt") {
+        Ok(f) => {
+            match f.write_str("hello file") {
+                Ok(n) => println("wrote", n),
+                Err(e) => println("write err", show(e)),
+            }
+            match f.sync() {
+                Ok(_) => println("synced"),
+                Err(e) => println("sync err", show(e)),
+            }
+            match f.size() {
+                Ok(n) => println("size", n),
+                Err(e) => println("size err", show(e)),
+            }
+            match f.seek(0, fs::SEEK_SET) {
+                Ok(p) => println("pos", p),
+                Err(e) => println("seek err", show(e)),
+            }
+            let mut buf: [u8; 64] = [0; 64];
+            match f.read(&mut buf) {
+                Ok(m) => {
+                    let mut s = String::with_capacity(m);
+                    s.push_bytes(buf[0..m]);
+                    println("read:", s);
+                }
+                Err(e) => println("read err", show(e)),
+            }
+            match f.close() {
+                Ok(_) => println("closed"),
+                Err(e) => println("close err", show(e)),
+            }
+        }
+        Err(e) => println("create err", show(e)),
+    }
+
+    // append then read the whole file.
+    match fs::append(dir + "/a.txt", "!".as_bytes()) {
+        Ok(_) => {}
+        Err(e) => println("append err", show(e)),
+    }
+    match fs::read(dir + "/a.txt") {
+        Ok(s) => println(s),
+        Err(e) => println("read err", show(e)),
+    }
+
+    // Metadata: size is exact; mode becomes what chmod set.
+    match fs::metadata(dir + "/a.txt") {
+        Ok(m) => println("meta", m.size, m.modified_ms > 0),
+        Err(e) => println("meta err", show(e)),
+    }
+    match fs::set_permissions(dir + "/a.txt", 384) {
+        Ok(_) => {}
+        Err(e) => println("chmod err", show(e)),
+    }
+    match fs::metadata(dir + "/a.txt") {
+        Ok(m) => println("mode", m.mode),
+        Err(e) => println("meta err", show(e)),
+    }
+
+    // truncate and touch.
+    match fs::truncate(dir + "/a.txt", 5) {
+        Ok(_) => {}
+        Err(e) => println("trunc err", show(e)),
+    }
+    match fs::file_len(dir + "/a.txt") {
+        Ok(n) => println("truncated", n),
+        Err(e) => println("len err", show(e)),
+    }
+    match fs::touch(dir + "/b.txt") {
+        Ok(_) => {}
+        Err(e) => println("touch err", show(e)),
+    }
+    println("b is file", fs::is_file(dir + "/b.txt"));
+
+    // Symlinks: link is a symlink but resolves to a file; canonicalize
+    // resolves to the target.
+    match fs::symlink(dir + "/a.txt", dir + "/link") {
+        Ok(_) => {}
+        Err(e) => println("symlink err", show(e)),
+    }
+    println("link", fs::is_symlink(dir + "/link"), fs::is_file(dir + "/link"));
+    match fs::read_link(dir + "/link") {
+        Ok(s) => println("target", s.ends_with("/a.txt")),
+        Err(e) => println("readlink err", show(e)),
+    }
+    match fs::canonicalize(dir + "/link") {
+        Ok(s) => println("canon", s.ends_with("/a.txt")),
+        Err(e) => println("realpath err", show(e)),
+    }
+
+    // read_dir reports the lstat kind of each entry (the symlink is Other).
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            let mut i: usize = 0;
+            let mut dirs: i32 = 0;
+            let mut files: i32 = 0;
+            let mut others: i32 = 0;
+            while i < entries.len() {
+                match entries[i].kind {
+                    fs::FileKind::Dir => dirs += 1,
+                    fs::FileKind::File => files += 1,
+                    fs::FileKind::Other => others += 1,
+                }
+                i += 1;
+            }
+            println("entries", entries.len(), dirs, files, others);
+        }
+        Err(e) => println("readdir err", show(e)),
+    }
+
+    // copy refuses to overwrite its own source, and copies otherwise.
+    match fs::copy(dir + "/a.txt", dir + "/a.txt") {
+        Ok(_) => println("copy same: unexpected ok"),
+        Err(_) => println("copy same refused"),
+    }
+    match fs::copy(dir + "/a.txt", dir + "/c.txt") {
+        Ok(n) => println("copied", n),
+        Err(e) => println("copy err", show(e)),
+    }
+    match fs::read(dir + "/c.txt") {
+        Ok(s) => println(s),
+        Err(e) => println("read err", show(e)),
+    }
+
+    // Recursive removal takes the whole tree, then the path is gone.
+    match fs::remove_dir_all(dir) {
+        Ok(_) => {}
+        Err(e) => println("rmtree err", show(e)),
+    }
+    println("gone", fs::exists(dir));
+    return 0;
+}

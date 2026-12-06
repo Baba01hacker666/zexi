@@ -276,7 +276,7 @@ fail.
 | --- | --- |
 | `sys` | `errno`, `error_string(code)`, `error_of(code)`, `message(e)`, `read_fd`, `write_fd`, `open_read`, `open_write`, `open_append`, `close_fd`, `file_size`, `path_kind`, `write_str_fd`, `remove_path_status`, `env_get`, `env_has`, `env_or`, `env_set`, `env_unset`, `time_ms`, `time_s`, `mono_ms`, `sleep_ms`, `pid`, `millis_since`, `cwd`, `hostname`, `home_dir`, `temp_dir`, `chdir`, `mkdir`, `remove_path`, `rename_path`, `cpu_count` |
 | `io` | `read_byte`, `read_line`, `read_line_into`, `read_all`, `write(&[u8])`, `write_err(&[u8])`, `eprint`, `eprintln`, `input(prompt = "")` |
-| `fs` | `exists`, `is_file`, `is_dir`, `file_len`, `read`, `write(path, &[u8])`, `append`, `copy`, `remove`, `rename`, `create_dir`, `create_dir_all`, `metadata`, `MAX_BYTES` |
+| `fs` | path helpers: `exists`, `is_file`, `is_dir`, `is_symlink`, `file_len`, `read`, `write(path, &[u8])`, `write_str`, `append`, `copy`, `remove`, `remove_dir_all`, `rename`, `list_dir`, `read_dir`, `create_dir`, `create_dir_all`, `metadata`, `permissions`, `set_permissions`, `modified_ms`, `truncate`, `touch`, `symlink`, `hard_link`, `read_link`, `canonicalize`, `open`, `create`, `open_rw`, `open_append`; `File` handles: `read`, `read_to_end`, `write`, `write_str`, `seek`, `tell`, `size`, `truncate`, `sync`, `close`, `fd`; types `Metadata`, `DirEntry`, `FileKind`, constants `MAX_BYTES`, `SEEK_SET/CUR/END` |
 
 Standard input is buffered in an 8 KiB window shared by `read_byte`,
 `read_line`, and `read_all`: reading a long file line by line costs one read
@@ -308,6 +308,47 @@ fn main() {
     match fs::remove("/tmp/zx_docs_out.txt") {
         Ok(_) => {}
         Err(e) => println(sys::message(e)),
+    }
+}
+```
+
+`File` is the streaming layer for work that does not fit the whole-file
+helpers: `fs::create(path)` opens for reading and writing, and
+`seek`/`read`/`write`/`size`/`sync`/`close` drive it. `fs::read_dir` returns
+`DirEntry` values whose `kind` comes from `lstat` (a symlink is
+`FileKind::Other`), while `fs::metadata` follows links and also reports the
+permission bits and modification time. `File` has no destructor yet, so call
+`close` when done.
+
+```zx
+use fs;
+
+fn main() {
+    match fs::create("/tmp/zx_docs_file.txt") {
+        Ok(f) => {
+            match f.write_str("hello") {
+                Ok(_) => {}
+                Err(_) => println("write failed"),
+            }
+            match f.seek(0, fs::SEEK_SET) {
+                Ok(_) => {}
+                Err(_) => println("seek failed"),
+            }
+            let mut buf: [u8; 16] = [0; 16];
+            match f.read(&mut buf) {
+                Ok(n) => println("read", n),
+                Err(_) => println("read failed"),
+            }
+            match f.close() {
+                Ok(_) => {}
+                Err(_) => println("close failed"),
+            }
+        }
+        Err(_) => println("create failed"),
+    }
+    match fs::remove("/tmp/zx_docs_file.txt") {
+        Ok(_) => {}
+        Err(_) => println("remove failed"),
     }
 }
 ```

@@ -4,6 +4,11 @@
 // A String is Zexi's owning byte buffer, so `read` preserves NUL bytes and works
 // for both ordinary text and small binary assets. Every operation that can fail
 // returns `Result<_, IoError>`, where `IoError` comes from `sys`.
+//
+// There are two layers: path helpers (`read`, `write`, `metadata`, `read_dir`,
+// ...) for whole-file work, and `File`, an owning descriptor for streaming
+// reads, writes, and seeks. A `File` has no destructor in the language yet, so
+// call `close` (or let a `File` returned by a helper be closed by its owner).
 
 use sys;
 
@@ -11,32 +16,230 @@ use sys;
 // file cannot exhaust memory.
 pub const MAX_BYTES: usize = 33554432;
 
-// FileKind is what a path names.
+// Seek origins for `File::seek`, matching POSIX.
+pub const SEEK_SET: i32 = 0;
+pub const SEEK_CUR: i32 = 1;
+pub const SEEK_END: i32 = 2;
+
+// FileKind is what a path names. `Other` covers anything that is neither a
+// regular file nor a directory: symlinks, pipes, sockets, and devices.
 pub enum FileKind {
     File,
     Dir,
     Other,
 }
 
-// Metadata is the small, portable subset of a stat result the library exposes.
+// Metadata is the portable subset of a stat result the library exposes.
 pub struct Metadata {
     pub size: u64,
     pub kind: FileKind,
+    // mode is the permission bits (07777), e.g. 0644.
+    pub mode: u32,
+    // modified_ms is the modification time in milliseconds since the epoch.
+    pub modified_ms: i64,
 }
 
-// exists reports whether path names a file or directory.
+// DirEntry is one name returned by `read_dir`. `kind` comes from lstat, so a
+// symlink is `Other` even when it points at a directory.
+pub struct DirEntry {
+    pub name: String,
+    pub kind: FileKind,
+}
+
+// File is an open descriptor. Reads, writes, seeks, and flushes go through it;
+// `close` consumes it and releases the descriptor.
+pub struct File {
+    fd: i32,
+}
+
+impl File {
+    // open opens an existing file for reading.
+    pub fn open(path: str) -> Result<File, IoError> {
+        let fd = sys::open_read(path)?;
+        return Ok(File { fd: fd });
+    }
+
+    // create opens (creating or truncating) a file for reading and writing.
+    pub fn create(path: str) -> Result<File, IoError> {
+        let fd = zxf_open_rw(path, 1);
+        if fd < 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(File { fd: fd });
+    }
+
+    // open_rw opens (creating when missing) a file for reading and writing
+    // without truncating it.
+    pub fn open_rw(path: str) -> Result<File, IoError> {
+        let fd = zxf_open_rw(path, 0);
+        if fd < 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(File { fd: fd });
+    }
+
+    // append opens a file for writing at its end, creating it when missing.
+    pub fn append(path: str) -> Result<File, IoError> {
+        let fd = sys::open_append(path)?;
+        return Ok(File { fd: fd });
+    }
+
+    // from_fd wraps an existing descriptor. The File then owns it.
+    pub fn from_fd(fd: i32) -> File {
+        return File { fd: fd };
+    }
+
+    // fd is the raw descriptor, for handing to C or to `bufio::Reader`.
+    pub fn fd(&self) -> i32 {
+        return self.fd;
+    }
+
+    // read reads into `buf` once and returns the byte count (0 at end of file).
+    pub fn read(&self, buf: &mut [u8]) -> Result<usize, IoError> {
+        return sys::read_fd(self.fd, buf);
+    }
+
+    // read_to_end reads the rest of the file, capped at MAX_BYTES.
+    pub fn read_to_end(&self) -> Result<String, IoError> {
+        let mut out = String::new();
+        let mut buf: [u8; 8192] = [0; 8192];
+        loop {
+            match sys::read_fd(self.fd, &mut buf) {
+                Ok(n) => {
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() + n > MAX_BYTES {
+                        return Err(IoError::TooLarge);
+                    }
+                    out.push_bytes(buf[0..n]);
+                }
+                Err(e) => {
+                    return Err(e);
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    // write writes every byte in `data` and returns the count.
+    pub fn write(&self, data: &[u8]) -> Result<usize, IoError> {
+        return sys::write_fd(self.fd, data);
+    }
+
+    // write_str writes borrowed text and returns its visible byte length.
+    pub fn write_str(&self, s: str) -> Result<usize, IoError> {
+        return sys::write_str_fd(self.fd, s);
+    }
+
+    // seek moves the offset and returns the new absolute position. `whence` is
+    // SEEK_SET, SEEK_CUR, or SEEK_END.
+    pub fn seek(&self, offset: i64, whence: i32) -> Result<u64, IoError> {
+        let n = zxf_seek(self.fd, offset, whence);
+        if n < 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(n as u64);
+    }
+
+    // tell is the current offset.
+    pub fn tell(&self) -> Result<u64, IoError> {
+        return self.seek(0, SEEK_CUR);
+    }
+
+    // size is the file's current byte length (via fstat).
+    pub fn size(&self) -> Result<u64, IoError> {
+        let n = zxf_fd_size(self.fd);
+        if n < 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(n as u64);
+    }
+
+    // truncate sets the file's length.
+    pub fn truncate(&self, len: u64) -> Result<(), IoError> {
+        if zxf_ftruncate(self.fd, len as i64) != 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(());
+    }
+
+    // sync flushes the file's data and metadata to the device.
+    pub fn sync(&self) -> Result<(), IoError> {
+        if zxf_fsync(self.fd) != 0 {
+            return Err(sys::error_of(sys::errno()));
+        }
+        return Ok(());
+    }
+
+    // close releases the descriptor. The File is consumed; using it afterwards
+    // is a compile error.
+    pub fn close(self) -> Result<(), IoError> {
+        return sys::close_fd(self.fd);
+    }
+}
+
+// open opens an existing file for reading.
+pub fn open(path: str) -> Result<File, IoError> {
+    return File::open(path);
+}
+
+// create opens (creating or truncating) a file for reading and writing.
+pub fn create(path: str) -> Result<File, IoError> {
+    return File::create(path);
+}
+
+// open_rw opens (creating when missing) a file for reading and writing.
+pub fn open_rw(path: str) -> Result<File, IoError> {
+    return File::open_rw(path);
+}
+
+// open_append opens a file for writing at its end, creating it when missing.
+pub fn open_append(path: str) -> Result<File, IoError> {
+    return File::append(path);
+}
+
+// kind_of maps a C kind code to FileKind.
+fn kind_of(k: i32) -> FileKind {
+    if k == 1 {
+        return FileKind::File;
+    }
+    if k == 2 {
+        return FileKind::Dir;
+    }
+    return FileKind::Other;
+}
+
+// join_path appends one component to a directory path, adding a separator only
+// when needed.
+fn join_path(dir: str, name: str) -> String {
+    let mut out = String::from(dir);
+    if out.len() == 0 || out.byte_at(out.len() - 1) != 47 {
+        out.push_byte(47);
+    }
+    out.push_str(name);
+    return out;
+}
+
+// exists reports whether path names anything (file, directory, symlink target,
+// pipe, ...). A dangling symlink does not exist.
 pub fn exists(path: str) -> bool {
-    return sys::path_kind(path) != 0;
+    return zxf_kind(path) != 0;
 }
 
 // is_file reports whether path names a regular file.
 pub fn is_file(path: str) -> bool {
-    return sys::path_kind(path) == 1;
+    return zxf_kind(path) == 1;
 }
 
 // is_dir reports whether path names a directory.
 pub fn is_dir(path: str) -> bool {
-    return sys::path_kind(path) == 2;
+    return zxf_kind(path) == 2;
+}
+
+// is_symlink reports whether path itself is a symbolic link (lstat).
+pub fn is_symlink(path: str) -> bool {
+    return zxf_is_link(path) == 1;
 }
 
 // file_len returns a regular file's byte length.
@@ -95,6 +298,11 @@ pub fn write(path: str, data: &[u8]) -> Result<usize, IoError> {
     }
 }
 
+// write_str writes borrowed text to path (truncating it).
+pub fn write_str(path: str, s: str) -> Result<usize, IoError> {
+    return write(path, s.as_bytes());
+}
+
 // append writes every byte in `data` to the end of `path`, creating the file
 // when it does not exist, and returns the count.
 pub fn append(path: str, data: &[u8]) -> Result<usize, IoError> {
@@ -113,9 +321,16 @@ pub fn append(path: str, data: &[u8]) -> Result<usize, IoError> {
         }
     }
 }
+
 // copy copies a regular file, streaming through a fixed buffer, and returns the
-// bytes written.
+// bytes written. Copying a file onto itself is rejected (it would truncate the
+// source), and the destination is truncated first.
 pub fn copy(from: str, to: str) -> Result<u64, IoError> {
+    if zxf_same_file(from, to) == 1 {
+        // EINVAL: the destination is the source, so opening it for writing
+        // would destroy the data before it could be copied.
+        return Err(IoError::Other(22));
+    }
     let src = sys::open_read(from)?;
     let dst = match sys::open_write(to) {
         Ok(fd) => fd,
@@ -152,14 +367,48 @@ pub fn copy(from: str, to: str) -> Result<u64, IoError> {
             }
         }
     }
-    sys::close_fd(src)?;
-    sys::close_fd(dst)?;
+    let a = sys::close_fd(src);
+    let b = sys::close_fd(dst);
+    match a {
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    match b {
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
     return Ok(total);
 }
 
-// remove removes a regular file or an empty directory. It never recurses.
+// remove removes a regular file, a symlink, or an empty directory. It never
+// recurses.
 pub fn remove(path: str) -> Result<(), IoError> {
     return sys::remove_path_status(path);
+}
+
+// remove_dir_all removes a directory and everything below it. Symlinks are
+// removed, never followed.
+pub fn remove_dir_all(path: str) -> Result<(), IoError> {
+    if !is_dir(path) || is_symlink(path) {
+        return remove(path);
+    }
+    let entries = read_dir(path)?;
+    let mut i: usize = 0;
+    while i < entries.len() {
+        let name = entries[i].name.clone();
+        let kind = entries[i].kind;
+        let full = join_path(path, name.as_str());
+        match kind {
+            FileKind::Dir => {
+                remove_dir_all(full.as_str())?;
+            }
+            _ => {
+                remove(full.as_str())?;
+            }
+        }
+        i += 1;
+    }
+    return remove(path);
 }
 
 // rename renames or moves a file or directory within the local filesystem.
@@ -193,6 +442,21 @@ pub fn list_dir(path: str) -> Result<Vec<String>, IoError> {
         out.push(name);
     }
     let closed = sys::close_dir(d);
+    return Ok(out);
+}
+
+// read_dir returns each entry in `path` with its name and lstat kind.
+pub fn read_dir(path: str) -> Result<Vec<DirEntry>, IoError> {
+    let names = list_dir(path)?;
+    let mut out: Vec<DirEntry> = Vec::new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        let name = names[i].clone();
+        let full = join_path(path, name.as_str());
+        let kind = kind_of(zxf_lkind(full.as_str()));
+        out.push(DirEntry { name: name, kind: kind });
+        i += 1;
+    }
     return Ok(out);
 }
 
@@ -238,21 +502,261 @@ pub fn create_dir_all(path: str) -> Result<(), IoError> {
     return Ok(());
 }
 
-// metadata reports a path's size and kind.
+// metadata reports a path's size, kind, permission bits, and modification time.
 pub fn metadata(path: str) -> Result<Metadata, IoError> {
-    let kind = sys::path_kind(path);
-    if kind == 0 {
+    let mut size: i64 = 0;
+    let mut mode: i32 = 0;
+    let mut mtime: i64 = 0;
+    let mut kind: i32 = 0;
+    if zxf_stat(path, &mut size, &mut mode, &mut mtime, &mut kind) != 0 {
         return Err(sys::error_of(sys::errno()));
     }
-    let mut size: u64 = 0;
-    if kind == 1 {
-        size = sys::file_size(path)?;
-    }
-    let mut k = FileKind::Other;
-    if kind == 1 {
-        k = FileKind::File;
-    } else if kind == 2 {
-        k = FileKind::Dir;
-    }
-    return Ok(Metadata { size: size, kind: k });
+    return Ok(Metadata {
+        size: size as u64,
+        kind: kind_of(kind),
+        mode: mode as u32,
+        modified_ms: mtime,
+    });
 }
+
+// permissions returns a path's permission bits (e.g. 0644).
+pub fn permissions(path: str) -> Result<u32, IoError> {
+    let m = zxf_mode(path);
+    if m < 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(m as u32);
+}
+
+// set_permissions changes a path's permission bits.
+pub fn set_permissions(path: str, mode: u32) -> Result<(), IoError> {
+    if zxf_chmod(path, mode as i32) != 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(());
+}
+
+// modified_ms returns a path's modification time in milliseconds since the
+// epoch.
+pub fn modified_ms(path: str) -> Result<i64, IoError> {
+    let m = zxf_mtime(path);
+    if m < 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(m);
+}
+
+// truncate sets a file's length.
+pub fn truncate(path: str, len: u64) -> Result<(), IoError> {
+    if zxf_truncate(path, len as i64) != 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(());
+}
+
+// touch creates the file when missing and sets its modification time to now.
+pub fn touch(path: str) -> Result<(), IoError> {
+    if zxf_touch(path) != 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(());
+}
+
+// symlink creates `link` pointing at `target` (the target need not exist).
+pub fn symlink(target: str, link: str) -> Result<(), IoError> {
+    if zxf_symlink(target, link) != 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(());
+}
+
+// hard_link creates `to` as another name for `from`.
+pub fn hard_link(from: str, to: str) -> Result<(), IoError> {
+    if zxf_link(from, to) != 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    return Ok(());
+}
+
+// read_link returns the target a symbolic link points at.
+pub fn read_link(path: str) -> Result<String, IoError> {
+    let mut buf: [u8; 4096] = [0; 4096];
+    let n = zxf_readlink(path, &mut buf, 4096);
+    if n < 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    let mut out = String::with_capacity(n as usize);
+    out.push_bytes(buf[0..n as usize]);
+    return Ok(out);
+}
+
+// canonicalize resolves `.`, `..`, and symlinks to an absolute path.
+pub fn canonicalize(path: str) -> Result<String, IoError> {
+    let mut buf: [u8; 4096] = [0; 4096];
+    let n = zxf_realpath(path, &mut buf, 4096);
+    if n < 0 {
+        return Err(sys::error_of(sys::errno()));
+    }
+    let mut out = String::with_capacity(n as usize);
+    out.push_bytes(buf[0..n as usize]);
+    return Ok(out);
+}
+
+extern "C" fn zxf_kind(path: str) -> i32;
+extern "C" fn zxf_lkind(path: str) -> i32;
+extern "C" fn zxf_is_link(path: str) -> i32;
+extern "C" fn zxf_stat(path: str, size: &mut i64, mode: &mut i32, mtime_ms: &mut i64, kind: &mut i32) -> i32;
+extern "C" fn zxf_mode(path: str) -> i64;
+extern "C" fn zxf_mtime(path: str) -> i64;
+extern "C" fn zxf_chmod(path: str, mode: i32) -> i32;
+extern "C" fn zxf_truncate(path: str, len: i64) -> i32;
+extern "C" fn zxf_touch(path: str) -> i32;
+extern "C" fn zxf_symlink(target: str, link: str) -> i32;
+extern "C" fn zxf_link(from: str, to: str) -> i32;
+extern "C" fn zxf_readlink(path: str, buf: &mut [u8; 4096], cap: i32) -> i32;
+extern "C" fn zxf_realpath(path: str, buf: &mut [u8; 4096], cap: i32) -> i32;
+extern "C" fn zxf_same_file(a: str, b: str) -> i32;
+extern "C" fn zxf_open_rw(path: str, truncate_it: i32) -> i32;
+extern "C" fn zxf_seek(fd: i32, offset: i64, whence: i32) -> i64;
+extern "C" fn zxf_fd_size(fd: i32) -> i64;
+extern "C" fn zxf_ftruncate(fd: i32, len: i64) -> i32;
+extern "C" fn zxf_fsync(fd: i32) -> i32;
+
+c """
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <limits.h>
+
+/* 0 missing/error, 1 regular file, 2 directory, 3 other. stat follows links. */
+static int32_t zxf_kind_of(mode_t m) {
+    if (S_ISREG(m)) return 1;
+    if (S_ISDIR(m)) return 2;
+    return 3;
+}
+
+int32_t zxf_kind(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return 0;
+    return zxf_kind_of(st.st_mode);
+}
+
+/* Like zxf_kind, but lstat: a symlink is "other" whatever it points at. */
+int32_t zxf_lkind(const char *path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return 0;
+    return zxf_kind_of(st.st_mode);
+}
+
+int32_t zxf_is_link(const char *path) {
+    struct stat st;
+    if (!path || lstat(path, &st) != 0) return 0;
+    return S_ISLNK(st.st_mode) ? 1 : 0;
+}
+
+int32_t zxf_stat(const char *path, int64_t *size, int32_t *mode, int64_t *mtime_ms, int32_t *kind) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    if (size) *size = (int64_t)st.st_size;
+    if (mode) *mode = (int32_t)(st.st_mode & 07777);
+    if (mtime_ms) *mtime_ms = (int64_t)st.st_mtime * 1000;
+    if (kind) *kind = zxf_kind_of(st.st_mode);
+    return 0;
+}
+
+int64_t zxf_mode(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    return (int64_t)(st.st_mode & 07777);
+}
+
+int64_t zxf_mtime(const char *path) {
+    struct stat st;
+    if (!path || stat(path, &st) != 0) return -1;
+    return (int64_t)st.st_mtime * 1000;
+}
+
+int32_t zxf_chmod(const char *path, int32_t mode) {
+    if (!path) { errno = EINVAL; return -1; }
+    return chmod(path, (mode_t)mode);
+}
+
+int32_t zxf_truncate(const char *path, int64_t len) {
+    if (!path || len < 0) { errno = EINVAL; return -1; }
+    return truncate(path, (off_t)len);
+}
+
+int32_t zxf_touch(const char *path) {
+    if (!path) { errno = EINVAL; return -1; }
+    int fd = open(path, O_WRONLY | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    close(fd);
+    return utimensat(AT_FDCWD, path, NULL, 0);
+}
+
+int32_t zxf_symlink(const char *target, const char *link) {
+    if (!target || !link) { errno = EINVAL; return -1; }
+    return symlink(target, link);
+}
+
+int32_t zxf_link(const char *from, const char *to) {
+    if (!from || !to) { errno = EINVAL; return -1; }
+    return link(from, to);
+}
+
+int32_t zxf_readlink(const char *path, struct zx_arr4096_u8 *buf, int32_t cap) {
+    if (!path || !buf || cap <= 1) { errno = EINVAL; return -1; }
+    ssize_t n = readlink(path, (char *)buf->e, (size_t)cap - 1);
+    if (n < 0) return -1;
+    buf->e[n] = 0;
+    return (int32_t)n;
+}
+
+int32_t zxf_realpath(const char *path, struct zx_arr4096_u8 *buf, int32_t cap) {
+    char tmp[PATH_MAX];
+    if (!path || !buf || cap <= 1) { errno = EINVAL; return -1; }
+    if (!realpath(path, tmp)) return -1;
+    size_t n = strlen(tmp);
+    if (n >= (size_t)cap) n = (size_t)cap - 1;
+    memcpy(buf->e, tmp, n);
+    buf->e[n] = 0;
+    return (int32_t)n;
+}
+
+/* 1 when both paths name the same file, 0 when not, -1 when either stat fails. */
+int32_t zxf_same_file(const char *a, const char *b) {
+    struct stat sa, sb;
+    if (!a || !b || stat(a, &sa) != 0) return -1;
+    if (stat(b, &sb) != 0) return 0; /* destination missing: not the same file */
+    return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) ? 1 : 0;
+}
+
+/* Open for reading and writing, creating the file. Truncate when asked. */
+int32_t zxf_open_rw(const char *path, int32_t truncate_it) {
+    if (!path) { errno = EINVAL; return -1; }
+    int flags = O_RDWR | O_CREAT;
+    if (truncate_it) flags |= O_TRUNC;
+    return open(path, flags, 0666);
+}
+
+int64_t zxf_seek(int32_t fd, int64_t offset, int32_t whence) {
+    return (int64_t)lseek(fd, (off_t)offset, whence);
+}
+
+int64_t zxf_fd_size(int32_t fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+int32_t zxf_ftruncate(int32_t fd, int64_t len) {
+    if (len < 0) { errno = EINVAL; return -1; }
+    return ftruncate(fd, (off_t)len);
+}
+
+int32_t zxf_fsync(int32_t fd) {
+    return fsync(fd);
+}
+"""

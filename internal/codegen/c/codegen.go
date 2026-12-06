@@ -3421,11 +3421,25 @@ func printFormat(t *types.Type) (format string, cast func(string) string) {
 // receiver so that `p.x` and `r.x` (where `r: &Point`) both work.
 func (g *gen) fieldValue(x *ast.FieldExpr) string {
 	rt := g.info.TypeOf(x.Recv)
-	recv := g.value(x.Recv)
 	if rt != nil && (rt.Kind == types.Ref || rt.Kind == types.Ptr) {
-		return "(" + recv + ")->" + fieldName(x.Field)
+		return "(" + g.value(x.Recv) + ")->" + fieldName(x.Field)
 	}
-	return "(" + recv + ")." + fieldName(x.Field)
+	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		// The receiver is an owning temporary (e.g. `vec.remove(i).value`).
+		// Bind it so its remaining fields are destroyed, and move the
+		// projected field out first so the temporary's drop cannot free it
+		// twice. `zx_move` zeroes the source field, which keeps that drop
+		// safe (all drop glue here is idempotent).
+		tm := g.tmpName()
+		ft := g.info.TypeOf(x)
+		get := tm + "." + fieldName(x.Field)
+		if ft != nil && ft.NeedsDrop() {
+			get = "zx_move_" + typeMangle(ft) + "(&" + get + ")"
+		}
+		return "({ " + ctype(rt) + " " + tm + " = " + g.value(x.Recv) + "; " +
+			ctype(ft) + " zx__f = " + get + "; zx_drop_" + typeMangle(rt) + "(&" + tm + "); zx__f; })"
+	}
+	return "(" + g.value(x.Recv) + ")." + fieldName(x.Field)
 }
 
 // methodCallValue emits a resolved method call, passing the receiver by value
@@ -3799,6 +3813,21 @@ func (g *gen) arrayLitValue(x *ast.ArrayLitExpr) string {
 	return "((" + name + "){ .e = { " + strings.Join(vals, ", ") + " } })"
 }
 
+// ownedIndexTemp lowers `expr[i]` where expr is an owning rvalue container.
+// The container is bound once, the element is moved out when it owns a
+// resource (or copied otherwise), and the container is destroyed before the
+// element is yielded: the element and the remaining slots are each freed once.
+func (g *gen) ownedIndexTemp(rt, et *types.Type, recv string, acc func(tm string) string) string {
+	tm, res := g.tmpName(), g.tmpName()
+	elem := acc(tm)
+	get := elem
+	if et != nil && et.NeedsDrop() {
+		get = "zx_move_" + typeMangle(et) + "(&" + elem + ")"
+	}
+	return "({ " + ctype(rt) + " " + tm + " = " + recv + "; " + ctype(et) + " " + res + " = " + get +
+		"; zx_drop_" + typeMangle(rt) + "(&" + tm + "); " + res + "; })"
+}
+
 // indexValue emits a bounds-checked array index. A conservative subset of
 // checks is elided: when the index is a loop variable whose `for i in 0..hi`
 // range is known and the receiver is a fixed-length array of at least `hi`
@@ -3809,12 +3838,20 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 	recv := g.value(x.Recv)
 	idx := g.value(x.Index)
 	if rt != nil && rt.Kind == types.Array {
-		if g.indexInRange(x.Index, rt, "") {
-			g.noteBounds(true)
-			return "(" + recv + ").e[" + idx + "]"
+		inRange := g.indexInRange(x.Index, rt, "")
+		g.noteBounds(inRange)
+		acc := func(tm string) string {
+			if inRange {
+				return "(" + tm + ").e[" + idx + "]"
+			}
+			return "(" + tm + ").e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Len, 10) + ")]"
 		}
-		g.noteBounds(false)
-		return "(" + recv + ").e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Len, 10) + ")]"
+		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+			// The array is an owning temporary: move the element out, then
+			// destroy the array so the remaining slots are freed once.
+			return g.ownedIndexTemp(rt, rt.Elem, recv, acc)
+		}
+		return acc(recv)
 	}
 	// Indexing a reference to a fixed array reads through the pointer, so a
 	// buffer filled by C is readable (and writable) from Zexi.
@@ -3828,7 +3865,14 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 	}
 	if base := recvBase(rt); base != nil && base.Kind == types.VecKind {
 		g.noteBounds(false)
-		return vecIndex("("+g.vecReceiverValue(x.Recv)+")", idx)
+		vec := g.vecReceiverValue(x.Recv)
+		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+			// An owning Vec temporary: same as the array case above.
+			return g.ownedIndexTemp(rt, base.Elem, vec, func(tm string) string {
+				return tm + ".ptr[zx_bounds((int64_t)(" + idx + "), (int64_t)" + tm + ".len)]"
+			})
+		}
+		return vecIndex("("+vec+")", idx)
 	}
 	if isSliceLike(rt) {
 		if ast.IsPlace(x.Recv) {
@@ -5125,6 +5169,15 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 	if x.Op == token.KindPlusEq {
 		if lt := g.info.TypeOf(x.Lhs); lt != nil && lt.Kind == types.StringKind {
 			lhs := g.value(x.Lhs)
+			// Appending a number is the hot case (bench/strbuild): push its
+			// decimal form directly instead of formatting into a temporary
+			// buffer and pushing that.
+			if rt := g.info.TypeOf(x.Rhs); rt != nil && rt.Kind.IsInt() {
+				if rt.Kind.IsSigned() {
+					return "zx_string_push_i64(&" + lhs + ", (int64_t)(" + g.value(x.Rhs) + "))"
+				}
+				return "zx_string_push_u64(&" + lhs + ", (uint64_t)(" + g.value(x.Rhs) + "))"
+			}
 			return g.withStrArgs([]ast.Expr{x.Rhs}, "", true, func(ps []string) string {
 				return "zx_string_push_str(&" + lhs + ", " + ps[0] + ")"
 			})
@@ -5485,15 +5538,23 @@ static void zx_string_push_str(zx_String *s, const char *p) {
     s->len += n;
 }
 
+/* Decimal conversion without printf: the append path is hot enough that
+   snprintf shows up in profiles (see bench/strbuild). */
 static void zx_string_push_i64(zx_String *s, int64_t v) {
     char buf[32];
-    snprintf(buf, sizeof buf, "%lld", (long long)v);
-    zx_string_push_str(s, buf);
+    char *p = buf + sizeof buf;
+    uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+    *--p = 0;
+    do { *--p = (char)('0' + (int)(u % 10)); u /= 10; } while (u != 0);
+    if (v < 0) *--p = '-';
+    zx_string_push_str(s, p);
 }
 static void zx_string_push_u64(zx_String *s, uint64_t v) {
     char buf[32];
-    snprintf(buf, sizeof buf, "%llu", (unsigned long long)v);
-    zx_string_push_str(s, buf);
+    char *p = buf + sizeof buf;
+    *--p = 0;
+    do { *--p = (char)('0' + (int)(v % 10)); v /= 10; } while (v != 0);
+    zx_string_push_str(s, p);
 }
 static void zx_string_push_f64(zx_String *s, double v) {
     char buf[64];
