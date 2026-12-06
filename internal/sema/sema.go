@@ -605,8 +605,8 @@ func (c *checker) collectEnumVariantsInner(d *ast.EnumDecl, en *types.Enum) {
 	if en.Copy {
 		for _, v := range en.Variants {
 			for _, f := range v.Fields {
-				if !f.Ty.IsCopy() {
-					c.errf(d.Sp, "E0204", "`#[copy]` enum `%s` has non-Copy field of type `%s` in variant `%s`", en.Name, f.Ty, v.Name)
+				if !f.Ty.IsCopy() || f.Ty.NeedsDrop() {
+					c.errf(d.Sp, "E0204", "`#[copy]` enum `%s` has non-Copy field of type `%s` in variant `%s` (fields that own a resource, including `fn` values, cannot be byte-copied)", en.Name, f.Ty, v.Name)
 				}
 			}
 		}
@@ -714,8 +714,8 @@ func (c *checker) collectStructFieldsInner(d *ast.StructDecl, st *types.Struct) 
 	}
 	if st.Copy {
 		for _, f := range st.Fields {
-			if !f.Ty.IsCopy() {
-				c.errf(d.Sp, "E0204", "`#[copy]` struct `%s` has non-Copy field `%s` of type `%s`", st.Name, f.Name, f.Ty)
+			if !f.Ty.IsCopy() || f.Ty.NeedsDrop() {
+				c.errf(d.Sp, "E0204", "`#[copy]` struct `%s` has non-Copy field `%s` of type `%s` (fields that own a resource, including `fn` values, cannot be byte-copied)", st.Name, f.Name, f.Ty)
 			}
 		}
 	}
@@ -1181,10 +1181,11 @@ func cbodyOf(b *ast.Block) *ast.CBodyExpr {
 }
 
 // checkCBody validates a function whose body is written in C and records it for
-// codegen. The C body runs instead of generated code, so nothing would emit
-// drop glue for it: parameters and the result must therefore be values that
-// have no destructor to run (scalars, `str`, borrows, pointers, `#[copy]`
-// structs).
+// codegen. The C body runs instead of generated code, so no drop glue is
+// emitted for its parameters: they must be values with no destructor to run —
+// scalars, `str`, borrows, pointers, `#[copy]` structs — or `fn` values, whose
+// one reference the C body releases with `zx_clo_release` when it is done (or
+// returns, transferring it to the caller).
 func (c *checker) checkCBody(fn *Fn, cb *ast.CBodyExpr) {
 	if fn.Name == "main" {
 		c.errf(cb.Sp, "E0540", "`main` cannot have a `c` body: the runtime sets up the argument list there")
@@ -1199,12 +1200,12 @@ func (c *checker) checkCBody(fn *Fn, cb *ast.CBodyExpr) {
 			c.errf(p.Sp, "E0540", "parameter `%s` cannot be used in a `c` body: it is not a C identifier (rename it)", p.Name)
 			return
 		}
-		if pt.NeedsDrop() {
+		if pt.NeedsDrop() && pt.Kind != types.Fn {
 			c.errf(p.Sp, "E0540", "parameter `%s` has type `%s`, which needs its destructor run; a `c` body cannot drop it, so take `&%s` instead", p.Name, pt, pt)
 			return
 		}
 	}
-	if fn.Ret.NeedsDrop() {
+	if fn.Ret.NeedsDrop() && fn.Ret.Kind != types.Fn {
 		c.errf(cb.Sp, "E0540", "a `c` body cannot return `%s`: the value would never be dropped; return a scalar or a borrow", fn.Ret)
 		return
 	}

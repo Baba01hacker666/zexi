@@ -469,10 +469,13 @@ Rules:
 
 - Values have a single owner. Assignment/parameter-passing **moves** non-`Copy`
   values.
-- `Copy` types are copied, not moved. Primitives, references, and pointers are
-  `Copy`; arrays/tuples are `Copy` when their components are. **Structs and
-  enums are move-only by default** and opt into copying with `#[copy]` (all
-  fields must then be `Copy`), mirroring Rust's `derive(Copy)`.
+- `Copy` types are copied, not moved. Primitives, references, pointers, and
+  function values are `Copy`; arrays/tuples are `Copy` when their components
+  are. A `fn` value is the one `Copy` type that also needs `Drop`: its closure
+  record is reference-counted, so copying it retains a reference and dropping
+  it releases one. **Structs and enums are move-only by default** and opt into
+  copying with `#[copy]` (all fields must then be `Copy`), mirroring Rust's
+  `derive(Copy)`.
 - **Destruction (`Drop`) is deterministic.** A destructor runs for every live
   local at the end of its scope, on early `return`/`break`/`continue`, and
   before an overwritten value. A move transfers ownership and empties the
@@ -592,8 +595,9 @@ Two items let a module reach outside the language:
   names and carrying their Zexi C types (`&[T]` is `{ T *ptr; size_t len; }`,
   `&mut T` is `T *`, `str` is `const char *`); see `17-extending.md` §17.3b. It
   is rejected (`E0540`) unless it is the whole body, every parameter and the
-  result are free of drop glue, the parameter names are C identifiers, and the
-  function is not `main`.
+  result are free of drop glue (a `fn(..)` value is allowed: the C body owns the
+  retained reference and must call `zx_clo_release(name)` before returning),
+  the parameter names are C identifiers, and the function is not `main`.
 
 `#[link("m")]` on either item adds `-lname` to the link step (`"pthread"` also
 adds `-pthread`). Together they are how a library adds native code without a

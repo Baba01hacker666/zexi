@@ -483,15 +483,49 @@ func (g *gen) runtime() {
 // closureRuntime defines the value behind `fn(..) -> ..`: a pointer to a
 // record holding the C function to run and, for a closure, the captured
 // values. Named functions share a static record with a negative count, so a
-// call through a value never needs a null or ownership check.
+// call through a value never needs a null or ownership check. Heap records are
+// reference counted: copying a `fn` value retains them, dropping one releases
+// them, and the last release runs the generated destructor for the captures
+// before freeing the record.
 func (g *gen) closureRuntime() {
 	g.w.line("")
 	g.w.line("// A function value is a pointer to one of these. Named functions point at a")
 	g.w.line("// static record (rc = -1, never freed); a closure points at a heap record")
-	g.w.line("// whose captured values follow the header.")
-	g.w.line("typedef struct { long rc; void *fn; } zx_Closure;")
+	g.w.line("// whose captured values follow the header. `drop` is the generated")
+	g.w.line("// destructor for those captures; static records leave it NULL.")
+	g.w.line("typedef struct { long rc; void *fn; void (*drop)(void *); } zx_Closure;")
 	g.w.line("")
-	g.w.line("static void *zx_clo_alloc(void *fn, size_t size) {")
+	g.w.line("// A closure record can be shared across threads (thread::spawn and the")
+	g.w.line("// worker pool), so its count is updated atomically when the compiler has")
+	g.w.line("// the builtins; otherwise the single-threaded fallback is used.")
+	g.w.line("#if defined(__GNUC__) || defined(__clang__)")
+	g.w.line("#define ZX_CLO_ADD(p, v) __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)")
+	g.w.line("#define ZX_CLO_SUB(p, v) __atomic_sub_fetch((p), (v), __ATOMIC_RELAXED)")
+	g.w.line("#else")
+	g.w.line("#define ZX_CLO_ADD(p, v) ((*(p) += (v)))")
+	g.w.line("#define ZX_CLO_SUB(p, v) ((*(p) -= (v)))")
+	g.w.line("#endif")
+	g.w.line("")
+	g.w.line("// Copying a `fn` value shares the record, so it takes another reference.")
+	g.w.line("// Static records (rc < 0) and empty slots ignore the retain.")
+	g.w.line("static void *zx_clo_retain(void *clo) {")
+	g.w.line("    zx_Closure *c = (zx_Closure *)clo;")
+	g.w.line("    if (c != NULL && c->rc > 0) ZX_CLO_ADD(&c->rc, 1);")
+	g.w.line("    return clo;")
+	g.w.line("}")
+	g.w.line("")
+	g.w.line("// The last owner releases its reference, drops the captures, and frees")
+	g.w.line("// the record. Static records and empty slots need no work.")
+	g.w.line("static void zx_clo_release(void *clo) {")
+	g.w.line("    zx_Closure *c = (zx_Closure *)clo;")
+	g.w.line("    if (c == NULL || c->rc <= 0) return;")
+	g.w.line("    if (ZX_CLO_SUB(&c->rc, 1) == 0) {")
+	g.w.line("        if (c->drop != NULL) c->drop(c);")
+	g.w.line("        free(c);")
+	g.w.line("    }")
+	g.w.line("}")
+	g.w.line("")
+	g.w.line("static void *zx_clo_alloc(void *fn, void (*drop)(void *), size_t size) {")
 	g.w.line("    zx_Closure *c = (zx_Closure *)calloc(1, size);")
 	g.w.line("    if (c == NULL) {")
 	g.w.line("        fputs(\"zexi: out of memory\\n\", stderr);")
@@ -499,6 +533,7 @@ func (g *gen) closureRuntime() {
 	g.w.line("    }")
 	g.w.line("    c->rc = 1;")
 	g.w.line("    c->fn = fn;")
+	g.w.line("    c->drop = drop;")
 	g.w.line("    return (void *)c;")
 	g.w.line("}")
 }
@@ -900,6 +935,17 @@ func (g *gen) collectDropTypes() {
 		}
 		walk(f.Ret)
 	}
+	for _, l := range g.info.ClosureOrd {
+		if cl := g.info.Closures[l]; cl != nil {
+			for _, p := range cl.Params {
+				walk(p)
+			}
+			walk(cl.Ret)
+			for _, c := range cl.Captures {
+				walk(c.Ty)
+			}
+		}
+	}
 	for _, st := range g.info.StructOrd {
 		walk(&types.Type{Kind: types.StructKind, St: st})
 	}
@@ -930,6 +976,9 @@ func (g *gen) dropFuncs() {
 		ct := ctype(d.t)
 		g.w.line("%svoid zx_drop_%s(%s *v);", link, d.name, ct)
 		g.w.line("%s%s zx_move_%s(%s *v);", link, ct, d.name, ct)
+		if d.t.IsCopy() {
+			g.w.line("%s%s zx_retain_%s(%s *v);", link, ct, d.name, ct)
+		}
 	}
 	g.w.line("")
 	if g.split {
@@ -1030,10 +1079,37 @@ func (g *gen) emitDropFunc(d *dropType) {
 			g.w.indent--
 			g.w.line("}")
 		}
+	case types.Fn:
+		// A `fn` value is Copy: it shares a reference-counted record rather
+		// than owning a private buffer. Dropping it releases one reference;
+		// a static record (rc < 0) ignores the release.
+		g.w.line("zx_clo_release(*v);")
+		g.w.line("*v = 0;")
 	}
 	g.w.indent--
 	g.w.line("}")
 	g.w.line("%s%s zx_move_%s(%s *v) { %s t = *v; memset(v, 0, sizeof *v); return t; }", g.linkPrefix(), ct, d.name, ct, ct)
+	if t.IsCopy() {
+		// Copy handles (`fn` values and arrays of them) do not transfer a
+		// private buffer: a copy takes its own references and leaves the
+		// source intact. Destructors release one reference per slot.
+		g.w.write("%s%s zx_retain_%s(%s *v) { %s t = *v; ", g.linkPrefix(), ct, d.name, ct, ct)
+		switch t.Kind {
+		case types.Fn:
+			g.w.write("zx_clo_retain(t); ")
+		case types.Array:
+			if t.Elem.NeedsDrop() {
+				g.w.write("for (int64_t i = 0; i < %d; i++) zx_retain_%s(&t.e[i]); ", t.Len, typeMangle(t.Elem))
+			}
+		case types.StructKind:
+			for _, f := range t.St.Fields {
+				if f.Ty.NeedsDrop() {
+					g.w.write("zx_retain_%s(&t.%s); ", typeMangle(f.Ty), fieldName(f.Name))
+				}
+			}
+		}
+		g.w.line("return t; }")
+	}
 }
 
 // linkPrefix is the storage-class prefix for drop/move helpers (static, or
@@ -1802,7 +1878,7 @@ func (g *gen) closureRecords() {
 			g.w.line("    return %s;", call)
 		}
 		g.w.line("}")
-		g.w.line("static zx_Closure zx_rec_%s = { -1, (void *)%s };", funcName(fn), base)
+		g.w.line("static zx_Closure zx_rec_%s = { -1, (void *)%s, NULL };", funcName(fn), base)
 		g.w.line("")
 	}
 }
@@ -1820,7 +1896,9 @@ func (g *gen) closureDefs() {
 		mk := "zx_mk_" + strconv.Itoa(i)
 
 		g.w.line("// Closure #%d: takes %d parameter(s), captures %d value(s).", i, len(cl.Params), len(cl.Captures))
-		g.w.line("typedef struct { long rc; void *fn; %s } %s;", g.envFields(cl), env)
+		// The environment starts with the full zx_Closure header, so the
+		// captures must be laid out after `drop`, not after `fn`.
+		g.w.line("typedef struct { long rc; void *fn; void (*drop)(void *); %s } %s;", g.envFields(cl), env)
 		params := []string{"void *zx_envp"}
 		for j, p := range cl.Params {
 			params = append(params, ctype(p)+" zx_p"+strconv.Itoa(j))
@@ -1832,8 +1910,11 @@ func (g *gen) closureDefs() {
 				caps[j] = ctype(c.Ty) + " zx_c" + strconv.Itoa(j)
 			}
 			g.w.line("static void *%s(%s);", mk, strings.Join(caps, ", "))
+			// The environment owns its captures: the last release runs their
+			// drop glue before the record is freed.
+			g.w.line("static void zx_clo_drop_%d(void *zx_envp);", i)
 		} else {
-			g.w.line("static zx_Closure %s = { -1, (void *)%s };", env+"_rec", impl)
+			g.w.line("static zx_Closure %s = { -1, (void *)%s, NULL };", env+"_rec", impl)
 		}
 		g.w.line("")
 	}
@@ -1862,9 +1943,25 @@ func (g *gen) closureDefs() {
 		for j, c := range cl.Captures {
 			caps[j] = ctype(c.Ty) + " zx_c" + strconv.Itoa(j)
 		}
+		// Drop the captures in reverse creation order, like any other
+		// aggregate's destructor. Each captured field has an owner: owning
+		// values were moved in, `fn` values were retained.
+		g.w.line("static void zx_clo_drop_%d(void *zx_envp) {", i)
+		g.w.indent++
+		g.w.line("%s *zx_env = (%s *)zx_envp;", env, env)
+		g.w.line("(void)zx_env;")
+		for j := len(cl.Captures) - 1; j >= 0; j-- {
+			c := cl.Captures[j]
+			if c.Ty != nil && c.Ty.NeedsDrop() {
+				g.w.line("zx_drop_%s(&zx_env->%s);", typeMangle(c.Ty), fieldName(c.Name))
+			}
+		}
+		g.w.indent--
+		g.w.line("}")
+		g.w.line("")
 		g.w.line("static void *%s(%s) {", mk, strings.Join(caps, ", "))
 		g.w.indent++
-		g.w.line("%s *e = (%s *)zx_clo_alloc((void *)%s, sizeof(%s));", env, env, impl, env)
+		g.w.line("%s *e = (%s *)zx_clo_alloc((void *)%s, zx_clo_drop_%d, sizeof(%s));", env, env, impl, i, env)
 		for j, c := range cl.Captures {
 			g.w.line("e->%s = zx_c%d;", fieldName(c.Name), j)
 		}
@@ -1927,7 +2024,10 @@ func (g *gen) lambdaBody(l *ast.LambdaExpr, cl *sema.Closure) {
 	if blk, ok := l.Body.(*ast.Block); ok {
 		g.blockStmts(blk, cl.Ret)
 	} else if cl.Ret != nil && cl.Ret.Kind != types.Unit {
-		g.w.line("return %s;", g.value(l.Body))
+		// The body's captured places live in the environment. Moving out of
+		// one must clear its slot, or the environment's drop frees a buffer
+		// the caller already owns (and a `fn` result must take a reference).
+		g.w.line("return %s;", g.consume(l.Body))
 	} else {
 		g.w.line("%s;", g.value(l.Body))
 	}
@@ -1952,7 +2052,20 @@ func (g *gen) lambdaValue(x *ast.LambdaExpr) string {
 	}
 	args := make([]string, len(cl.Captures))
 	for j, c := range cl.Captures {
-		args[j] = g.identValue(c.Name, x.Sp)
+		v := g.identValue(c.Name, x.Sp)
+		if c.Ty != nil && c.Ty.NeedsDrop() {
+			if c.Ty.Kind == types.Fn {
+				// `fn` is Copy: the environment shares the record, so take
+				// another reference. Both owners release it on drop.
+				args[j] = "zx_clo_retain(" + v + ")"
+			} else {
+				// Owning captures were moved into the environment: clear the
+				// source so its scope-exit drop cannot free the same resource.
+				args[j] = "zx_move_" + typeMangle(c.Ty) + "(&" + v + ")"
+			}
+		} else {
+			args[j] = v
+		}
 	}
 	return "zx_mk_" + strconv.Itoa(i) + "(" + strings.Join(args, ", ") + ")"
 }
@@ -2539,20 +2652,32 @@ func (g *gen) callValue(x *ast.CallExpr) string {
 			sig += ", " + strings.Join(params, ", ")
 		}
 		sig += ")"
-		callee := g.value(x.Callee)
+		calleeIsPlace := isCalleePlace(x.Callee)
+		callee := ""
+		if calleeIsPlace {
+			callee = g.value(x.Callee)
+		}
 		// A callee that is not a plain name is evaluated once into a temporary,
 		// so `f()(x)` and `handlers[i](req)` cannot run the sub-expression twice.
+		// The temporary owns a reference, released after the call.
 		once := callee
-		if !isCalleePlace(x.Callee) {
+		if !calleeIsPlace {
 			once = g.tmpName()
 		}
 		return g.withArgs(x.Args, ft.Params, g.exprStmtType(x), func(ps []string) string {
 			args := append([]string{"(void *)" + once}, ps...)
 			call := "((" + sig + ")(((zx_Closure *)" + once + ")->fn))(" + strings.Join(args, ", ") + ")"
-			if once == callee {
+			if calleeIsPlace {
 				return call
 			}
-			return "({ void *" + once + " = " + callee + "; " + call + "; })"
+			bound := "void *" + once + " = " + g.coerce(x.Callee, ft) + "; "
+			drop := "zx_drop_" + typeMangle(ft) + "(&" + once + "); "
+			retC := ctype(ft.Ret)
+			if retC == "void" {
+				return "({ " + bound + call + "; " + drop + "})"
+			}
+			res := g.tmpName()
+			return "({ " + bound + retC + " " + res + " = " + call + "; " + drop + res + "; })"
 		}, false)
 	}
 	if ctor := g.info.Ctors[x]; ctor != nil {
@@ -3238,12 +3363,25 @@ func (g *gen) arrayLitValue(x *ast.ArrayLitExpr) string {
 		return "((" + name + "){ 0 })"
 	}
 	if x.Repeat {
-		v := g.value(x.Value)
+		if !t.Elem.NeedsDrop() {
+			v := g.value(x.Value)
+			parts := make([]string, t.Len)
+			for i := range parts {
+				parts[i] = v
+			}
+			return "((" + name + "){ .e = { " + strings.Join(parts, ", ") + " } })"
+		}
+		// Each slot is a distinct owner, so bind the repeated value once and
+		// retain it per slot. Otherwise the array's drop would release the
+		// same closure reference N times.
+		tm, res := g.tmpName(), g.tmpName()
 		parts := make([]string, t.Len)
 		for i := range parts {
-			parts[i] = v
+			parts[i] = "zx_retain_" + typeMangle(t.Elem) + "(&" + tm + ")"
 		}
-		return "((" + name + "){ .e = { " + strings.Join(parts, ", ") + " } })"
+		return "({ " + ctype(t.Elem) + " " + tm + " = " + g.consume(x.Value) + "; " +
+			ctype(t) + " " + res + " = ((" + name + "){ .e = { " + strings.Join(parts, ", ") + " } }); " +
+			"zx_drop_" + typeMangle(t.Elem) + "(&" + tm + "); " + res + "; })"
 	}
 	var vals []string
 	for _, e := range x.Elems {
@@ -4239,9 +4377,21 @@ func recvBase(t *types.Type) *types.Type {
 
 // consume emits e in a by-value context: a resource-owning place is moved (the
 // buffer transfers to the new owner and the source is left empty, so its later
-// destructor is a no-op); everything else is simply evaluated.
+// destructor is a no-op); everything else is simply evaluated. `fn` values are
+// the exception: they are `Copy`, so a by-value read shares the record and
+// takes another reference instead of clearing the source.
 func (g *gen) consume(e ast.Expr) string {
 	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && isPlaceExpr(e) {
+		if t.Kind == types.Fn {
+			// A named function in value position lowers to a static record's
+			// address (an rvalue), so retain the value rather than its address.
+			return "zx_clo_retain(" + g.value(e) + ")"
+		}
+		if t.IsCopy() {
+			// Copy handles (e.g. arrays of `fn`) share counted references;
+			// keep the source intact and take one reference per copy.
+			return "zx_retain_" + typeMangle(t) + "(&" + g.value(e) + ")"
+		}
 		return "zx_move_" + typeMangle(t) + "(&" + g.value(e) + ")"
 	}
 	return g.value(e)

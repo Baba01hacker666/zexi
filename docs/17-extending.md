@@ -278,12 +278,15 @@ Four rules keep this safe, and each is a diagnostic rather than a surprise:
 | Rule | Why |
 | --- | --- |
 | It must be the **entire** body (E0540) | nothing else in the function can run, so allowing statements around it would silently drop them |
-| Parameters and the result **may not need a destructor** (E0540) | `String`, `Vec<T>`, and owning structs would leak: the generated drop glue is what normally runs |
+| Parameters and the result **may not need a destructor** (E0540), except `fn(..)` | `String`, `Vec<T>`, and owning structs would leak: the generated drop glue is what normally runs. A `fn` value is `Copy` but reference-counted: the caller retains what it passes in, so the C body must call `zx_clo_release(name)` before returning, or return the value to transfer the reference to the caller |
 | Parameter names must be **C identifiers** (E0540) | the body refers to them by those names, so `int` or `total count` cannot survive into C |
 | `main` cannot have one (E0540) | the runtime sets up `argc`/`argv` and the exit code there |
 
 `&String`, `&[u8]`, `&mut [u8; N]`, `str`, and scalars are all fine as
-parameters — they are borrowed or `Copy`, so there is nothing to drop. The
+parameters — they are borrowed or `Copy`, so there is nothing to drop. A
+`fn(..)` parameter arrives as `void *` pointing at a `zx_Closure` (the same
+typedef the generated C uses); call it by reading `((zx_Closure *)f)->fn`, then
+release the borrowed reference with `zx_clo_release(f)`. The
 `--emit=mir` dump reports the function as not lowered (`a function body written
 in C`), which is honest: the MIR interpreter cannot run C.
 

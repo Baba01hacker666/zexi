@@ -436,7 +436,10 @@ c """
 
 /* A Zexi function value is a pointer to a closure record whose first fields
  * are the reference count and the C function to run; the function receives the
- * record itself as its first argument (see codegen's closureRuntime). */
+ * record itself as its first argument (see codegen's closureRuntime). A by-value
+ * function argument takes a reference, which this file releases when the entry
+ * finishes or is discarded with zx_clo_release (a static function generated in
+ * the same translation unit). */
 typedef struct { long rc; void *fn; } zxt_closure;
 
 typedef int64_t (*zxt_fn1)(void *, int64_t);
@@ -472,6 +475,9 @@ static void *zxt_thread_main(void *p) {
     } else {
         t->result = ZXT_CALL2(t->entry, t->a, t->b);
     }
+    /* The spawn call handed this thread one reference to the closure. */
+    zx_clo_release(t->entry);
+    t->entry = NULL;
     return NULL;
 }
 
@@ -499,6 +505,9 @@ static int64_t zxt_thread_start(int kind, void *entry, int64_t a, int64_t b) {
     t->b = b;
     t->result = 0;
     if (pthread_create(&t->tid, NULL, zxt_thread_main, t) != 0) {
+        /* The closure was never run: drop the reference the caller took. */
+        zx_clo_release(entry);
+        t->entry = NULL;
         t->used = 0;
         pthread_mutex_unlock(&g_threads_mu);
         return 0;
@@ -893,6 +902,9 @@ static void *zxt_pool_main(void *arg) {
         }
         pthread_mutex_unlock(&p->mu);
         int64_t result = ZXT_CALL1(job.entry, job.arg);
+        /* submit handed the job one reference to the closure. */
+        zx_clo_release(job.entry);
+        job.entry = NULL;
         pthread_mutex_lock(&p->mu);
         for (int i = 0; i < p->njobs; i++) {
             if (p->jobs[i].seq == job.seq) {
@@ -984,7 +996,10 @@ int64_t zxt_pool_queued(int64_t h) {
  * pool is full or the handle is stale. */
 int64_t zxt_pool_submit(int64_t h, void *entry, int64_t arg) {
     zxt_pool_t *p = zxt_pool_resolve(h);
-    if (!p) return -1;
+    if (!p) {
+        zx_clo_release(entry);
+        return -1;
+    }
     pthread_mutex_lock(&p->mu);
     if (p->njobs >= p->cap) {
         /* Make room by recycling the queue once every job has finished. A
@@ -995,6 +1010,7 @@ int64_t zxt_pool_submit(int64_t h, void *entry, int64_t arg) {
             p->done_count = 0;
         } else {
             pthread_mutex_unlock(&p->mu);
+            zx_clo_release(entry);
             return -1;
         }
     }

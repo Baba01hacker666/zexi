@@ -583,8 +583,10 @@ fn main() -> i32 {
 
 The target type supplies the signature, so annotate the binding when nothing
 else fixes it. `Copy` values are captured by copy; `String`/`Vec`/`HashMap`
-move into the closure (using the original afterwards is `E0382`). See
-[`15-closures.md`](15-closures.md).
+move into the closure (using the original afterwards is `E0382`). A function
+value is `Copy` but owns a reference to its closure record: copying it retains
+the record, and dropping the last holder frees the environment and its
+captures. See [`15-closures.md`](15-closures.md) §15.5.
 
 ## 7.15 Writing it the easy way
 
@@ -815,7 +817,7 @@ code left to drop them. Borrow instead (`&String`, `&mut [u8]`).
 ## 7.17 Not implemented yet (roadmap M1+)
 
 Traits (and trait bounds), `dyn Trait`, associated types, const generics,
-`Box`, user-defined `Drop`, closure environments are not freed yet, tuple values (tuple *structs* exist; `(a, b)` values
+`Box`, user-defined `Drop`, tuple values (tuple *structs* exist; `(a, b)` values
 and destructuring do not yet), borrow-lifetime (NLL) analysis, bindings inside
 or-patterns, and nested patterns. Pattern bindings in a `match` on a *borrowed*
 enum still cannot move an owned payload out (E0507), which is why `json::Value`

@@ -335,14 +335,19 @@ func (t *Type) IsCopy() bool {
 }
 
 // NeedsDrop reports whether values of this type own a heap resource that must
-// be released by a destructor. It is true for `String` and for any aggregate
-// that transitively contains one. Types that need dropping are never `Copy`.
+// be released by a destructor. It is true for `String`, for any aggregate that
+// transitively contains one, and for `fn` values: a function value owns one
+// reference to its closure record (or points at a static record that ignores
+// counting). `fn` is the one type that is both `Copy` and needs dropping —
+// copying it bumps the reference count instead of aliasing the record.
 func (t *Type) NeedsDrop() bool {
 	if t == nil {
 		return false
 	}
 	switch t.Kind {
 	case StringKind:
+		return true
+	case Fn:
 		return true
 	case StructKind:
 		if t.St == nil {

@@ -27,7 +27,9 @@ no pauses. The cost is compiler complexity — paid once, in Go, by us.
    is exclusive. Aliasing rules (below) are enforced by the checker.
 4. **Drop is static.** When an owner goes out of scope (or is moved into a
    `drop`), the compiler inserts the destructor at a statically known point. No
-   runtime bookkeeping decides when to free.
+   runtime bookkeeping decides when to free. The one exception is the reference
+   count on a closure record: the *points* where references are taken and
+   released are still static, only the count is dynamic.
 
 ## 3.3 Aliasing rules (the "one mutable XOR many shared")
 
@@ -67,10 +69,12 @@ automatically. Lifetimes are erased before codegen.
 
 - **Stack by default.** Locals live on the stack; escape analysis + inlining
   keep many `Vec`s/`Box`es off the heap entirely (M2 optimization).
-- **Heap is explicit.** `Box::new`, `Vec`, `String`, arenas. There is no hidden
-  allocation anywhere in the language — no boxing from interfaces, no reification
-  of generics, no closures capturing by heap unless captured by `move` into a
-  `Box`.
+- **Heap is explicit.** `Box::new`, `Vec`, `String`, arenas. The one implicit
+  allocation is a closure that captures anything: it gets a heap environment
+  that owns its captures. There is no boxing from interfaces and no reification
+  of generics. A closure record is reference-counted — the narrow exception to
+  static destruction — and its last release drops the captures and frees the
+  record (`docs/15-closures.md` §15.5).
 - **Allocators:** the `GlobalAlloc` trait is the single seam. The default global
   allocator is a small `mmap`-backed bump/free-list allocator; programs may
   install their own or use scoped **arenas**:

@@ -144,6 +144,7 @@ real by `internal/codegen/llvm` behind `--backend=llvm` (MIR → LLVM IR →
   destruction (`Drop`). Move-only by default.
 - **`str`**: borrowed C string (NUL-terminated) for FFI and literals.
 - **`#[copy]`**: opts a struct/enum into copy semantics (default is move).
+- **`fn(..)`**: a pointer to a closure record. It is `Copy` but needs `Drop` — the compiler emits `zx_clo_retain` on a by-value copy and `zx_clo_release` from the type's drop glue; the last release runs a generated destructor for the captures and frees the record. Named functions and closures without captures point at static records (`rc = -1`) that ignore both operations. See `docs/15-closures.md` §15.5.
 - **`defer`**: runs scope-exit actions in LIFO order before destructors.
 - No borrow checker beyond move checking; `&`/`&mut` are tracked loosely.
 

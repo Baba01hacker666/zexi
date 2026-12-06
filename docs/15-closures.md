@@ -67,9 +67,12 @@ fn main() -> i32 {
 ```
 
 `Copy` values (`i32`, `f64`, `bool`, `char`, structs of those, ...) are copied,
-so the original stays usable. Owning values (`String`, `Vec<T>`, `HashMap`, and
-structs holding one) **move** into the environment, exactly as `let g = s;`
-would: the enclosing binding is moved-from, and using it afterwards is `E0382`.
+so the original stays usable. A `fn` value is `Copy` too, but unlike the
+primitives it owns a reference to a closure record: capturing one retains the
+record, so the original and the environment each release one reference when
+they are dropped. Owning values (`String`, `Vec<T>`, `HashMap`, and structs
+holding one) **move** into the environment, exactly as `let g = s;` would: the
+enclosing binding is moved-from, and using it afterwards is `E0382`.
 
 ```zx
 fn main() -> i32 {
@@ -124,26 +127,36 @@ points at one shared record.
 
 ## 15.5 What a function value is
 
-`fn(A) -> B` is a single pointer to a closure record:
+`fn(A) -> B` is a single pointer to a closure record. The header is followed by
+the captured values in the heap case:
 
 ```c
-typedef struct { long rc; void *fn; } zx_Closure;   // followed by the captures
+typedef struct { long rc; void *fn; void (*drop)(void *); } zx_Closure;
 ```
 
-* A named function used as a value points at a static record: `passing
-  `double` allocates nothing and costs one indirection at the call.
-* A capturing closure points at a heap record holding its copies.
+* A named function used as a value points at a static record with `rc = -1`:
+  passing `double` allocates nothing and costs one indirection at the call.
+* A capturing closure points at a heap record (`rc = 1`) that owns its captures.
 * Calling through the value passes the record itself as an extra first
   argument, so the callee always has its environment.
+
+`fn` is the one type that is both `Copy` and needs `Drop`. Sharing a value —
+`let g = f`, passing it to a function, storing it in a struct or `Vec` — takes
+another reference (`zx_clo_retain`). Dropping any of those owners releases one
+reference (`zx_clo_release` from the generated drop glue). The last release
+runs the record's `drop` callback, which drops the captured values in reverse
+order, and then frees the record. Static records ignore both operations, so a
+callback that outlives the program's stack costs nothing.
 
 Two consequences:
 
 1. Function values keep working where they always did — `let g = pick(true);`
    and `apply(double, 21)` behave exactly as before.
-2. Environments are reference-counted but not yet released: a closure created
-   in a hot loop allocates and the memory is reclaimed at exit. Releasing them
-   needs `Drop` for function values, which is the next step (see
-   [§5 Roadmap](05-roadmap.md)).
+2. A closure built in a loop is freed when its last holder goes out of scope:
+   no `Drop` to write and no growth across iterations. A function body written
+   in C that takes a `fn` parameter receives an owned reference and must call
+   `zx_clo_release(name)` before returning (or return the value to transfer it
+   to the caller).
 
 ## 15.6 Container methods that take closures
 
@@ -183,4 +196,7 @@ fn main() -> i32 {
 * Closures cannot `break` or `continue` a loop outside themselves; the body is
   its own function.
 * There is no `move` keyword: owning captures always move.
-* Environments are not yet freed (see §15.5).
+* A closure passed to C that keeps it beyond the call (`thread::spawn`,
+  `Pool::submit`) crosses as an owned reference: the caller takes one at the
+  call site and the stdlib's C code releases it when the entry finishes (or on
+  a failure path). Static records ignore both operations (§15.5).

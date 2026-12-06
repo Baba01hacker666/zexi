@@ -11,6 +11,12 @@ forward most. Ordered by value per unit of risk, not by ambition.
   probe. A package is one `.zx` file, so it is readable, editable, and
   committable; there is no manifest and no registry server. See
   `docs/19-modules.md`.
+- **Closure environments are freed.** `fn` values are `Copy` but need a
+  destructor: copying one retains its record, dropping one releases it, and the
+  last release runs the generated drop glue for the captures before `free`.
+  Owning captures now move into the environment instead of being shallow-copied
+  into it. `scripts/leaks.sh tests/closures.zx` is clean. See
+  `docs/15-closures.md` §15.5.
 - **`eprint`/`eprintln` are builtins**, and `&[T; N]` / `&mut [T; N]` index like
   the array they point at, so a buffer a C function filled can be read back
   (previously `E0608`).
@@ -124,7 +130,7 @@ Still open — one slow client holds one worker until its head deadline (1 s):
 
 Nothing in the language blocks this; it is `net`-side work.
 
-## 2. Free what we allocate — open, measured
+## 2. Free what we allocate — closure leaks and borrowed temporaries done
 
 `scripts/leaks.sh <prog>` builds a program with AddressSanitizer and
 LeakSanitizer and prints the summary, so the state is a number:
@@ -134,55 +140,50 @@ $ scripts/leaks.sh tests/vec.zx
 tests/vec.zx: clean (no leaks, no sanitizer errors)
 
 $ scripts/leaks.sh tests/closures.zx
-tests/closures.zx: leaks detected
-Direct leak of 184 byte(s) in 7 object(s) allocated from:
-    #1 zx_clo_alloc
-Direct leak of 6 byte(s) in 1 object(s) allocated from:
-    #1 zx_string_reserve
-    #2 zx_string_push_str
-SUMMARY: AddressSanitizer: 190 byte(s) leaked in 8 allocation(s).
+tests/closures.zx: clean (no leaks, no sanitizer errors)
 ```
 
-So the picture is narrower than "every allocation": `String`, `Vec`, `HashMap`,
-struct fields, and the emitted drop glue are clean on the paths the corpus
-exercises — `tests/vec.zx`, `tests/tour.zx`, `tests/strings.zx`,
-`tests/std_bytes.zx`, `tests/prelude_methods.zx`, `examples/hello.zx`, and
-`examples/result.zx` all report `clean`. What leaks is
+Both leaks previously reported here are closed:
 
-- **closure environments** — `zx_clo_alloc` has no release path at all, so every
-  function value that captures an owning value leaks its environment (184 bytes
-  for `tests/closures.zx`);
-- **a `String` borrowed out of a temporary.** The second allocation is a real,
-  reproducible bug and it is not about closures:
+- **Closure environments are released.** A `fn` value is `Copy` and needs a
+  destructor — the one type that is both. Its record carries a reference count
+  and a destructor for its captures: `zx_clo_retain` on a by-value copy,
+  `zx_clo_release` from the generated `Drop` glue for `fn(..)` types, and a
+  generated per-environment destructor that drops each capture in reverse order
+  before `free`. Static records for named functions and non-capturing closures
+  use `rc = -1` and ignore both operations. Captures of owning values are now
+  *moved* into the environment (`zx_move_<T>`), so the enclosing binding's drop
+  cannot free the same buffer; `fn` captures are retained. Indirect-call
+  temporaries (`maker(n)(x)`, `handlers[i](x)`) and the `Vec` closure-helper
+  loop also release the reference they take. A C body taking a `fn` parameter
+  must call `zx_clo_release` itself — the test suite pins one such case.
+- **A `String` borrowed out of a temporary is dropped at the end of its
+  statement.** A method returning a borrow of a temporary receiver (`as_str`,
+  `as_bytes`) now schedules the receiver's drop with the statement-scoped
+  temporary list. The previously leaky shape runs clean:
 
   ```sh
   $ echo 'fn main() { println((String::from("a") + "bc").as_str()); }' > /tmp/l.zx
   $ scripts/leaks.sh /tmp/l.zx
-  /tmp/l.zx: leaks detected
-  Direct leak of 4 byte(s) in 1 object(s) ...
+  /tmp/l.zx: clean (no leaks, no sanitizer errors)
   ```
 
-  `println(t.as_str())` with `t` a temporary `String` leaks `t`'s buffer:
-  `as_str` hands out a borrow of a temporary that the enclosing statement owns,
-  and no drop is emitted for it. `println(t)` and `let s = t; println(s.as_str())`
-  are both clean, so the owner exists — it is the statement-scoped temporary
-  list, not the drop glue, that is missing.
+Both fixes are pinned by ASan tests in `internal/driver/leak_test.go`; the
+closure cases cover a moved owning capture, a copied `fn` value, an inline
+returned closure, and a C-body parameter. `TestLeakCorpus` runs the same
+sanitizer build over the clean-control programs, so a new leak cannot grow
+unnoticed.
 
-The work, in order:
+Still open, lower value:
 
-1. Give the closure record a real release path (`zx_clo_release`, called from the
-   `Drop` glue for `fn(..)` values), then let captured values free through the
-   drop glue the compiler already emits for their types. This is the big one and
-   the prerequisite for the rest.
-2. Fix the borrowed-temporary case: a method returning a borrow of a temporary
-   receiver (`as_str`, `as_bytes`, and anything like them) needs the receiver's
-   drop scheduled at the end of the enclosing statement instead of being lost.
-   That is a small, well-scoped change in `stringMethodCall` plus a test that
-   `scripts/leaks.sh` runs over both shapes.
-3. Only then tune `Vec`/`HashMap` (shrink on `clear`, free the table on scope
-   exit) — they are not the current leak.
-4. Keep `scripts/leaks.sh` in the loop, and add a corpus sweep so the number
-   cannot grow unnoticed.
+1. Tune `Vec`/`HashMap` (shrink on `clear`, free the table on scope exit) — they
+   are not the current leak.
+
+A `fn` value handed to C that keeps it (`thread::spawn`, `Pool::submit`) crosses
+as an owned reference: the caller retains it at the call site and the stdlib's C
+code in `internal/driver/std/thread.zx` calls `zx_clo_release` when the entry
+finishes, or on the submit/spawn failure paths. Named-function records are
+static (`rc = -1`) and ignore both operations.
 
 ## 3. Errors that a request handler can return — done
 

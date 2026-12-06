@@ -256,6 +256,11 @@ func (g *gen) emitVecRuntime(name string, t *types.Type) {
 		g.w.line("        r.ptr = (%s *)malloc(v->len * sizeof(%s));", et, et)
 		g.w.line(`        if (!r.ptr) zx_panicf("out of memory");`)
 		g.w.line("        memcpy(r.ptr, v->ptr, v->len * sizeof(%s));", et)
+		if t.Elem.NeedsDrop() {
+			// `fn` values (and arrays of them) are Copy but counted: the
+			// byte copy shares references, so each clone slot needs its own.
+			g.w.line("        for (size_t i = 0; i < v->len; i++) zx_retain_%s(&r.ptr[i]);", typeMangle(t.Elem))
+		}
 		g.w.line("    }")
 		g.w.line("    return r;")
 		g.w.line("}")
@@ -411,7 +416,10 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 	}
 	out := "({ "
 	out += ctype(t) + " " + vec + " = " + recv + "; "
-	out += "void *" + f + " = " + g.value(x.Args[argIdx]) + "; "
+	// Bind the closure once into a temporary that owns its reference: `coerce`
+	// retains a borrowed `fn` value, and an rvalue closure already owns one.
+	// Release it after the loop so a closure built inline does not leak.
+	out += "void *" + f + " = " + g.coerce(x.Args[argIdx], fnTy) + "; "
 	out += head + " "
 	out += "size_t " + ctr + "; "
 	out += "for (" + ctr + " = 0; " + ctr + " < (size_t)(" + vec + ").len; " + ctr + "++) { "
@@ -419,6 +427,7 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 		out += ctype(elem) + " " + el + " = (" + vec + ").ptr[" + ctr + "]; "
 	}
 	out += body + " } "
+	out += "zx_drop_" + typeMangle(fnTy) + "(&" + f + "); "
 	if tail != "" {
 		out += tail + "; "
 	}

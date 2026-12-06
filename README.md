@@ -102,7 +102,9 @@ This repository contains the **initial design and specification** of Zexi: the v
 >
 > **Closures:** `|x| x + 1` captures its surroundings by value, nests, escapes
 > from the function that made it, and is what `Vec::each/count/any/all/fold`
-> take. See [`docs/15-closures.md`](docs/15-closures.md).
+> take. A function value is `Copy` but reference-counted: the environment frees
+> itself and its captures when the last holder goes out of scope.
+> See [`docs/15-closures.md`](docs/15-closures.md).
 >
 > **Self-extension:** adding a capability is a library change, not a compiler
 > change. `extern "C" fn sqrt(x: f64) -> f64;` with `#[link("m")]` calls a system

@@ -11,6 +11,56 @@ import (
 	"zexi/internal/driver"
 )
 
+// compileLeakCase builds one program with ASan + LeakSanitizer and checks its
+// output. A clean run exits zero; any leak or sanitizer error fails the test.
+func compileLeakCase(t *testing.T, prog, want string) {
+	t.Helper()
+	if testing.Short() {
+		t.Skip("skipping sanitizer build in short mode")
+	}
+	ccBin := os.Getenv("CC")
+	if ccBin == "" {
+		ccBin = "cc"
+	}
+	if _, err := exec.LookPath(ccBin); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "prog.zx")
+	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	em := diag.NewEmitter()
+	// One translation unit, like scripts/leaks.sh: split output puts the
+	// C in CHeader/CUnits rather than CSrc.
+	art, ok := driver.FrontEnd(src, driver.Options{Jobs: 1}, em)
+	if !ok {
+		var sb strings.Builder
+		em.Render(&sb, em.FirstFileID())
+		t.Fatalf("build failed:\n%s", sb.String())
+	}
+	cFile := filepath.Join(dir, "out.c")
+	if err := os.WriteFile(cFile, []byte(art.CSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "prog")
+	cc := exec.Command(ccBin, "-std=gnu11", "-O1", "-g", "-fsanitize=address", "-o", bin, cFile)
+	if out, err := cc.CombinedOutput(); err != nil {
+		t.Fatalf("cc: %v\n%s", err, out)
+	}
+	cmd := exec.Command(bin)
+	raw, err := cmd.Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			t.Fatalf("run failed (exit %d)\nstdout: %q\nstderr: %s", ee.ExitCode(), raw, ee.Stderr)
+		}
+		t.Fatalf("run failed: %v", err)
+	}
+	if want != "" && string(raw) != want {
+		t.Fatalf("output mismatch\n got: %q\nwant: %q", raw, want)
+	}
+}
+
 // TestTempStringBorrowDoesNotLeak pins the fix for the borrowed-temporary
 // leak (NEXT_STEPS §2): a method that returns a borrow of a temporary
 // receiver (`as_str`, `as_bytes`) must schedule the receiver's drop, so the
@@ -75,7 +125,9 @@ fn main() {
 				t.Fatal(err)
 			}
 			em := diag.NewEmitter()
-			art, ok := driver.FrontEnd(src, driver.Options{}, em)
+			// One translation unit, like scripts/leaks.sh: split output puts the
+			// C in CHeader/CUnits rather than CSrc.
+			art, ok := driver.FrontEnd(src, driver.Options{Jobs: 1}, em)
 			if !ok {
 				var sb strings.Builder
 				em.Render(&sb, em.FirstFileID())
@@ -103,6 +155,150 @@ fn main() {
 			if got := string(raw); got != tc.stdout {
 				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, tc.stdout)
 			}
+		})
+	}
+}
+
+// TestClosureEnvironmentsDoNotLeak pins NEXT_STEPS §2 item 1: a closure's
+// environment owns its captures and is released when the last `fn` value
+// pointing at it goes away. Each case is built with ASan + LeakSanitizer, so
+// both a leaked environment and a double release (or a use after free) fail.
+func TestClosureEnvironmentsDoNotLeak(t *testing.T) {
+	cases := []struct {
+		name   string
+		prog   string
+		stdout string
+	}{
+		{
+			// An owning capture moves into the environment. The old code
+			// shallow-copied it, leaving the buffer owned twice and the env
+			// never freed.
+			name: "owning capture is moved into the environment",
+			prog: `fn main() {
+    let s = String::from("abc");
+    let f: fn() -> i64 = || s.len() as i64;
+    println(f());
+}`,
+			stdout: "3\n",
+		},
+		{
+			// `fn` is Copy: the alias shares the record and takes a second
+			// reference. Both owners drop it exactly once.
+			name: "copied function value releases one reference each",
+			prog: `fn main() {
+    let s = String::from("xy");
+    let f: fn() -> i64 = || s.len() as i64;
+    let g = f;
+    println(f(), g());
+}`,
+			stdout: "2 2\n",
+		},
+		{
+			// A captured String must move out of the environment when the
+			// closure yields it: otherwise the caller's result and the
+			// environment's capture alias the same buffer (double free).
+			name: "captured owning value returned from a closure",
+			prog: `fn maker() -> fn() -> String {
+    let s = String::from("cap");
+    return || s;
+}
+fn main() {
+    println(maker()());
+}`,
+			stdout: "cap\n",
+		},
+		{
+			// A closure returned straight into a call is a temporary that the
+			// indirect-call path used to drop on the floor.
+			name: "returned closure called inline",
+			prog: `fn maker(n: i64) -> fn() -> i64 {
+    return || n + 1;
+}
+fn main() {
+    println(maker(8)());
+}`,
+			stdout: "9\n",
+		},
+		{
+			// Each slot of `[f; N]` owns a reference. Repeating the same
+			// unretained handle N times made the array's destructor release
+			// one reference N+1 times.
+			name: "array repeat of a function value",
+			prog: `fn main() {
+    let n = 9;
+    let f: fn() -> i64 = || n;
+    let a = [f; 3];
+    println(a[0](), a[1](), a[2]());
+}`,
+			stdout: "9 9 9\n",
+		},
+		{
+			// Cloning a Vec is a byte copy: Copy elements that own counted
+			// references must be retained once per cloned slot.
+			name: "cloned Vec of function values",
+			prog: `fn main() {
+    let n = 9;
+    let f: fn() -> i64 = || n;
+    let mut v: Vec<fn() -> i64> = Vec::new();
+    v.push(f);
+    let w = v.clone();
+    v.clear();
+    println(w[0]());
+}`,
+			stdout: "9\n",
+		},
+		{
+			// A C body receives a `fn` parameter: it owns the reference the
+			// caller retained, and releases it with `zx_clo_release` when done.
+			name: "C body releases its function parameter",
+			prog: `fn twice(f: fn(i64) -> i64, x: i64) -> i64 {
+    c """
+        int64_t a = ((int64_t (*)(void *, int64_t))(((zx_Closure *)f)->fn))(f, x);
+        zx_clo_release(f);
+        return a * 2;
+    """
+}
+fn main() {
+    let n = 21;
+    let f: fn(i64) -> i64 = |x| x + n;
+    println(twice(f, 1));
+}`,
+			stdout: "44\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compileLeakCase(t, tc.prog, tc.stdout)
+		})
+	}
+}
+
+// TestLeakCorpus runs ASan + LeakSanitizer over the programs NEXT_STEPS §2
+// uses as the clean controls, so a new leak in a common path cannot go
+// unnoticed. Each file must run cleanly; output is not pinned here (the
+// driver's run-program tests already do that).
+func TestLeakCorpus(t *testing.T) {
+	files := []string{
+		"../../tests/vec.zx",
+		"../../tests/tour.zx",
+		"../../tests/strings.zx",
+		"../../tests/std_bytes.zx",
+		"../../tests/prelude_methods.zx",
+		"../../tests/closures.zx",
+		"../../tests/function_values.zx",
+		"../../tests/threads.zx",
+		"../../tests/pool.zx",
+		"../../examples/hello.zx",
+		"../../examples/result.zx",
+	}
+	for _, file := range files {
+		t.Run(filepath.Base(file), func(t *testing.T) {
+			src, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compileLeakCase(t, string(src), "")
 		})
 	}
 }
