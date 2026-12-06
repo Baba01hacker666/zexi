@@ -168,7 +168,7 @@ Embedded in the compiler under `internal/driver/std/`:
 | regex  | `regex.zx` | POSIX-ERE search/full-match/find/replace (inline `c """..."""`) |
 | sys    | `sys.zx` | POSIX substrate: errno/`IoError`, byte I/O, files, env, clocks, pid |
 | net    | `net.zx` | TCP/UDP sockets, `resolve`, poll/bounded accept, shared file ABI (inline `c """..."""`) |
-| http   | `http.zx` | HTTP client/server, Router, worker-pool serving, serve/serve_dir helpers |
+| http   | `http.zx` | HTTP client/server, Router, C serving engine (poll, partial-head buffering, worker threads), serve/serve_dir helpers |
 | thread | `thread.zx` | OS threads, `i64` channels, `i64` atomics, task `Pool` (inline `c """..."""`, links `-pthread`) |
 | json   | `json.zx` | parse/build/print JSON (inline `c """..."""` for exact number conversion) |
 | html   | `html.zx` | escaping (`escape_bytes`/`escape`), documents, widgets, `{{name}}` templates |

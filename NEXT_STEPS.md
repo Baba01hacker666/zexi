@@ -265,7 +265,7 @@ documented "integers and closures only" boundary that the checker enforces.
 - Tag `v1.0.0` only when gates 1–7 are closed and the release checklist is in
   the repository, not in someone's head.
 
-## 1. A connection engine that cannot be stalled — keep-alive landed, fairness open
+## 1. A connection engine that cannot be stalled — done
 
 Landed (2026-10-31, measured in `bench/http-results.md` on a 2-core box):
 HTTP/1.1 keep-alive in every serve loop (≈2–4× close-mode throughput at
@@ -282,20 +282,27 @@ CPU per request (0.76 vs 0.42 cores sustained at ~40k req/s) — the parser/
 `String`/dispatch overhead the microbenchmarks measure in isolation
 (`bench/http-c-results.md`, docs/08 §8.7).
 
-Still open — one slow client holds one worker until its head deadline (1 s):
-8 stalled heads delayed a normal request by ~1.1 s at 8 workers, ~4.4 s at
-2 workers, i.e. about *n / workers × timeout*. Bounded, but not fair.
+Fairness landed (2026-12-06). The serving engine is now C, inside `http.zx`'s
+inline block: `zxh_engine_run` owns accept, `poll`, partial-head buffering, and
+the worker threads. A head is accumulated with `zxn_recv_available`
+(`MSG_DONTWAIT`, added to `net`) in the poller and only handed to a worker once
+its `\r\n\r\n` terminator has arrived, so a trickling client costs a poll slot,
+not a worker. A head that starts but never finishes gets `408 Request Timeout`
+at its deadline; an oversized one gets `431`; EOF mid-head still gets `400`.
+Request handling itself stayed in Zexi: the C worker calls the generated
+`Router::serve_one_with_head`, so handlers, hooks, mounts, and templates are
+unchanged. `scripts` and `bench` numbers:
 
-- Keep a per-worker list of half-read heads (fd, bytes so far, deadline) and
-  `poll_read(fd, 0)` over it between accepts, so a connection that is not ready
-  costs a poll instead of a thread.
-- Add `zxn_recv_available` (MSG_DONTWAIT) to `net` and a `Conn` that owns its
-  partial buffer, so a head can be resumed across calls.
-- Expire pending entries at their deadline with a `408 Request Timeout`.
-- Only then decide between this and a thread-per-connection mode; the numbers
-  in `bench/http-results.md` should pick the answer, not taste.
+| 8 stalled half-heads | before | after |
+| --- | ---: | ---: |
+| probe latency, 2 workers | 4430 ms | 1 ms |
+| probe latency, 8 workers | 1082 ms | 1 ms |
 
-Nothing in the language blocks this; it is `net`-side work.
+Quick-run keep-alive throughput also improved at moderate concurrency (c=8:
+~10k → ~13k req/s), with the same ~2 MiB RSS. The 100-request-per-connection
+cap still makes the load harness reconnect and counts as pre-existing client
+errors; it is not a fairness regression. `TestTricklingHeadCannotHoldWorkers`
+pins the one-poll-interval bound with 8 tricklers on 2 workers.
 
 ## 2. Free what we allocate — closure leaks and borrowed temporaries done
 

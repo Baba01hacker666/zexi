@@ -432,16 +432,18 @@ Both the head and the body are read under an **absolute** deadline. The head
 gets `header_timeout` from the call; the body gets 30 s from the end of the
 head. The earlier code reset a per-`recv` timer on every byte, so one byte every
 half second held a worker forever (measured: a probe waited 10.5 s behind two
-trickling clients, for the length of the attack). Now each trickling client holds
-a worker for at most its deadline, then gets `400` (head) or is closed (body).
+trickling clients, for the length of the attack).
 
-One limit remains honest: a client that sends *part* of a head still occupies a
-worker for up to `header_timeout`. The poller hands a connection over when its
-first byte arrives, not when its whole head does. With 2 workers and 2 trickling
-clients, a normal request waits about one deadline. Raise `workers`, lower
-`header_timeout`, or put a real edge in front when that matters. Holding partial
-heads in the poller (no worker until the head is complete) is the next step; it
-is listed in `next_http.md`.
+The serving engine now keeps partial heads in the **poller**, not in workers.
+`net`'s `zxn_recv_available` reads with `MSG_DONTWAIT`, so the C poller can
+accumulate a head a piece at a time and hand the socket to a worker only when
+`\r\n\r\n` has arrived. A head that never finishes is answered `408 Request
+Timeout` at its deadline; an oversized one gets `431`; EOF mid-head gets `400`.
+Request handling stays in Zexi — the C worker calls the generated
+`Router::serve_one_with_head`, so handlers, hooks, mounts, and templates are
+unchanged. What used to be *n / workers × timeout* is now one poll interval:
+8 stalled heads delayed a probe 4430 ms at 2 workers and 1082 ms at 8 workers;
+after the change both measure ~1 ms. See `NEXT_STEPS.md` §1.
 
 ### Measured scale (2-core x86_64, 2026-10-31)
 
