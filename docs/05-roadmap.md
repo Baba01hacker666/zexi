@@ -180,9 +180,10 @@ seam.
   niche optimization for `Option<&T>`/`Option<Box<T>>`, PGO.
 - **Freestanding target:** `no_std` + direct syscalls, no libc; sub-20 KB
   stripped binaries for computational programs.
-- **Concurrency:** extend today's `i64`-only preview with `Send`/`Sync`, owning
-  values and shared references crossing threads, `Mutex`/typed `Channel`, and
-  data-race freedom checked by the borrow checker.
+- **Concurrency:** keep today's `i64`-handle preview (now with a checked
+  `Send` boundary for closure captures) and add full `Sync` rules for shared
+  references, so owning values and `&T` can cross threads with borrow-checked
+  safety rather than through handles.
 - **Self-hosting (stretch):** rewrite `zexic` in Zexi once `String`/`Vec`/`Map`/IO
   are mature.
 

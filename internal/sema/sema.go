@@ -59,6 +59,10 @@ type Fn struct {
 	// Inline records `#[inline]`; InlineNever records `#[inline(never)]`.
 	Inline      bool
 	InlineNever bool
+	// SendBoundary records `#[send_boundary]`: an argument crosses a thread
+	// boundary, so a closure's captures must all be Send (no owning value is
+	// shared through the Copy `fn` record).
+	SendBoundary bool
 	// NoMangle keeps the Zexi name as the C symbol and gives it external
 	// linkage, so C code can call it (`#[no_mangle]` or `#[export]`).
 	NoMangle bool
@@ -1107,6 +1111,8 @@ func (c *checker) applyFnAttrs(fn *Fn, d *ast.FnDecl) {
 			fn.NoMangle = true
 		case "allow":
 			// Accepted and ignored.
+		case "send_boundary":
+			fn.SendBoundary = true
 		default:
 			if !types.KnownAttrs[types.AttrName(a)] {
 				c.errf(d.Sp, "E0539", "unknown attribute `#[%s]`", types.AttrName(a))
@@ -2769,6 +2775,97 @@ func isCVariadicPassable(t *types.Type) bool {
 	return false
 }
 
+// isSendableType reports whether a value can cross a thread boundary inside a
+// closure environment. Primitives are copied by value and safe. An owning
+// heap value is not: `fn` is Copy, so every copy of a closure shares one
+// environment, and two threads would then own the same buffer. Borrows and
+// pointers carry no lifetime information to the other thread; `fn` values hide
+// their own captures, so they are rejected here too. Handles (plain `i64`)
+// are the way to send richer values; their contents are owned by the guard.
+func isSendableType(t *types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case types.Invalid, types.Unit, types.Bool, types.Char, types.Never,
+		types.I8, types.I16, types.I32, types.I64, types.Isize,
+		types.U8, types.U16, types.U32, types.U64, types.Usize,
+		types.F32, types.F64:
+		return true
+	case types.Array:
+		return isSendableType(t.Elem)
+	case types.Tuple:
+		for _, e := range t.Elems {
+			if !isSendableType(e) {
+				return false
+			}
+		}
+		return true
+	case types.StructKind:
+		if t.St == nil {
+			return false
+		}
+		for _, f := range t.St.Fields {
+			if !isSendableType(f.Ty) {
+				return false
+			}
+		}
+		return true
+	case types.EnumKind:
+		if t.En == nil {
+			return false
+		}
+		for _, v := range t.En.Variants {
+			for _, f := range v.Fields {
+				if !isSendableType(f.Ty) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// checkSendBoundary enforces `#[send_boundary]` on a call. The entry argument
+// must be a named function (no environment) or a closure written at the call
+// whose captures are all Send. A stored `fn` value's captures are not visible
+// at the call, so it is rejected rather than guessed at.
+func (c *checker) checkSendBoundary(fn *Fn, args []ast.Expr) {
+	if fn == nil || !fn.SendBoundary || len(args) == 0 {
+		return
+	}
+	entry := args[0]
+	switch x := entry.(type) {
+	case *ast.LambdaExpr:
+		cl := c.info.Closures[x]
+		if cl == nil { // inference already reported an error for this lambda
+			return
+		}
+		for _, cap := range cl.Captures {
+			if isSendableType(cap.Ty) {
+				continue
+			}
+			got := "<unknown>"
+			if cap.Ty != nil {
+				got = cap.Ty.String()
+			}
+			c.errAt(entry, "E0700", "closure capture `%s` has type `%s`, which is not Send; a `fn` value is Copy, so every copy shares the same environment, and two threads would own the same value — pass a typed handle (`shared_new`, `tchan_new`) or copy a plain value into the closure", cap.Name, got)
+			return
+		}
+		return
+	case *ast.IdentExpr:
+		if c.info.Fns[x.Name] != nil || c.info.FnValues[x] != nil {
+			return
+		}
+	case *ast.PathExpr:
+		if c.info.FnValues[x] != nil {
+			return
+		}
+	}
+	c.errAt(entry, "E0700", "a stored `fn` value cannot cross a thread boundary: its captures are not visible here; pass a named function or write the closure at the call")
+}
+
 // checkCallArgs records the resolved callee, checks a call's arguments against
 // its parameter list, and returns the callee's return type.
 func (c *checker) checkCallArgs(x *ast.CallExpr, fn *Fn, label string) *types.Type {
@@ -2794,6 +2891,7 @@ func (c *checker) checkCallArgs(x *ast.CallExpr, fn *Fn, label string) *types.Ty
 			c.errAt(a, "E0308", "mismatched types: expected `%s`, found `%s`", want, at)
 		}
 	}
+	c.checkSendBoundary(fn, x.Args)
 	if fn.Variadic && fn.Extern {
 		for i := len(fn.Params); i < len(x.Args); i++ {
 			at := c.info.TypeOf(x.Args[i])
@@ -4997,6 +5095,7 @@ func (c *checker) inferMethodCall(x *ast.MethodCallExpr) *types.Type {
 			c.errAt(a, "E0308", "mismatched types: expected `%s`, found `%s`", wt, at)
 		}
 	}
+	c.checkSendBoundary(m, x.Args)
 	return m.Ret
 }
 

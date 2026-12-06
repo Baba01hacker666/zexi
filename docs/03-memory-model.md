@@ -127,10 +127,14 @@ automatically. Lifetimes are erased before codegen.
 and lock-free `i64` atomics (see [`11-concurrency.md`](11-concurrency.md)). Only
 `i64` values cross a thread boundary — arguments, return values, channel
 payloads, atomic cells, and the integer handles to the primitives themselves. No
-`String`, struct, enum, or reference can be sent to or shared with another
-thread, so there is no shared Zexi memory to race on; the only shared state is
-the C-side table of channels/atomics, which is mutex- or atomic-guarded. That
-makes this subset data-race-free without a `Send`/`Sync` checker.
+`String`, struct, enum, or reference is passed by value across a thread; richer
+values travel behind `i64` handles (`Shared<T>`, `TypedChan<T>`). The public
+thread entry points carry `#[send_boundary]` and the checker rejects a closure
+whose captures are not `Send` (`E0700`), so a `fn` value cannot hand two
+threads the same owning buffer. That check is structural — primitives and
+aggregates of primitives pass; owning types, borrows, pointers, and `fn` values
+do not. The C-side tables are mutex- or atomic-guarded. Full `Sync` rules for
+shared references remain a target feature.
 
 **Target (M2).** The full model lets owned values and shared references cross
 threads, gated by the same aliasing rules:

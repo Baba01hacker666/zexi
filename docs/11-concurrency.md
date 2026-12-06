@@ -23,9 +23,15 @@ A spawned function **takes its inputs as arguments** and **returns its result
 by joining**. Closures exist (see [`15-closures.md`](15-closures.md)) and a
 capturing closure may be passed in place of a plain `fn` — it captures by
 value, so `Thread::spawn(|x: i64| x + base, 5)` runs `5 + base` on the new
-thread. Owned values such as `String` move into the new thread; shared
-references are not yet checked with `Send`/`Sync`, so passing an owning value
-across threads is the programmer's responsibility:
+thread. The public `spawn`/`submit` entry points are marked `#[send_boundary]`,
+and the checker enforces it: the entry must be a named function or a closure
+written at the call whose captures are all `Send` — plain values such as `i64`
+are fine, but `String`, `Vec`, `HashMap`, borrows, pointers, and other `fn`
+values are rejected with `E0700`. A `fn` value is `Copy`, so every copy shares
+one environment; an owning capture would give two threads ownership of the
+same buffer. Use a handle (`Shared<T>`, `TypedChan<T>`, `Mutex<T>`) for richer
+values — handles are `i64` and therefore `Send`. A stored `fn` value hides its
+captures, so write the closure at the call or pass a function name:
 
 | Entry point | Runs on a new thread | Result |
 | --- | --- | --- |
@@ -232,17 +238,19 @@ you still need before submitting a queue's worth of new work.
 
 ## 11.5 What can cross a thread boundary
 
-Only **i64 values** — arguments, return values, channel payloads, atomic cells,
-pool jobs (`fn(i64) -> i64` plus an argument), and the handles to
-threads/channels/atomics/pools themselves. No `String`, struct,
-enum, or reference can be passed to or from a thread yet. That restriction is
-what makes the primitives here data-race-free: there is no shared Zexi memory to
-race on, and the C-side tables are mutex- or atomic-guarded.
+Only **i64 values** as arguments and results — plus closures whose captures
+pass the `Send` check above. Richer values travel behind integer handles:
+`TypedChan<T>` moves an owning `T` into a worker, and `Shared<T>` (`thread.zx`)
+keeps a read-only value alive under an atomic reference count. No bare
+`String`, struct, enum, or reference is passed by value. The C-side tables are
+mutex- or atomic-guarded, and the `#[send_boundary]` check keeps an unguarded
+owning capture from being shared through a `fn` value.
 
+`Send` here is structural: primitives and structs/enums/arrays of primitives
+are `Send`; owning heap types, borrows, pointers, and `fn` values are not.
 This is a deliberate preview. The full model (see
-[`03-memory-model.md`](03-memory-model.md#37-concurrency-safety)) adds `Send`
-and `Sync` so owned values and shared references can cross threads with
-borrow-checked safety. Until then:
+[`03-memory-model.md`](03-memory-model.md#37-concurrency-safety)) adds a `Sync`
+rule for shared references and checked interior mutability. Until then:
 
 - Use channels to move results between threads.
 - Use atomics for counters, not for coordinating complex state.

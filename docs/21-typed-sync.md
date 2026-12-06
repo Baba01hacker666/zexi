@@ -169,8 +169,11 @@ fn main() -> i32 {
 }
 ```
 
-`shared_get` returns a plain `&T` with no tracked lifetime — only i64 crosses a
-thread boundary, so the borrow checker cannot see the handle. Keep at least one
+The handle is an `i64`, so a closure capturing it passes the `#[send_boundary]`
+check (`docs/11-concurrency.md` §11.1): the value itself stays in C memory and
+the Zexi `fn` value carries only the integer. `shared_get` returns a plain `&T`
+with no tracked lifetime — the borrow checker cannot see through the handle.
+Keep at least one
 reference alive for as long as any borrow (or any other thread) can use the
 value; dropping the last reference while another thread is inside
 `shared_get` is a use-after-free. For mutable shared state, pair a `Shared<T>`

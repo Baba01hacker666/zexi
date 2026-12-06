@@ -79,16 +79,19 @@ extern "C" fn zxt_spawn_void(entry: fn()) -> i64;
 extern "C" fn zxt_join(handle: i64) -> i64;
 
 // spawn runs `f(arg)` on a new OS thread and returns its handle.
+#[send_boundary]
 pub fn spawn(f: fn(i64) -> i64, arg: i64) -> i64 {
     return zxt_spawn(f, arg);
 }
 
 // spawn2 runs `f(a, b)` on a new OS thread.
+#[send_boundary]
 pub fn spawn2(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
     return zxt_spawn2(f, a, b);
 }
 
 // spawn_void runs `f()` on a new OS thread.
+#[send_boundary]
 pub fn spawn_void(f: fn()) -> i64 {
     return zxt_spawn_void(f);
 }
@@ -103,14 +106,17 @@ pub fn join(handle: i64) -> i64 {
 pub struct Thread { id: i64 }
 
 impl Thread {
+    #[send_boundary]
     pub fn spawn(f: fn(i64) -> i64, arg: i64) -> Thread {
         return Thread { id: zxt_spawn(f, arg) };
     }
 
+    #[send_boundary]
     pub fn spawn2(f: fn(i64, i64) -> i64, a: i64, b: i64) -> Thread {
         return Thread { id: zxt_spawn2(f, a, b) };
     }
 
+    #[send_boundary]
     pub fn spawn_void(f: fn()) -> Thread {
         return Thread { id: zxt_spawn_void(f) };
     }
@@ -543,6 +549,7 @@ impl Pool {
 
     // submit queues `f(arg)` and returns its sequence number, or -1 when the
     // queue is full (call `wait` to drain it) or the pool is invalid.
+    #[send_boundary]
     pub fn submit(&self, f: fn(i64) -> i64, arg: i64) -> i64 {
         return zxt_pool_submit(self.id, f, arg);
     }
@@ -573,6 +580,7 @@ impl Pool {
     // minus what an earlier caller may have left queued — and waits and banks
     // every result *at* that wrap point, before submitting again. Reacting only
     // to a failed submit comes too late.
+    #[send_boundary]
     pub fn map(&self, f: fn(i64) -> i64, lo: i64, hi: i64) -> i64 {
         let mut total: i64 = 0;
         let mut base: i64 = -1;
@@ -714,6 +722,9 @@ static int64_t zxt_thread_start(int kind, void *entry, int64_t a, int64_t b) {
     }
     if (slot < 0) {
         pthread_mutex_unlock(&g_threads_mu);
+        /* The caller retained the entry for this spawn; no thread will run
+         * it, so release that reference here instead of leaking it. */
+        zx_clo_release(entry);
         return 0; /* too many live threads */
     }
     zxt_thread_t *t = &g_threads[slot];

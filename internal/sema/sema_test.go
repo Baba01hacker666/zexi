@@ -1870,6 +1870,49 @@ fn main() -> i32 { println("p {}", P { x: 1 }); 0 }`)
 	}
 }
 
+func TestSendBoundary(t *testing.T) {
+	const boundary = `#[send_boundary]
+fn boundary(f: fn(i64) -> i64) -> i64 { return f(1); }
+`
+
+	// A named function has no environment; a closure over Copy values is
+	// copied into its environment, so both are safe to hand to a worker.
+	ok, codes := check(t, boundary+`fn step(n: i64) -> i64 { return n + 1; }
+fn main() -> i32 {
+    let h = boundary(step);
+    let base = 2;
+    let g = boundary(|n| n + base);
+    println(h, g);
+    0
+}`)
+	if !ok {
+		t.Fatalf("unexpected errors for Send captures: %v", codes)
+	}
+
+	// An owning capture is shared by every copy of the fn value, so two
+	// workers would own the same buffer. The boundary rejects it.
+	ok, codes = check(t, boundary+`fn main() -> i32 {
+    let s = String::from("x");
+    println(boundary(|n| s.len() as i64 + n));
+    0
+}`)
+	if ok || !has(codes, "E0700") {
+		t.Fatalf("expected E0700 for a non-Send capture, got %v", codes)
+	}
+
+	// A stored fn value hides its captures, so it cannot be checked at the
+	// boundary; the caller must write the closure at the call or pass a name.
+	ok, codes = check(t, boundary+`fn main() -> i32 {
+    let s = String::from("x");
+    let f: fn(i64) -> i64 = |n| s.len() as i64 + n;
+    println(boundary(f));
+    0
+}`)
+	if ok || !has(codes, "E0700") {
+		t.Fatalf("expected E0700 for a stored fn value, got %v", codes)
+	}
+}
+
 func TestClosuresCaptureAndMove(t *testing.T) {
 	// A closure over a Copy value leaves the binding usable.
 	ok, codes := check(t, `fn main() -> i32 {

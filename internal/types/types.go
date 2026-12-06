@@ -492,15 +492,16 @@ func AttrValue(attrs []string, name string) (string, bool) {
 // KnownAttrs are the attributes the compiler understands. Anything else is a
 // diagnostic, so a typo like `#[Copy]` cannot silently do nothing.
 var KnownAttrs = map[string]bool{
-	"copy":      true, // opt a struct or enum into copy semantics
-	"repr":      true, // `repr(C)`: C layout, which is already the default
-	"inline":    true, // hint (or `inline(never)`) to the C compiler
-	"no_mangle": true, // keep the Zexi name as the C symbol, with external linkage
-	"export":    true, // alias for `no_mangle`, for the C bridge
-	"allow":     true, // accepted and ignored, so lints can be named locally
-	"link":      true, // `link("m")`: link a system library (see the driver)
-	"link_dir":  true, // `link_dir("path")`: add -Lpath to the link step
-	"include":   true, // `include("header.h")`: #include a C header before the program
+	"copy":          true, // opt a struct or enum into copy semantics
+	"repr":          true, // `repr(C)`: C layout, which is already the default
+	"inline":        true, // hint (or `inline(never)`) to the C compiler
+	"no_mangle":     true, // keep the Zexi name as the C symbol, with external linkage
+	"export":        true, // alias for `no_mangle`, for the C bridge
+	"allow":         true, // accepted and ignored, so lints can be named locally
+	"link":          true, // `link("m")`: link a system library (see the driver)
+	"link_dir":      true, // `link_dir("path")`: add -Lpath to the link step
+	"include":       true, // `include("header.h")`: #include a C header before the program
+	"send_boundary": true, // arguments cross a thread boundary; captures are checked for Send
 }
 
 // CopyAttr reports whether an attribute list opts a type into `Copy`.
