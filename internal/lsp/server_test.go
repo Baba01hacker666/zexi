@@ -52,9 +52,9 @@ func (c *client) send(v any) {
 // readMsg reads one framed message and decodes it.
 func (c *client) readMsg() map[string]any {
 	c.t.Helper()
-	buf := make([]byte, 0)
 	// Read headers byte-wise off the pipe via a tiny buffered dance: pipes
 	// don't implement bufio directly, so read in small chunks and split.
+	var buf []byte
 	accum := make([]byte, 0, 1024)
 	tmp := make([]byte, 256)
 	for {

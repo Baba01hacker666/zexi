@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -215,8 +216,9 @@ func (s *server) onDidChange(req *request) {
 		} else {
 			// Partial edits are accepted for robustness even though we
 			// advertise full sync.
-			start := positionToOffset([]byte(d.text), ch.Range.Start)
-			end := positionToOffset([]byte(d.text), ch.Range.End)
+			src := []byte(d.text)
+			start := positionToOffset(src, ch.Range.Start)
+			end := positionToOffset(src, ch.Range.End)
 			if start > end {
 				start, end = end, start
 			}
@@ -289,6 +291,7 @@ func (s *server) recheck() {
 	for p := range targets {
 		uri := s.uriFor(p)
 		ds := dedupeDiags(merged[p])
+		hadDiags := len(ds) > 0
 		if ds == nil {
 			ds = []Diagnostic{}
 		}
@@ -301,7 +304,10 @@ func (s *server) recheck() {
 				Diagnostics: ds,
 			},
 		})
-		if ds != nil {
+		// Only files that currently have diagnostics stay targets for the
+		// next pass. Recording every file here made each recheck re-send an
+		// empty list for every file ever opened.
+		if hadDiags {
 			s.sent[p] = struct{}{}
 		}
 	}
@@ -318,18 +324,26 @@ func hasMain(path string, overlay map[string][]byte) bool {
 		}
 		src = b
 	}
-	for _, line := range strings.Split(string(src), "\n") {
-		if strings.HasPrefix(line, "fn main") || strings.HasPrefix(line, "pub fn main") {
+	for _, line := range bytes.Split(src, []byte("\n")) {
+		if bytes.HasPrefix(line, fnMainPrefix) || bytes.HasPrefix(line, pubFnMainPrefix) {
 			return true
 		}
 	}
 	return false
 }
 
+var (
+	fnMainPrefix    = []byte("fn main")
+	pubFnMainPrefix = []byte("pub fn main")
+)
+
 // dedupeDiags drops duplicates produced by analyzing several entries over the
 // same file.
 func dedupeDiags(ds []Diagnostic) []Diagnostic {
-	seen := map[string]bool{}
+	if len(ds) < 2 {
+		return ds
+	}
+	seen := make(map[string]bool, len(ds))
 	out := ds[:0]
 	for _, d := range ds {
 		key := fmt.Sprintf("%d:%d:%s:%s", d.Range.Start.Line, d.Range.Start.Character, d.Code, d.Message)

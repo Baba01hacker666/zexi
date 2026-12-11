@@ -15,7 +15,6 @@ package c
 
 import (
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,9 +145,10 @@ type pendingMove struct {
 
 // loopLabel are the jump targets of one source-level loop.
 type loopLabel struct {
-	brk, cont string
-	outerTrap int    // trapDepth to restore when the loop body ends
-	result    string // C temp receiving a `break <expr>` value, or "" (see loopResult)
+	brk, cont         string
+	brkUsed, contUsed bool   // whether a jump inside a trap targets the label
+	outerTrap         int    // trapDepth to restore when the loop body ends
+	result            string // C temp receiving a `break <expr>` value, or "" (see loopResult)
 }
 
 // dropFrame is the set of locals declared in one lexical scope, in declaration
@@ -248,7 +248,7 @@ func GenerateSplit(info *sema.Info, opts Options, n int) (string, []string, erro
 
 func newGen(info *sema.Info, opts Options) *gen {
 	g := &gen{info: info, w: &writer{}, opts: opts, counts: map[string]int{}, arrays: map[string]*types.Type{}, arrSeen: map[string]bool{}, vecs: map[string]*types.Type{}, vecSeen: map[string]bool{}, slices: map[string]*types.Type{}, sliceSeen: map[string]bool{}, maps: map[string]*types.Type{}, mapSeen: map[string]bool{}, hashSeen: map[string]bool{}, dropSeen: map[string]bool{}, externNames: map[string]bool{}}
-	g.used = usedFns(info)
+	g.used = info.ReachedFns()
 	g.lambdas = map[*ast.LambdaExpr]int{}
 	for i, l := range info.ClosureOrd {
 		g.lambdas[l] = i
@@ -291,133 +291,6 @@ func (g *gen) reachableFns() []*sema.Fn {
 		}
 	}
 	return out
-}
-
-// usedFns computes the set of functions reachable from `main` and from every
-// `#[no_mangle]`/`#[export]` function, following direct calls, method calls,
-// and names used as values (callbacks). Only reachable functions are emitted,
-// so importing a large library costs nothing unless its functions are actually
-// called — the C side stays small and fast to compile. When there is no entry
-// point (defensive), everything is kept.
-func usedFns(info *sema.Info) map[*sema.Fn]bool {
-	if info.Main == nil || info.Main.Decl == nil || info.Main.Decl.Body == nil {
-		all := map[*sema.Fn]bool{}
-		for _, f := range info.FnOrder {
-			all[f] = true
-		}
-		return all
-	}
-	used := map[*sema.Fn]bool{}
-	var queue []*sema.Fn
-	add := func(f *sema.Fn) {
-		if f != nil && !used[f] {
-			used[f] = true
-			queue = append(queue, f)
-		}
-	}
-	add(info.Main)
-	// `#[no_mangle]`/`#[export]` functions are entry points for C callers, so
-	// they are roots even when nothing in Zexi calls them.
-	for _, f := range info.FnOrder {
-		if f.NoMangle {
-			add(f)
-		}
-	}
-	// Closures are emitted for every closure in the program regardless of
-	// whether their enclosing function is reachable (closureDefs walks
-	// ClosureOrd unconditionally), so their direct callees must be seeded
-	// here too — otherwise a closure body calls a function whose definition
-	// was pruned and the generated C fails to compile.
-	for lam := range info.Closures {
-		walkExprs(lam.Body, func(e ast.Expr) {
-			switch x := e.(type) {
-			case *ast.CallExpr:
-				if r := info.Resolved[x]; r != nil {
-					add(r)
-				}
-			case *ast.MethodCallExpr:
-				if r := info.Resolved[x]; r != nil {
-					add(r)
-				}
-			case *ast.IdentExpr:
-				if r := info.FnValues[x]; r != nil {
-					add(r)
-				} else if r := info.Fns[x.Name]; r != nil {
-					add(r)
-				}
-			case *ast.PathExpr:
-				if len(x.Segments) == 1 {
-					if r := info.Fns[x.Segments[0]]; r != nil {
-						add(r)
-					}
-				}
-			}
-		})
-	}
-
-	for len(queue) > 0 {
-		f := queue[0]
-		queue = queue[1:]
-		if f.Decl == nil || f.Decl.Body == nil {
-			continue
-		}
-		walkExprs(f.Decl.Body, func(e ast.Expr) {
-			switch x := e.(type) {
-			case *ast.CallExpr:
-				if r := info.Resolved[x]; r != nil {
-					add(r)
-				}
-			case *ast.MethodCallExpr:
-				if r := info.Resolved[x]; r != nil {
-					add(r)
-				}
-			case *ast.IdentExpr:
-				// A name in value position (callback argument, binding).
-				if r := info.FnValues[x]; r != nil {
-					add(r)
-				} else if r := info.Fns[x.Name]; r != nil {
-					add(r)
-				}
-			case *ast.PathExpr:
-				if len(x.Segments) == 1 {
-					if r := info.Fns[x.Segments[0]]; r != nil {
-						add(r)
-					}
-				}
-			}
-		})
-	}
-	return used
-}
-
-// walkExprs visits every expression in a syntax subtree (via reflection, so
-// new AST node kinds are covered automatically).
-func walkExprs(root any, fn func(ast.Expr)) {
-	var walk func(v reflect.Value)
-	walk = func(v reflect.Value) {
-		if !v.IsValid() {
-			return
-		}
-		switch v.Kind() {
-		case reflect.Pointer, reflect.Interface:
-			if v.IsNil() {
-				return
-			}
-			if e, ok := v.Interface().(ast.Expr); ok {
-				fn(e)
-			}
-			walk(v.Elem())
-		case reflect.Struct:
-			for i := range v.NumField() {
-				walk(v.Field(i))
-			}
-		case reflect.Slice, reflect.Array:
-			for i := range v.Len() {
-				walk(v.Index(i))
-			}
-		}
-	}
-	walk(reflect.ValueOf(root))
 }
 
 // charRuntime emits the UTF-8 `char` printer, but only for programs that print
@@ -761,6 +634,17 @@ static zx_slice_u8 zx_string_as_bytes(const zx_String *s) {
 }
 `
 
+// constCType renders a constant's type with `const` attached exactly once.
+// ctype already includes `const` for `str` (whose characters are const, not
+// the pointer itself), so prefixing it blindly would emit `const const`.
+func constCType(t *types.Type) string {
+	c := ctype(t)
+	if strings.HasPrefix(c, "const ") {
+		return c
+	}
+	return "const " + c
+}
+
 func (g *gen) constants() { // Emit in source order for stable output.
 	for _, it := range g.info.File.Items {
 		d, ok := it.(*ast.ConstDecl)
@@ -773,11 +657,11 @@ func (g *gen) constants() { // Emit in source order for stable output.
 		}
 		if g.split {
 			// Declaration in the header, definition in the core unit.
-			g.w.line("extern const %s %s;", ctype(cn.Ty), cname(cn.Name))
-			g.core.line("const %s %s = %s;", ctype(cn.Ty), cname(cn.Name), constLiteral(cn.Val, cn.Ty))
+			g.w.line("extern %s %s;", constCType(cn.Ty), cname(cn.Name))
+			g.core.line("%s %s = %s;", constCType(cn.Ty), cname(cn.Name), constLiteral(cn.Val, cn.Ty))
 			continue
 		}
-		g.w.line("static const %s %s = %s;", ctype(cn.Ty), cname(cn.Name), constLiteral(cn.Val, cn.Ty))
+		g.w.line("static %s %s = %s;", constCType(cn.Ty), cname(cn.Name), constLiteral(cn.Val, cn.Ty))
 	}
 	g.w.line("")
 }
@@ -1333,17 +1217,6 @@ func sliceTypeName(t *types.Type) string {
 // borrow (`&Vec<T>` or `&[T; N]`). The binding is then `&T`, and the element
 // is read in place instead of copied. A slice is already a shared borrow, so
 // `for x in slice` keeps yielding elements by value.
-func borrowIterElem(t *types.Type) *types.Type {
-	if t == nil || t.Kind != types.Ref || t.Elem == nil {
-		return nil
-	}
-	switch t.Elem.Kind {
-	case types.Array, types.VecKind:
-		return t.Elem.Elem
-	}
-	return nil
-}
-
 // isSliceLike reports whether t is a slice or a reference to one. Both are
 // represented by the same two-word value, so borrowing a slice is a no-op.
 func isSliceLike(t *types.Type) bool {
@@ -1352,19 +1225,6 @@ func isSliceLike(t *types.Type) bool {
 }
 
 // sliceElem returns the element type of a slice-like type.
-func sliceElem(t *types.Type) *types.Type {
-	if t == nil {
-		return nil
-	}
-	if t.Kind == types.Slice {
-		return t.Elem
-	}
-	if t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.Slice {
-		return t.Elem.Elem
-	}
-	return nil
-}
-
 // typeMangle renders a type as an identifier fragment for generated names.
 func typeMangle(t *types.Type) string {
 	if t == nil {
@@ -1716,15 +1576,15 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 	switch x.Kind {
 	case token.KindLoop:
 		res := g.loopResult(x)
-		brk, cont := g.openLoop(res)
+		g.openLoop(res)
 		g.w.line("for (;;) {")
 		g.w.indent++
 		g.blockStmts(x.Body, nil)
-		g.closeLoop()
-		g.endLoopBody(cont)
+		l := g.closeLoop()
+		g.endLoopBody(l)
 		g.w.indent--
 		g.w.line("}")
-		g.w.line("%s: ;", brk)
+		g.endLoopBreak(l)
 		return res
 	case token.KindWhile, token.KindUntil:
 		cond := g.value(x.Cond)
@@ -1732,15 +1592,15 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 			cond = "!(" + cond + ")"
 		}
 		res := g.loopResult(x)
-		brk, cont := g.openLoop(res)
+		g.openLoop(res)
 		g.w.line("while (%s) {", cond)
 		g.w.indent++
 		g.blockStmts(x.Body, nil)
-		g.closeLoop()
-		g.endLoopBody(cont)
+		l := g.closeLoop()
+		g.endLoopBody(l)
 		g.w.indent--
 		g.w.line("}")
-		g.w.line("%s: ;", brk)
+		g.endLoopBreak(l)
 		return res
 	case token.KindFor:
 		return g.forStmt(x)
@@ -1791,14 +1651,14 @@ func (g *gen) forStmt(x *ast.LoopExpr) string {
 	g.w.indent++
 	g.pushBoundsFact(rng, name)
 	res := g.loopResult(x)
-	brk, cont := g.openLoop(res)
+	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
-	g.closeLoop()
-	g.endLoopBody(cont)
+	l := g.closeLoop()
+	g.endLoopBody(l)
 	g.popBoundsFact()
 	g.w.indent--
 	g.w.line("}")
-	g.w.line("%s: ;", brk)
+	g.endLoopBreak(l)
 	g.popScope()
 	return res
 }
@@ -1808,10 +1668,10 @@ func (g *gen) forStmt(x *ast.LoopExpr) string {
 // shared borrow (`for x in &arr`) instead binds `&T` to the live element.
 func (g *gen) forArray(x *ast.LoopExpr) string {
 	it := g.info.TypeOf(x.Iter)
-	if elem := borrowIterElem(it); elem != nil && it.Elem.Kind == types.Array {
+	if elem := types.BorrowIterElem(it); elem != nil && it.Elem.Kind == types.Array {
 		return g.forBorrowedArray(x, it, elem)
 	}
-	if base := recvBase(it); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(it); base != nil && base.Kind == types.VecKind {
 		return g.vecForLoop(x)
 	}
 	if isSliceLike(it) {
@@ -1832,13 +1692,13 @@ func (g *gen) forArray(x *ast.LoopExpr) string {
 	g.w.indent++
 	g.w.line("%s %s = %s.e[%s];", ctype(it.Elem), name, arr, ctr)
 	res := g.loopResult(x)
-	brk, cont := g.openLoop(res)
+	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
-	g.closeLoop()
-	g.endLoopBody(cont)
+	l := g.closeLoop()
+	g.endLoopBody(l)
 	g.w.indent--
 	g.w.line("}")
-	g.w.line("%s: ;", brk)
+	g.endLoopBreak(l)
 	g.popScope()
 	return res
 }
@@ -1853,15 +1713,15 @@ func (g *gen) forSlice(x *ast.LoopExpr, it *types.Type) string {
 	ctr := g.tmpName()
 	g.w.line("for (size_t %s = 0; %s < %s.len; %s++) {", ctr, ctr, s, ctr)
 	g.w.indent++
-	g.w.line("%s %s = %s.ptr[%s];", ctype(sliceElem(it)), name, s, ctr)
+	g.w.line("%s %s = %s.ptr[%s];", ctype(types.SliceElem(it)), name, s, ctr)
 	res := g.loopResult(x)
-	brk, cont := g.openLoop(res)
+	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
-	g.closeLoop()
-	g.endLoopBody(cont)
+	l := g.closeLoop()
+	g.endLoopBody(l)
 	g.w.indent--
 	g.w.line("}")
-	g.w.line("%s: ;", brk)
+	g.endLoopBreak(l)
 	g.popScope()
 	return res
 }
@@ -1878,13 +1738,13 @@ func (g *gen) forBorrowedArray(x *ast.LoopExpr, it, elem *types.Type) string {
 	g.w.indent++
 	g.w.line("%s %s = &(%s)->e[%s];", ctype(types.RefTo(elem, false)), name, arr, ctr)
 	res := g.loopResult(x)
-	brk, cont := g.openLoop(res)
+	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
-	g.closeLoop()
-	g.endLoopBody(cont)
+	l := g.closeLoop()
+	g.endLoopBody(l)
 	g.w.indent--
 	g.w.line("}")
-	g.w.line("%s: ;", brk)
+	g.endLoopBreak(l)
 	g.popScope()
 	return res
 }
@@ -1925,10 +1785,12 @@ func (g *gen) loopJump(kw, which string) string {
 	if g.trapDepth == 0 || len(g.loopLabels) == 0 {
 		return kw + ";"
 	}
-	l := g.loopLabels[len(g.loopLabels)-1]
+	l := &g.loopLabels[len(g.loopLabels)-1]
 	if which == "brk" {
+		l.brkUsed = true
 		return "goto " + l.brk + ";"
 	}
+	l.contUsed = true
 	return "goto " + l.cont + ";"
 }
 
@@ -3453,19 +3315,19 @@ func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
 	if m := g.info.PreludeMatches[x]; m != nil {
 		return g.matchValue(m)
 	}
-	if base := recvBase(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.StringKind {
+	if base := types.Deref(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.StringKind {
 		return g.stringMethodCall(x)
 	}
-	if base := recvBase(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.VecKind {
 		return g.vecMethodCall(x)
 	}
-	if base := recvBase(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.MapKind {
+	if base := types.Deref(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.MapKind {
 		return g.mapMethodCall(x)
 	}
 	// `arr.len()` / `slice.len()` / `s.len()` mirror the builtin `len`.
 	if x.Name == "len" && len(x.Args) == 0 {
 		rt := g.info.TypeOf(x.Recv)
-		if base := recvBase(rt); base != nil {
+		if base := types.Deref(rt); base != nil {
 			if base.Kind == types.Array {
 				return strconv.FormatInt(base.Len, 10)
 			}
@@ -3480,7 +3342,7 @@ func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
 	}
 	// `str::as_bytes()` borrows the C string as a byte slice.
 	if x.Name == "as_bytes" && len(x.Args) == 0 {
-		if base := recvBase(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.Str {
+		if base := types.Deref(g.info.TypeOf(x.Recv)); base != nil && base.Kind == types.Str {
 			tm := g.tmpName()
 			return "({ const char *" + tm + " = " + g.value(x.Recv) + "; (zx_slice_u8){ (uint8_t *)" + tm + ", strlen(" + tm + ") }; })"
 		}
@@ -3533,7 +3395,7 @@ func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
 // `&self`-shaped call never moves the value.
 func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 	rt := g.info.TypeOf(x.Recv)
-	base := recvBase(rt)
+	base := types.Deref(rt)
 	if base == nil || base.En == nil {
 		return "0"
 	}
@@ -3863,7 +3725,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 		g.noteBounds(false)
 		return "(" + recv + ")->e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Elem.Len, 10) + ")]"
 	}
-	if base := recvBase(rt); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
 		g.noteBounds(false)
 		vec := g.vecReceiverValue(x.Recv)
 		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
@@ -4101,7 +3963,7 @@ func (g *gen) sliceRangeValue(x *ast.SliceExpr) string {
 	if base != nil && base.Kind == types.Array {
 		elem = base.Elem
 	} else if isSliceLike(rt) {
-		elem = sliceElem(rt)
+		elem = types.SliceElem(rt)
 	}
 	if elem == nil {
 		return "0"
@@ -4202,7 +4064,7 @@ func (g *gen) lenValue(x *ast.CallExpr) string {
 		return "({ zx_String " + tm + " = " + g.value(x.Args[0]) +
 			"; size_t zx_n = zx_string_len(&" + tm + "); zx_drop_String(&" + tm + "); zx_n; })"
 	}
-	if base := recvBase(t); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(t); base != nil && base.Kind == types.VecKind {
 		return g.vecLenValue(x)
 	}
 	return "0"
@@ -4224,7 +4086,9 @@ func (g *gen) matchValue(x *ast.MatchExpr) string {
 	result := ""
 	if t != nil && t.Kind != types.Unit && t.Kind != types.Never {
 		result = g.tmpName()
-		sub.line("%s %s;", ctype(t), result)
+		// Initialize so a switch over a tag the C compiler cannot prove
+		// exhaustive does not look like a read of an uninitialized value.
+		sub.line("%s %s = %s;", ctype(t), result, zeroValue(t))
 	}
 	g.emitMatchArms(x, st, m, sep, result, sub)
 	if owned {
@@ -4284,7 +4148,7 @@ func (g *gen) matchScrutineePlan(scrutinee ast.Expr, w *writer) (*types.Type, st
 		}
 		return st, scrutVal, ".", owned
 	}
-	st := recvBase(orig)
+	st := types.Deref(orig)
 	if orig != nil && (orig.Kind == types.Ref || orig.Kind == types.Ptr) {
 		// `&(*e)` is always an lvalue, even when `e` is a temporary.
 		return st, "&(*(" + scrutVal + "))", "->", false
@@ -4689,7 +4553,7 @@ func litPatLabel(p *ast.LitPat) string {
 	case token.KindFalse:
 		return "0"
 	case token.KindChar, token.KindByteChar:
-		return strconv.FormatInt(int64(firstRune(p.Text)), 10)
+		return strconv.FormatInt(int64(sema.DecodeCharRune(p.Text)), 10)
 	}
 	return "0"
 }
@@ -4759,10 +4623,10 @@ func (g *gen) literal(x *ast.LiteralExpr) string {
 		// Raw strings are literal text: backslashes are not escapes.
 		return cString(x.Text)
 	case token.KindChar:
-		r := firstRune(x.Text)
+		r := sema.DecodeCharRune(x.Text)
 		return "(uint32_t)" + strconv.FormatInt(int64(r), 10)
 	case token.KindByteChar:
-		r := firstRune(x.Text)
+		r := sema.DecodeCharRune(x.Text)
 		return "(uint8_t)" + strconv.FormatInt(int64(r), 10)
 	case token.KindTrue:
 		return "true"
@@ -4975,18 +4839,37 @@ func (g *gen) loopResult(x *ast.LoopExpr) string {
 
 // endLoopBody emits the `continue` target at the tail of a loop body. It must
 // be emitted *after* closeLoop, so that a `goto` to it lands past the
-// end-of-iteration destructors (which the jump ran itself).
-func (g *gen) endLoopBody(cont string) { g.w.line("%s: ;", cont) }
+// end-of-iteration destructors (which the jump ran itself). The label is
+// omitted when no `continue` crossed a lowering trap, so generated C has no
+// unused labels.
+func (g *gen) endLoopBody(l loopLabel) {
+	if l.contUsed {
+		g.w.line("%s: ;", l.cont)
+	}
+}
 
-func (g *gen) closeLoop() {
+// endLoopBreak emits the `break` target after the loop, if anything jumps to
+// it (see endLoopBody).
+func (g *gen) endLoopBreak(l loopLabel) {
+	if l.brkUsed {
+		g.w.line("%s: ;", l.brk)
+	}
+}
+
+// closeLoop leaves a loop body and returns the label record so the caller can
+// emit only the jump targets that were actually used.
+func (g *gen) closeLoop() loopLabel {
+	var l loopLabel
 	if len(g.loopFrames) > 0 {
 		g.loopFrames = g.loopFrames[:len(g.loopFrames)-1]
 	}
 	if len(g.loopLabels) > 0 {
-		g.trapDepth = g.loopLabels[len(g.loopLabels)-1].outerTrap
+		l = g.loopLabels[len(g.loopLabels)-1]
+		g.trapDepth = l.outerTrap
 		g.loopLabels = g.loopLabels[:len(g.loopLabels)-1]
 	}
 	g.closeDropFrame()
+	return l
 }
 
 func (g *gen) closeDropFrame() {
@@ -5048,13 +4931,6 @@ func (g *gen) registerDrop(cname string, t *types.Type) {
 // --- moves ----------------------------------------------------------------
 
 // recvBase strips references and pointers to find the underlying nominal type.
-func recvBase(t *types.Type) *types.Type {
-	for t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr) {
-		t = t.Elem
-	}
-	return t
-}
-
 // consume emits e in a by-value context: a resource-owning place is moved (the
 // buffer transfers to the new owner and the source is left empty, so its later
 // destructor is a no-op); everything else is simply evaluated. `fn` values are
@@ -5410,17 +5286,6 @@ func cString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
-}
-
-func firstRune(inner string) rune {
-	decoded, ok := sema.DecodeString(inner)
-	if !ok || decoded == "" {
-		return 0
-	}
-	for _, r := range decoded {
-		return r
-	}
-	return 0
 }
 
 // zxStringRuntime is the built-in owning heap string. `String` values own a

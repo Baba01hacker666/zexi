@@ -45,7 +45,7 @@ func buildAndRun(t *testing.T, name, src string, opts driver.Options) (string, *
 
 func wantOutput(t *testing.T, name, src, want string) {
 	t.Helper()
-	got, ee := buildAndRun(t, name, src, driver.Options{})
+	got, ee := buildAndRun(t, name, src, testOptions())
 	if ee != nil {
 		t.Fatalf("%s exited with %v\noutput: %q", name, ee, got)
 	}
@@ -59,6 +59,7 @@ func wantOutput(t *testing.T, name, src, want string) {
 // `for i in 0..s.len()` variable, need no run-time check. The counters must
 // agree with the emitted C.
 func TestBoundsCheckElimination(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "bce.zx")
 	prog := `fn main() -> i32 {
@@ -98,6 +99,7 @@ func TestBoundsCheckElimination(t *testing.T) {
 // TestBoundsCheckRequiresSameObject is the aliasing guard: a fact about
 // `s.len()` where s views a different array must not elide the check on `a`.
 func TestBoundsCheckRequiresSameObject(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "bce_alias.zx")
 	prog := `fn main() -> i32 {
@@ -129,6 +131,7 @@ func TestBoundsCheckRequiresSameObject(t *testing.T) {
 // loop variable is written inside the body, and that a genuinely dynamic index
 // still panics rather than reading out of bounds.
 func TestBoundsCheckStaysAfterAssignment(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "bce_mut.zx")
 	prog := `fn main() -> i32 {
@@ -161,7 +164,7 @@ func TestBoundsCheckStaysAfterAssignment(t *testing.T) {
     println(a[i as usize]);
     0
 }
-`, driver.Options{})
+`, testOptions())
 	if ee == nil {
 		t.Fatalf("out-of-bounds index did not fail; output %q", got)
 	}
@@ -173,6 +176,7 @@ func TestBoundsCheckStaysAfterAssignment(t *testing.T) {
 // TestStdTextCounters covers the text helpers used by wc-style tools,
 // including the no-trailing-newline case and ASCII whitespace runs.
 func TestStdTextCounters(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -197,6 +201,7 @@ fn main() {
 // has to be printed correctly, and the generated code must release the receiver
 // rather than leaking it.
 func TestPrintBorrowedStringTemporary(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -224,6 +229,7 @@ fn main() { println(make()); }
 // and every reference to it inside the inner loop named a C identifier that was
 // never declared.
 func TestNestedLoopVariablesKeepTheirScope(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -270,6 +276,7 @@ func TestNestedLoopVariablesKeepTheirScope(t *testing.T) {
 // `match` were allocated from the user-name pool, so a user local named `m` or
 // `r` was rebound to the compiler temporary inside the arms.
 func TestMatchTemporariesDoNotShadowLocals(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -299,6 +306,7 @@ fn main() -> i32 {
 // accepts every value whose truncation fits, including negative fractions and
 // the top of an unsigned range, for both float widths.
 func TestFloatToIntCastInRange(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -319,6 +327,7 @@ func TestFloatToIntCastInRange(t *testing.T) {
 // for. Before the panic runtime, every one of these killed the process with a
 // signal or a bare abort(), and the C stdout buffer went with it.
 func TestRuntimePanics(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -474,7 +483,7 @@ func TestRuntimePanics(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ee := buildAndRun(t, tc.name, tc.src, driver.Options{})
+			got, ee := buildAndRun(t, tc.name, tc.src, testOptions())
 			if ee == nil {
 				t.Fatalf("%s should have panicked, got output %q", tc.name, got)
 			}
@@ -491,6 +500,7 @@ func TestRuntimePanics(t *testing.T) {
 // TestOverflowChecksFollowsOptLevel checks the documented contract: debug
 // builds panic on integer overflow, release builds wrap.
 func TestOverflowChecksFollowsOptLevel(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -520,6 +530,7 @@ func TestOverflowChecksFollowsOptLevel(t *testing.T) {
 // change the value of any arithmetic, including the cases the checks rewrite
 // (a divisor of -1, and compound assignment through a subscript).
 func TestCheckedArithmeticStaysCorrect(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -568,6 +579,7 @@ func TestCheckedArithmeticStaysCorrect(t *testing.T) {
 // fix, `v.len()` emitted `(v).len`, mutation passed `&v` (a `Vec<T> **`), and
 // indexing, `len`, and `for` rejected the borrow outright.
 func TestBorrowedVecReceivers(t *testing.T) {
+	t.Parallel()
 	wantOutput(t, "vec_borrow", `fn grow(v: &mut Vec<i64>) {
     v.push(10);
     v.push(20);
@@ -595,6 +607,7 @@ fn main() -> i32 {
 // The four shapes that used to fail are call arguments, struct-literal fields,
 // a comparison against Vec::len()'s usize, and a for-range bound.
 func TestIntegerLiteralInference(t *testing.T) {
+	t.Parallel()
 	wantOutput(t, "int_lit_infer", `fn next(i: i64) -> i64 { return i + 1; }
 struct C { n: i64 }
 
@@ -629,6 +642,7 @@ fn main() -> i32 {
 // be invalidated by the realloc), refilling after clear, and starting from a
 // preallocated capacity.
 func TestStringBuilderGrowth(t *testing.T) {
+	t.Parallel()
 	wantOutput(t, "strbuild", `fn main() -> i32 {
     let mut b = String::new();
     let mut i = 0;
@@ -662,6 +676,7 @@ func TestStringBuilderGrowth(t *testing.T) {
 // as float constants. Without the suffix, C evaluates the operation in double
 // and the final cast can change the result.
 func TestF32LiteralRounding(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -680,6 +695,7 @@ func TestF32LiteralRounding(t *testing.T) {
 // Expression results must still have Zexi's declared width, even when consumed
 // directly instead of first being assigned to a narrow local.
 func TestNarrowExpressionWidthInReleaseAndDebug(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -710,3 +726,9 @@ func TestNarrowExpressionWidthInReleaseAndDebug(t *testing.T) {
 		})
 	}
 }
+
+// testOptions is the default for end-to-end tests. -O1 keeps release semantics
+// (debug overflow checks are enabled only at -O0) while compiling noticeably
+// faster than the production default -O2; tests that care about optimization
+// level or overflow behavior pass an explicit Options.
+func testOptions() driver.Options { return driver.Options{OptLevel: "1"} }

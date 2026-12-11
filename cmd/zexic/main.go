@@ -388,17 +388,20 @@ func cmdRun(c cli) int {
 	// never reaches codegen.
 	var cacheDir, cacheKey string
 	if !c.noCache && !c.reportBounds {
-		checkOpts := opts
-		checkOpts.CheckOnly = true
-		checkOpts.Bounds = nil
-		checkEm := diag.NewEmitter()
-		art, ok := driver.FrontEndFiles(paths, checkOpts, checkEm)
-		if !ok {
-			renderDiags(c, checkEm, checkEm.FirstFileID())
-			return 1
-		}
+		// Only pay for the check-only pass when there is somewhere to look;
+		// without a cache directory the build below reports diagnostics
+		// anyway.
 		if dir, ok := runCacheDir(); ok {
-			if key, ok := runCacheKey(art.Files, opts); ok {
+			checkOpts := opts
+			checkOpts.CheckOnly = true
+			checkOpts.Bounds = nil
+			checkEm := diag.NewEmitter()
+			art, ok := driver.FrontEndFiles(paths, checkOpts, checkEm)
+			if !ok {
+				renderDiags(c, checkEm, checkEm.FirstFileID())
+				return 1
+			}
+			if key, ok := runCacheKey(art.Files, art.Includes, opts); ok {
 				cacheDir, cacheKey = dir, key
 				if bin, ok := cacheLookup(dir, key); ok {
 					return executeProgram(bin, progArgs)

@@ -91,6 +91,7 @@ func stripStrings(line string) string {
 // TestErrorFixtures compiles every tests/errors/*.zx and requires that its
 // declared markers match the compiler's diagnostics one-to-one.
 func TestErrorFixtures(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(errorFixturesDir)
 	if err != nil {
 		t.Fatalf("read %s: %v", errorFixturesDir, err)
@@ -128,7 +129,7 @@ func TestErrorFixtures(t *testing.T) {
 			}
 
 			em := diag.NewEmitter()
-			_, ok := driver.FrontEndFiles([]string{path}, driver.Options{}, em)
+			_, ok := driver.FrontEndFiles([]string{path}, testOptions(), em)
 			if ok {
 				t.Fatalf("fixture compiled cleanly, but it declares %d diagnostic(s)", len(marks))
 			}

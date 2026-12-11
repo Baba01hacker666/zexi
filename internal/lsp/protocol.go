@@ -207,26 +207,12 @@ const (
 	SymEnumMember = 22
 )
 
-// jsonrpcError is a JSON-RPC error object.
-type jsonrpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
 // request is an incoming JSON-RPC message (request or notification).
 type request struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-// response is an outgoing JSON-RPC reply.
-type response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Result  any             `json:"result,omitempty"`
-	Error   *jsonrpcError   `json:"error,omitempty"`
 }
 
 // notification is an outgoing JSON-RPC notification.

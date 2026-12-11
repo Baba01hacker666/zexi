@@ -102,6 +102,10 @@ type Artifacts struct {
 	// a CheckOnly front end, so a caller can hash a program's inputs before
 	// deciding to build it.
 	Files []string
+	// Includes lists the `#[include("...")]` header names the program asked
+	// for, in source order. Like Files, it is populated for a CheckOnly front
+	// end so a run cache can invalidate on header edits.
+	Includes []string
 }
 
 // FrontEnd runs lexing, parsing, type checking, and C generation. It returns
@@ -167,7 +171,7 @@ func FrontEndFiles(paths []string, opts Options, em *diag.Emitter) (*Artifacts, 
 		return nil, false
 	}
 	if opts.CheckOnly {
-		return &Artifacts{Info: info, FileID: l.firstID, Files: l.diskPaths()}, true
+		return &Artifacts{Info: info, FileID: l.firstID, Files: l.diskPaths(), Includes: collectIncludes(merged.Items)}, true
 	}
 
 	art := &Artifacts{Info: info, FileID: l.firstID, Files: l.diskPaths()}
@@ -203,15 +207,26 @@ func FrontEndFiles(paths []string, opts Options, em *diag.Emitter) (*Artifacts, 
 	// code already defines: `zx_String`, the Vec/hash helpers, and anything a
 	// `#[no_mangle]` function exposes.
 	blocks, libs, linkDirs, includes, pthread := collectNative(merged.Items)
-	if len(blocks) > 0 || len(includes) > 0 {
-		var parts []string
+	art.Includes = includes
+	if len(includes) > 0 {
+		// Headers must come first: a `c` body, an inline C block, or a
+		// generated declaration may use their types and macros. In split
+		// builds the shared header carries them so every unit sees them.
+		var inc strings.Builder
+		inc.WriteString("// --- headers requested by `#[include(...)]` ---\n")
 		for _, h := range includes {
-			parts = append(parts, `#include "`+h+`"`)
+			inc.WriteString(`#include "` + h + "\"\n")
 		}
-		if len(blocks) > 0 {
-			parts = append(parts, strings.Join(blocks, "\n"))
+		if len(art.CUnits) > 1 {
+			art.CHeader = inc.String() + art.CHeader
+		} else {
+			art.CSrc = inc.String() + art.CSrc
 		}
-		text := "\n// --- C source included from Zexi (`c \"\"\"...\"\"\"` blocks) ---\n" + strings.Join(parts, "\n")
+	}
+	if len(blocks) > 0 {
+		// Blocks come last: they may call generated runtime helpers that are
+		// defined above them in the translation unit.
+		text := "\n// --- C source included from Zexi (`c \"\"\"...\"\"\"` blocks) ---\n" + strings.Join(blocks, "\n")
 		if len(art.CUnits) > 1 {
 			art.CUnits[0] += text
 		} else {
@@ -226,6 +241,45 @@ func FrontEndFiles(paths []string, opts Options, em *diag.Emitter) (*Artifacts, 
 	return art, true
 }
 
+// collectIncludes returns the distinct `#[include("...")]` header names on the
+// program's items, in source order. The executable's own attrs count too, so a
+// header used by a `fn` or `impl` method is found. Cached builds key on these
+// headers' contents, so this must be available from a check-only front end.
+func collectIncludes(items []ast.Item) []string {
+	var includes []string
+	seen := map[string]bool{}
+	add := func(attrs []string) {
+		for _, a := range attrs {
+			if types.AttrName(a) != "include" {
+				continue
+			}
+			hdr := strings.Trim(types.AttrArg(a), " \t\"'")
+			if hdr == "" || seen[hdr] {
+				continue
+			}
+			seen[hdr] = true
+			includes = append(includes, hdr)
+		}
+	}
+	for _, it := range items {
+		switch d := it.(type) {
+		case *ast.CBlock:
+			add(d.Attrs)
+		case *ast.FnDecl:
+			add(d.Attrs)
+		case *ast.StructDecl:
+			add(d.Attrs)
+		case *ast.EnumDecl:
+			add(d.Attrs)
+		case *ast.ImplBlock:
+			for _, f := range d.Fns {
+				add(f.Attrs)
+			}
+		}
+	}
+	return includes
+}
+
 // collectNative returns the `c r"..."` blocks, the libraries named by
 // `#[link("name")]`, and whether pthread was asked for. Both are declarations
 // in source, so a library can extend the program (a new syscall wrapper, a
@@ -234,9 +288,7 @@ func collectNative(items []ast.Item) (blocks, libs, linkDirs, includes []string,
 	seenLib := map[string]bool{}
 	seenBlock := map[string]bool{}
 	seenLinkDir := map[string]bool{}
-	seenInclude := map[string]bool{}
-	var collect func(attrs []string)
-	collect = func(attrs []string) {
+	collect := func(attrs []string) {
 		for _, a := range attrs {
 			switch types.AttrName(a) {
 			case "link":
@@ -263,16 +315,6 @@ func collectNative(items []ast.Item) (blocks, libs, linkDirs, includes []string,
 				}
 				seenLinkDir[dir] = true
 				linkDirs = append(linkDirs, dir)
-			case "include":
-				hdr := strings.Trim(types.AttrArg(a), " \t\"'")
-				if hdr == "" {
-					continue
-				}
-				if seenInclude[hdr] {
-					continue
-				}
-				seenInclude[hdr] = true
-				includes = append(includes, hdr)
 			}
 		}
 	}
@@ -298,7 +340,7 @@ func collectNative(items []ast.Item) (blocks, libs, linkDirs, includes []string,
 			}
 		}
 	}
-	return blocks, libs, linkDirs, includes, pthread
+	return blocks, libs, linkDirs, collectIncludes(items), pthread
 }
 
 // splitJobs decides how many translation units to compile in parallel: one
@@ -363,8 +405,12 @@ func BuildFiles(paths []string, outPath string, opts Options, em *diag.Emitter) 
 		return "", false
 	}
 	// When the program uses net/http, append the C networking runtime
-	// (written to a temp file, like the generated C).
+	// (written to a temp file, like the generated C). Copy the caller's
+	// slice first: Options is passed by value, and appending in place could
+	// overwrite a caller's backing array.
 	if len(art.CExtra) > 0 {
+		cFiles := make([]string, 0, len(opts.CFiles)+len(art.CExtra))
+		cFiles = append(cFiles, opts.CFiles...)
 		for _, extra := range art.CExtra {
 			f, err := os.CreateTemp("", "zexic-extra-*.c")
 			if err != nil {
@@ -378,8 +424,9 @@ func BuildFiles(paths []string, outPath string, opts Options, em *diag.Emitter) 
 				return "", false
 			}
 			_ = f.Close()
-			opts.CFiles = append(opts.CFiles, f.Name())
+			cFiles = append(cFiles, f.Name())
 		}
+		opts.CFiles = cFiles
 	}
 	if outPath == "" {
 		outPath = DefaultOutput(paths[0])
@@ -388,10 +435,10 @@ func BuildFiles(paths []string, outPath string, opts Options, em *diag.Emitter) 
 		opts.Pthreads = true
 	}
 	if len(art.LinkLibs) > 0 {
-		opts.LinkLibs = append(opts.LinkLibs, art.LinkLibs...)
+		opts.LinkLibs = append(append([]string(nil), opts.LinkLibs...), art.LinkLibs...)
 	}
 	if len(art.LinkDirs) > 0 {
-		opts.LibDirs = append(opts.LibDirs, art.LinkDirs...)
+		opts.LibDirs = append(append([]string(nil), opts.LibDirs...), art.LinkDirs...)
 	}
 	if backendIsLLVM(opts) {
 		_, err := CompileLLVM(art.Info, outPath, opts, false)
@@ -427,28 +474,14 @@ func CompileC(csrc, outPath string, opts Options) error {
 		return fmt.Errorf("writing C source: %w", err)
 	}
 
-	cc := opts.CC
-	if cc == "" {
-		cc = os.Getenv("CC")
-	}
-	if cc == "" {
-		cc = "cc"
-	}
-	if _, err := exec.LookPath(cc); err != nil {
-		return fmt.Errorf("c compiler %q not found; install gcc or clang, or set CC", cc)
+	cc, err := cCompiler(opts)
+	if err != nil {
+		return err
 	}
 
-	args := []string{"-std=gnu11", optFlag(opts.OptLevel), "-fwrapv"}
 	// Tree-shaking: each function/data gets its own section so the linker
 	// can drop what the program never calls (only include what is used).
-	args = append(args, "-ffunction-sections", "-fdata-sections")
-	if opts.Pthreads {
-		args = append(args, "-pthread")
-	}
-	for _, dir := range opts.IncludeDirs {
-		args = append(args, "-I"+dir)
-	}
-	args = append(args, "-o", outPath, cfile)
+	args := append(commonCFlags(opts), "-o", outPath, cfile)
 	// Extra C sources (the C side of the bridge) compile and link with
 	// the generated code; libraries come last, as linkers require.
 	args = append(args, opts.CFiles...)
@@ -488,21 +521,14 @@ func CompileUnits(header string, units []string, outPath string, opts Options) e
 		return fmt.Errorf("writing generated header: %w", err)
 	}
 
-	cc := opts.CC
-	if cc == "" {
-		cc = os.Getenv("CC")
-	}
-	if cc == "" {
-		cc = "cc"
-	}
-	if _, err := exec.LookPath(cc); err != nil {
-		return fmt.Errorf("c compiler %q not found; install gcc or clang, or set CC", cc)
+	cc, err := cCompiler(opts)
+	if err != nil {
+		return err
 	}
 
-	base := []string{"-std=gnu11", optFlag(opts.OptLevel), "-fwrapv", "-ffunction-sections", "-fdata-sections", "-I" + dir}
-	if opts.Pthreads {
-		base = append(base, "-pthread")
-	}
+	// The generated header lives in dir; user include dirs are already part
+	// of the common flags, because a unit may use `#[include]` too.
+	base := append(commonCFlags(opts), "-I"+dir)
 	objs := make([]string, len(units))
 	errs := make([]string, len(units))
 	var wg sync.WaitGroup
@@ -533,14 +559,7 @@ func CompileUnits(header string, units []string, outPath string, opts Options) e
 
 	// Extra C bridge sources are compiled during this final link invocation, so
 	// carry the same signed-overflow semantics as generated translation units.
-	args := []string{"-std=gnu11", optFlag(opts.OptLevel), "-fwrapv", "-ffunction-sections", "-fdata-sections"}
-	if opts.Pthreads {
-		args = append(args, "-pthread")
-	}
-	for _, inc := range opts.IncludeDirs {
-		args = append(args, "-I"+inc)
-	}
-	args = append(args, "-o", outPath)
+	args := append(commonCFlags(opts), "-o", outPath)
 	args = append(args, objs...)
 	args = append(args, opts.CFiles...)
 	for _, libDir := range opts.LibDirs {
@@ -572,6 +591,38 @@ func DefaultOutput(srcPath string) string {
 		base = "a.out"
 	}
 	return base
+}
+
+// cCompiler resolves the C compiler: Options.CC, then $CC, then "cc". It
+// also verifies the program exists, so the failure is a clear diagnostic
+// instead of an exec error from deep inside a build.
+func cCompiler(opts Options) (string, error) {
+	cc := opts.CC
+	if cc == "" {
+		cc = os.Getenv("CC")
+	}
+	if cc == "" {
+		cc = "cc"
+	}
+	if _, err := exec.LookPath(cc); err != nil {
+		return "", fmt.Errorf("c compiler %q not found; install gcc or clang, or set CC", cc)
+	}
+	return cc, nil
+}
+
+// commonCFlags is the flag set shared by every invocation that compiles or
+// links generated code and C bridge sources. Keeping one list means the
+// single-unit and split builds cannot drift (the split build previously
+// dropped IncludeDirs while compiling its units).
+func commonCFlags(opts Options) []string {
+	args := []string{"-std=gnu11", optFlag(opts.OptLevel), "-fwrapv", "-ffunction-sections", "-fdata-sections"}
+	if opts.Pthreads {
+		args = append(args, "-pthread")
+	}
+	for _, dir := range opts.IncludeDirs {
+		args = append(args, "-I"+dir)
+	}
+	return args
 }
 
 func optFlag(level string) string {

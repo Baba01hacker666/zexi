@@ -92,8 +92,3 @@ func runeWidth(s []byte, i int) int {
 	}
 	return 1
 }
-
-// posInRange reports whether a byte offset lies in [start, end) of a span.
-func posInRange(offset, start, end int) bool {
-	return offset >= start && offset < end
-}

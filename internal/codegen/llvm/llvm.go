@@ -120,11 +120,7 @@ type module struct {
 	prog *mir.Program
 	opts Options
 	// w holds declarations and function definitions, in emission order.
-	w strings.Builder
-	// tail holds string-literal globals discovered while emitting: LLVM does
-	// not care that they are defined after their uses in the text.
-	tail strings.Builder
-
+	w   strings.Builder
 	tgt layout.Target
 
 	// strs deduplicates string literals; the value is the global symbol.

@@ -18,24 +18,89 @@ func TestRunCacheKeyTracksInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := driver.Options{OptLevel: "2"}
-	k1, ok := runCacheKey([]string{src}, opts)
+	k1, ok := runCacheKey([]string{src}, nil, opts)
 	if !ok || k1 == "" {
 		t.Fatal("runCacheKey failed on a readable file")
 	}
-	k2, _ := runCacheKey([]string{src}, opts)
+	k2, _ := runCacheKey([]string{src}, nil, opts)
 	if k1 != k2 {
 		t.Fatalf("key changed without a change: %s vs %s", k1, k2)
 	}
-	kOtherOpt, _ := runCacheKey([]string{src}, driver.Options{OptLevel: "0"})
+	kOtherOpt, _ := runCacheKey([]string{src}, nil, driver.Options{OptLevel: "0"})
 	if kOtherOpt == k1 {
 		t.Fatal("optimization level is not part of the key")
 	}
 	if err := os.WriteFile(src, []byte("fn main() { println(2); }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	k3, _ := runCacheKey([]string{src}, opts)
+	k3, _ := runCacheKey([]string{src}, nil, opts)
 	if k3 == k1 {
 		t.Fatal("source content is not part of the key")
+	}
+}
+
+// TestRunCacheKeyTracksCFiles checks that extra C sources are hashed by
+// content: editing one must invalidate the cached binary even though its path
+// is unchanged.
+func TestRunCacheKeyTracksCFiles(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(src, []byte("fn main() { println(1); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extra := filepath.Join(dir, "extra.c")
+	if err := os.WriteFile(extra, []byte("int helper(void) { return 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := driver.Options{OptLevel: "2", CFiles: []string{extra}}
+	k1, ok := runCacheKey([]string{src}, nil, opts)
+	if !ok {
+		t.Fatal("runCacheKey failed on readable inputs")
+	}
+	if err := os.WriteFile(extra, []byte("int helper(void) { return 2; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k2, ok := runCacheKey([]string{src}, nil, opts)
+	if !ok {
+		t.Fatal("runCacheKey failed after editing the C source")
+	}
+	if k1 == k2 {
+		t.Fatal("extra C source content is not part of the key")
+	}
+}
+
+// TestRunCacheKeyTracksIncludeHeaders checks that a user header reached through
+// an include directory is hashed by content: cc reads it, not the loader, so
+// without this an edited header would keep a stale warm binary.
+func TestRunCacheKeyTracksIncludeHeaders(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(src, []byte("fn main() { println(1); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	incDir := filepath.Join(dir, "inc")
+	if err := os.MkdirAll(incDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	header := filepath.Join(incDir, "answer.h")
+	if err := os.WriteFile(header, []byte("#define ANSWER 42\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts := driver.Options{OptLevel: "2", IncludeDirs: []string{incDir}}
+	includes := []string{"answer.h"}
+	k1, ok := runCacheKey([]string{src}, includes, opts)
+	if !ok {
+		t.Fatal("runCacheKey failed on readable inputs")
+	}
+	if err := os.WriteFile(header, []byte("#define ANSWER 43\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k2, ok := runCacheKey([]string{src}, includes, opts)
+	if !ok {
+		t.Fatal("runCacheKey failed after editing the header")
+	}
+	if k1 == k2 {
+		t.Fatal("included header content is not part of the key")
 	}
 }
 

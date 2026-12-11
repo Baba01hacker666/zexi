@@ -4,6 +4,10 @@ The compiler `zexic` is written in Go. It is a **batch, whole-program, ahead-of-
 compiler**: it reads Zexi source and produces a standalone native executable.
 There is no interpreter and no bytecode VM in the shipped toolchain.
 
+> For the as-built package-by-package map (where each stage lives today, the
+> data that crosses stages, and known drift), see
+> [25-internals-map.md](25-internals-map.md).
+
 ## 4.1 Why AOT → native, and why C as the M0 backend
 
 **No VM/interpreter** is a hard requirement. A VM would add a runtime image,

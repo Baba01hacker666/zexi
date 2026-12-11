@@ -3,6 +3,7 @@ package driver_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	stdhttp "net/http"
@@ -23,6 +24,7 @@ import (
 // TestTypeCheckExamples ensures every shipped example that targets the
 // supported subset type-checks cleanly.
 func TestTypeCheckExamples(t *testing.T) {
+	t.Parallel()
 	files := []string{
 		"../../examples/site/main.zx",
 		"../../examples/hello.zx",
@@ -38,6 +40,7 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../examples/math_tools.zx",
 		"../../examples/result.zx",
 		"../../examples/enum_match.zx",
+		"../../examples/tasks.zx",
 		"../../tests/tour.zx",
 		"../../tests/structs.zx",
 		"../../tests/enums.zx",
@@ -89,7 +92,7 @@ func TestTypeCheckExamples(t *testing.T) {
 	}
 	for _, f := range files {
 		em := diag.NewEmitter()
-		if _, ok := driver.FrontEnd(f, driver.Options{}, em); !ok {
+		if _, ok := driver.FrontEnd(f, testOptions(), em); !ok {
 			t.Errorf("%s: front end reported errors", f)
 		}
 	}
@@ -98,6 +101,7 @@ func TestTypeCheckExamples(t *testing.T) {
 // TestRunPrograms compiles and runs each program, asserting its output. It is
 // skipped when no C compiler is available or in short mode.
 func TestRunPrograms(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -759,9 +763,10 @@ func TestRunPrograms(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(filepath.Base(tc.file), func(t *testing.T) {
+			t.Parallel()
 			out := filepath.Join(t.TempDir(), "prog")
 			em := diag.NewEmitter()
-			if _, ok := driver.Build(tc.file, out, driver.Options{}, em); !ok {
+			if _, ok := driver.Build(tc.file, out, testOptions(), em); !ok {
 				t.Fatal("build failed")
 			}
 			raw, err := exec.Command(out).Output()
@@ -780,6 +785,7 @@ func TestRunPrograms(t *testing.T) {
 // the client's parsed responses and the server's request log agree. It is
 // skipped when no C compiler is available or in short mode.
 func TestHTTPServerAndClient(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -794,12 +800,12 @@ func TestHTTPServerAndClient(t *testing.T) {
 	cliBin := filepath.Join(dir, "http_client")
 
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{"../../tests/http_server.zx", lib}, srvBin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{"../../tests/http_server.zx", lib}, srvBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the HTTP server")
 	}
 	em = diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{"../../tests/http_client.zx", lib}, cliBin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{"../../tests/http_client.zx", lib}, cliBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the HTTP client")
 	}
@@ -847,6 +853,7 @@ func TestHTTPServerAndClient(t *testing.T) {
 // router into a slot so worker threads can reach it) and the process-wide
 // default mux through `serve_workers_n`.
 func TestWorkerPoolServerServesConcurrently(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -907,7 +914,7 @@ fn main() -> i32 {
 			}
 			bin := filepath.Join(dir, "server")
 			em := diag.NewEmitter()
-			if _, ok := driver.Build(srcPath, bin, driver.Options{}, em); !ok {
+			if _, ok := driver.Build(srcPath, bin, testOptions(), em); !ok {
 				em.Render(os.Stderr, em.FirstFileID())
 				t.Fatal("failed to build the worker-pool server")
 			}
@@ -981,6 +988,7 @@ fn main() -> i32 {
 // ".html" fallback), `{name}` segments reach the handler, and JSON handlers
 // answer JSON — all regardless of the directory the binary is started from.
 func TestWebAppProject(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1090,6 +1098,7 @@ fn main() -> i32 {
 // TestHTTPExamplesTypeCheck ensures the HTTP examples compile against the
 // library (no C compiler needed).
 func TestHTTPExamplesTypeCheck(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		files []string
 		label string
@@ -1106,7 +1115,7 @@ func TestHTTPExamplesTypeCheck(t *testing.T) {
 	}
 	for _, tc := range cases {
 		em := diag.NewEmitter()
-		if _, ok := driver.FrontEndFiles(tc.files, driver.Options{}, em); !ok {
+		if _, ok := driver.FrontEndFiles(tc.files, testOptions(), em); !ok {
 			em.Render(os.Stderr, em.FirstFileID())
 			t.Errorf("%s: front end reported errors", tc.label)
 		}
@@ -1119,6 +1128,7 @@ func TestHTTPExamplesTypeCheck(t *testing.T) {
 // embedded socket runtime (zxnet) by itself. The client also checks that a
 // server can read a request head with Conn::read_head.
 func TestStdNetHTTPRoundTrip(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1200,12 +1210,12 @@ fn main() -> i32 {
 	srvBin := filepath.Join(dir, "server")
 	cliBin := filepath.Join(dir, "client")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(serverPath, srvBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(serverPath, srvBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the stdlib HTTP server")
 	}
 	em = diag.NewEmitter()
-	if _, ok := driver.Build(clientPath, cliBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(clientPath, cliBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the stdlib HTTP client")
 	}
@@ -1250,6 +1260,7 @@ fn main() -> i32 {
 // connection open for three seconds, so finishing quickly proves the client
 // understood the body framing.
 func TestStdHTTPClientReadsBodies(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1323,7 +1334,7 @@ fn main() -> i32 {
 	}
 	cliBin := filepath.Join(dir, "client")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(clientPath, cliBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(clientPath, cliBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the HTTP client")
 	}
@@ -1348,6 +1359,7 @@ fn main() -> i32 {
 // headers, redirects, query decoding, POST bodies, https rejection) against a
 // server built from the Response builders and send_response.
 func TestStdHTTPHighLevelAPI(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1482,12 +1494,12 @@ fn main() -> i32 {
 	srvBin := filepath.Join(dir, "server")
 	cliBin := filepath.Join(dir, "client")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(serverPath, srvBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(serverPath, srvBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the high-level server")
 	}
 	em = diag.NewEmitter()
-	if _, ok := driver.Build(clientPath, cliBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(clientPath, cliBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the high-level client")
 	}
@@ -1537,6 +1549,7 @@ fn main() -> i32 {
 // with Go's HTTP client: MIME types, exact binary bytes, 404 fallback, and
 // rejection of encoded path traversal.
 func TestStdHTTPStaticFiles(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1606,7 +1619,7 @@ fn main() -> i32 {
 	}
 	srvBin := filepath.Join(dir, "server")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(serverPath, srvBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(serverPath, srvBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the static-file server")
 	}
@@ -1666,6 +1679,7 @@ fn main() -> i32 {
 // TestParallelCUnitsMatchSingleFile checks that the multi-unit (parallel cc)
 // build path produces byte-identical program output to the single-file path.
 func TestParallelCUnitsMatchSingleFile(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -1738,6 +1752,7 @@ func setPort(src string, was, port int) string {
 // a request budget of 3 (two keep-alive requests + one 400), so it exits by
 // itself and its own counter must agree.
 func TestKeepAliveAndPartialHead(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1768,7 +1783,7 @@ fn main() -> i32 {
 	}
 	bin := filepath.Join(dir, "srv")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{mainPath}, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{mainPath}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the server")
 	}
@@ -1889,6 +1904,7 @@ fn main() -> i32 {
 // request budget never shuts the pool down. One keep-alive connection
 // carrying the whole budget is the sharpest repro.
 func TestPoolBudgetShutdownKeepAlive(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -1916,7 +1932,7 @@ fn main() -> i32 {
 	}
 	bin := filepath.Join(dir, "srv")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{mainPath}, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{mainPath}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the pool server")
 	}
@@ -1991,6 +2007,7 @@ func waitPort(addr string) bool {
 // TestUseLoadsRelativeFile checks that `use "helper.zx";` pulls a sibling
 // file into the program.
 func TestUseLoadsRelativeFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	helper := "pub fn triple(n: i32) -> i32 { n * 3 }\n"
 	main := "use \"helper.zx\";\nfn main() -> i32 { println(triple(7)); 0 }\n"
@@ -2002,7 +2019,7 @@ func TestUseLoadsRelativeFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); !ok {
+	if _, ok := driver.FrontEnd(mainPath, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("expected `use \"helper.zx\"` to load the library")
 	}
@@ -2011,6 +2028,7 @@ func TestUseLoadsRelativeFile(t *testing.T) {
 // TestUseEmbeddedStdlib checks that `use math;` finds the standard library
 // embedded in the compiler, from any directory.
 func TestUseEmbeddedStdlib(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.zx")
 	src := "use math;\nfn main() -> i32 { println(clampi(15, 0, 10), gcdi(12, 18)); 0 }\n"
@@ -2018,7 +2036,7 @@ func TestUseEmbeddedStdlib(t *testing.T) {
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); !ok {
+	if _, ok := driver.FrontEnd(mainPath, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("expected `use math;` to load the embedded stdlib")
 	}
@@ -2027,6 +2045,7 @@ func TestUseEmbeddedStdlib(t *testing.T) {
 // TestUseMissingLibrary checks that an unresolvable `use` is a clean
 // diagnostic (E9022), not a crash.
 func TestUseMissingLibrary(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.zx")
 	src := "use nosuchlib;\nfn main() -> i32 { 0 }\n"
@@ -2034,7 +2053,7 @@ func TestUseMissingLibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(mainPath, testOptions(), em); ok {
 		t.Fatal("expected a diagnostic for a missing library")
 	}
 	var buf bytes.Buffer
@@ -2049,6 +2068,7 @@ func TestUseMissingLibrary(t *testing.T) {
 // It exercises the whole bridge — extern declarations, `str` pass-through,
 // `cstr`/`from_cstr` marshalling, and the extra link inputs.
 func TestCBridge(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2099,10 +2119,59 @@ fn main() -> i32 {
 	}
 }
 
+// TestIncludeHeaderIsVisibleToCBody checks that `#[include("h")]` puts the
+// header at the top of the translation unit, so a `c` body can use its macros
+// and types. It builds both the single-file path and the parallel split path:
+// the split path must pass --include dirs while compiling each unit, not only
+// at link time.
+func TestIncludeHeaderIsVisibleToCBody(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	incDir := filepath.Join(dir, "inc")
+	if err := os.MkdirAll(incDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	header := "#pragma once\n#define ZX_ANSWER 42\n"
+	if err := os.WriteFile(filepath.Join(incDir, "answer.h"), []byte(header), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	main := `#[include("answer.h")]
+fn answer() -> i32 { c """ return ZX_ANSWER; """ }
+fn main() -> i32 { println(answer()); 0 }
+`
+	mainPath := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(mainPath, []byte(main), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, jobs := range []int{1, 2} {
+		t.Run(fmt.Sprintf("jobs=%d", jobs), func(t *testing.T) {
+			out := filepath.Join(dir, fmt.Sprintf("prog%d", jobs))
+			em := diag.NewEmitter()
+			opts := driver.Options{Jobs: jobs, IncludeDirs: []string{incDir}}
+			if _, ok := driver.Build(mainPath, out, opts, em); !ok {
+				em.Render(os.Stderr, em.FirstFileID())
+				t.Fatal("build failed")
+			}
+			raw, err := exec.Command(out).Output()
+			if err != nil {
+				t.Fatalf("running program: %v", err)
+			}
+			if got := string(raw); got != "42\n" {
+				t.Fatalf("output = %q, want %q", got, "42\n")
+			}
+		})
+	}
+}
+
 // TestZxutilsExample runs the multicall example end to end: directory listing
 // with markers, byte-preserving cat, grep exit codes, wc/head/tail, recursive
 // find, sort/uniq, echo, and the stdin paths shared by the line tools.
 func TestZxutilsExample(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2197,12 +2266,13 @@ func TestZxutilsExample(t *testing.T) {
 // TestProgramArgs builds a program that echoes its command line through
 // arg_count()/arg_at(i) and checks the output.
 func TestProgramArgs(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
 	out := filepath.Join(t.TempDir(), "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build("../../examples/args.zx", out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build("../../examples/args.zx", out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("args build failed")
 	}
@@ -2219,6 +2289,7 @@ func TestProgramArgs(t *testing.T) {
 // TestReadLine builds a program against the stdlib `io` module and feeds
 // it a line on stdin.
 func TestReadLine(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2238,7 +2309,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("read_line build failed")
 	}
@@ -2257,6 +2328,7 @@ fn main() -> i32 {
 // buffer: bytes read ahead by one are still visible to the next, and CRLF input
 // is normalized.
 func TestBufferedStdin(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2277,7 +2349,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("buffered stdin build failed")
 	}
@@ -2295,6 +2367,7 @@ fn main() -> i32 {
 // TestStdFSMetadataAndRename covers the small predicates and rename wrapper
 // added to the filesystem module.
 func TestStdFSMetadataAndRename(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2321,7 +2394,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("fs metadata build failed")
 	}
@@ -2341,6 +2414,7 @@ fn main() -> i32 {
 // an inline module. Public module items are reached through their qualifier;
 // private ones stay in their own module.
 func TestImportFacadesAndModLayout(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -2382,7 +2456,7 @@ fn main() -> i32 {
 	mainPath := filepath.Join(dir, "main.zx")
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build import/module program")
 	}
@@ -2398,6 +2472,7 @@ fn main() -> i32 {
 // TestStdFSBinaryRoundTrip proves that the small filesystem layer brings in
 // the shared C shim automatically and preserves bytes after an embedded NUL.
 func TestStdFSBinaryRoundTrip(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end filesystem test in short mode")
 	}
@@ -2434,7 +2509,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build filesystem program")
 	}
@@ -2461,6 +2536,7 @@ fn main() -> i32 {
 // `import http.server` surface. A readiness TCP probe is deliberately sent
 // before the two HTTP requests; it must not consume serve_local_n's budget.
 func TestHighLevelHTTPServeN(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -2496,7 +2572,7 @@ fn main() -> i32 {
 	}
 	serverBin := filepath.Join(dir, "server")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, serverBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, serverBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build high-level server")
 	}
@@ -2545,6 +2621,7 @@ fn main() -> i32 {
 // handle_get/listen on a process-global mux, `{name}` route parameters, after
 // middleware, and the one-call client (`get`, `do`).
 func TestDefaultMuxAndGoClient(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -2611,12 +2688,12 @@ fn main() -> i32 {
 	serverBin := filepath.Join(dir, "server")
 	clientBin := filepath.Join(dir, "client")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(serverPath, serverBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(serverPath, serverBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build default-mux server")
 	}
 	em = diag.NewEmitter()
-	if _, ok := driver.Build(clientPath, clientBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(clientPath, clientBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build Zexi HTTP client")
 	}
@@ -2647,6 +2724,7 @@ fn main() -> i32 {
 // primitives: non-blocking receive, close waking a blocked receiver, and
 // stale/invalid handles failing cleanly.
 func TestThreadEdgeCases(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2686,7 +2764,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "edge")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build concurrency edge-case program")
 	}
@@ -2705,6 +2783,7 @@ fn main() -> i32 {
 // poll() when the connections arrive. A blocked read would hold two threads;
 // these tasks share one.
 func TestAsyncTasksAwaitReadiness(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2740,7 +2819,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "async_tasks")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build async program")
 	}
@@ -2757,6 +2836,7 @@ fn main() -> i32 {
 // for next_http.md §5: a timed receive that expires, one that succeeds, a
 // two-channel select, and close waking both a select and a timed receiver.
 func TestThreadChannelTimeoutAndSelect(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2794,7 +2874,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "select")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build channel timeout/select program")
 	}
@@ -2812,6 +2892,7 @@ fn main() -> i32 {
 // sizes a C-allocated queue, a worker sends owning Strings through an i64
 // handle, and close wakes the receiver after the buffer drains.
 func TestThreadTypedChan(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2851,7 +2932,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "typed_chan")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build typed-channel program")
 	}
@@ -2868,6 +2949,7 @@ fn main() -> i32 {
 // with a worker through an i64 handle: clone keeps it alive, get borrows it,
 // and the last drop destroys the String once.
 func TestThreadSharedValue(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2898,7 +2980,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "shared")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build shared-value program")
 	}
@@ -2915,6 +2997,7 @@ fn main() -> i32 {
 // embedded sync module: guards carry the protected T, get_mut reaches it, and
 // try_lock reports contention instead of blocking.
 func TestStdSyncTypedLocks(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -2966,7 +3049,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "locks")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build typed-lock program")
 	}
@@ -2983,6 +3066,7 @@ fn main() -> i32 {
 // TestStdBufioReadsLines checks that the C-backed buffered reader returns whole
 // lines with their terminators stripped, including CRLF, and reports EOF once.
 func TestStdBufioReadsLines(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3022,7 +3106,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build bufio program")
 	}
@@ -3038,6 +3122,7 @@ fn main() -> i32 {
 // TestStdProcessCapture checks the C fork/exec wrapper: exit status, captured
 // stdout and stderr, and arguments with spaces.
 func TestStdProcessCapture(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3070,7 +3155,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build process program")
 	}
@@ -3085,6 +3170,7 @@ fn main() -> i32 {
 
 // TestStdPathQueries checks the C-backed filepath helpers and stat queries.
 func TestStdPathQueries(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3108,7 +3194,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build path program")
 	}
@@ -3123,6 +3209,7 @@ fn main() -> i32 {
 
 // TestStdTimeFormat checks strftime-based formatting from the time module.
 func TestStdTimeFormat(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3144,7 +3231,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build time program")
 	}
@@ -3160,6 +3247,7 @@ fn main() -> i32 {
 // TestStdSort checks the C-backed sort package: ascending, a Zexi closure as
 // the less function, reverse, and floating point.
 func TestStdSort(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3189,7 +3277,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build sort program")
 	}
@@ -3206,6 +3294,7 @@ fn main() -> i32 {
 // TestStdLog checks leveled logging: INFO/WARN are emitted, a raised level
 // suppresses INFO, and ERROR still gets through. The timestamp is C-formatted.
 func TestStdLog(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3231,7 +3320,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build log program")
 	}
@@ -3252,6 +3341,7 @@ fn main() -> i32 {
 
 // TestStdFlag checks the C-backed flag parser across all accepted spellings.
 func TestStdFlag(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3276,7 +3366,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build flag program")
 	}
@@ -3301,6 +3391,7 @@ fn main() -> i32 {
 // TestStdStrings checks the C-backed Go-style string helpers, including a
 // multi-field split with a trailing empty field and a join over the result.
 func TestStdStrings(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3331,7 +3422,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build strings program")
 	}
@@ -3348,6 +3439,7 @@ fn main() -> i32 {
 // TestStdPathWalk checks the recursive directory walk and its callback, which
 // runs in Zexi from a C readdir loop.
 func TestStdPathWalk(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3382,7 +3474,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build walk program")
 	}
@@ -3402,6 +3494,7 @@ fn main() -> i32 {
 // TestStdCSV checks the C-backed CSV parser and writer, including doubled
 // quotes and automatic quoting of fields that contain a comma or space.
 func TestStdCSV(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3426,7 +3519,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build csv program")
 	}
@@ -3442,6 +3535,7 @@ fn main() -> i32 {
 
 // TestStdStrconv checks Option-returning parsers and C-formatted numbers.
 func TestStdStrconv(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3466,7 +3560,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build strconv program")
 	}
@@ -3482,6 +3576,7 @@ fn main() -> i32 {
 
 // TestStdGlob checks fnmatch-style matching and single-directory enumeration.
 func TestStdGlob(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3512,7 +3607,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build glob program")
 	}
@@ -3531,6 +3626,7 @@ fn main() -> i32 {
 
 // TestStdURL checks Go-style URL parsing and percent encoding.
 func TestStdURL(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3554,7 +3650,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build url program")
 	}
@@ -3570,6 +3666,7 @@ fn main() -> i32 {
 
 // TestStdContainerList checks the C-backed doubly linked list.
 func TestStdContainerList(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3598,7 +3695,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build list program")
 	}
@@ -3615,6 +3712,7 @@ fn main() -> i32 {
 // TestStdContainerHeap checks the C min-heap: peek returns the smallest value
 // and pops come out in sorted order.
 func TestStdContainerHeap(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3639,7 +3737,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(path, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build heap program")
 	}
@@ -3656,6 +3754,7 @@ fn main() -> i32 {
 // surface: conventional aliases, transcendental helpers, geometry, domain
 // fallbacks, and floating-point classification.
 func TestStdMathConvenience(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end math test in short mode")
 	}
@@ -3691,7 +3790,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build high-level math program")
 	}
@@ -3707,13 +3806,14 @@ fn main() -> i32 {
 // TestMissingModIsDiagnostic makes sure the M1-preview module loader reports a
 // useful error instead of passing an unresolved ModDecl to semantic analysis.
 func TestMissingModIsDiagnostic(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.zx")
 	if err := os.WriteFile(mainPath, []byte("mod missing;\nfn main() -> i32 { 0 }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(mainPath, testOptions(), em); ok {
 		t.Fatal("expected a diagnostic for a missing module")
 	}
 	var buf bytes.Buffer
@@ -3726,6 +3826,7 @@ func TestMissingModIsDiagnostic(t *testing.T) {
 // TestHighLevelStaticServeDirN covers the high-level loopback static-server
 // loop rather than only its lower-level serve_static building block.
 func TestHighLevelStaticServeDirN(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -3766,7 +3867,7 @@ fn main() -> i32 {
 	}
 	serverBin := filepath.Join(dir, "server")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, serverBin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, serverBin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build high-level static server")
 	}
@@ -3819,6 +3920,7 @@ fn main() -> i32 {
 // TestExampleProjectRuns keeps the multi-file example honest: a sibling `mod`
 // and a folder package with a facade must build and run from the directory.
 func TestExampleProjectRuns(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -3849,6 +3951,7 @@ func TestExampleProjectRuns(t *testing.T) {
 // entry (`main.zx` or `src/main.zx`), a project root derived from it, and named
 // imports that reach modules at the root from a file in `src/`.
 func TestProjectDirectoryEntry(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -3908,6 +4011,7 @@ func TestProjectDirectoryEntry(t *testing.T) {
 // every .zx file in util/, whose public names are reachable through the
 // package qualifier while private ones are not.
 func TestDirectoryPackage(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "util"), 0o755); err != nil {
 		t.Fatal(err)
@@ -3924,13 +4028,13 @@ func TestDirectoryPackage(t *testing.T) {
 		}
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "main.zx"), driver.Options{}, em); !ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "main.zx"), testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("directory package failed to type-check")
 	}
 
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "badmain.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "badmain.zx"), testOptions(), em); ok {
 		t.Fatal("expected a private package item to be rejected")
 	}
 	var buf bytes.Buffer
@@ -3943,6 +4047,7 @@ func TestDirectoryPackage(t *testing.T) {
 // TestProjectRootReachability checks that a module in a subdirectory can import
 // a module at the project root by name.
 func TestProjectRootReachability(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -3982,6 +4087,7 @@ func TestProjectRootReachability(t *testing.T) {
 // TestProjectNoEntry checks the diagnostic for a directory that has no entry
 // point.
 func TestProjectNoEntry(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if _, _, err := driver.ResolveEntry(dir); err == nil {
 		t.Fatal("expected an error for a directory with no main.zx")
@@ -3992,6 +4098,7 @@ func TestProjectNoEntry(t *testing.T) {
 // file import, qualified functions/constants/types/associated functions/enum
 // variants, a `mod name;` qualifier, and an inline `mod { ... }` qualifier.
 func TestModuleQualifiedAccess(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4033,7 +4140,7 @@ fn main() -> i32 {
 	mainPath := filepath.Join(dir, "main.zx")
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build qualified-module program")
 	}
@@ -4049,6 +4156,7 @@ fn main() -> i32 {
 // TestModulePrivacy checks that qualified access to a non-`pub` item is a
 // diagnostic rather than silently working through the flattened namespace.
 func TestModulePrivacy(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	files := map[string]string{
 		"lib.zx":  "fn secret() -> i32 { 1 }\npub fn open() -> i32 { secret() }\n",
@@ -4060,7 +4168,7 @@ func TestModulePrivacy(t *testing.T) {
 		}
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "main.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "main.zx"), testOptions(), em); ok {
 		t.Fatal("expected private qualified access to be rejected")
 	}
 	var buf bytes.Buffer
@@ -4074,6 +4182,7 @@ func TestModulePrivacy(t *testing.T) {
 // items to a downstream module, that `use foo::*;` brings public items into
 // unqualified scope, and that private items are not re-exported.
 func TestGlobAndReexport(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4097,7 +4206,7 @@ fn main() -> i32 { fac::secret() }
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("glob/re-export program failed to build")
 	}
@@ -4110,7 +4219,7 @@ fn main() -> i32 { fac::secret() }
 	}
 
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "bad.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "bad.zx"), testOptions(), em); ok {
 		t.Fatal("expected a private item not to be re-exported")
 	}
 	var buf bytes.Buffer
@@ -4125,6 +4234,7 @@ fn main() -> i32 { fac::secret() }
 // that a dangling `::` is rejected, and that an empty inline module does not
 // inherit its enclosing file's items.
 func TestInlineModuleImportsAndFileGlob(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4157,7 +4267,7 @@ fn main() -> i32 { 0 }
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("inline-import/file-glob program failed to build")
 	}
@@ -4172,7 +4282,7 @@ fn main() -> i32 { 0 }
 	// An empty inline module must not silently expose the enclosing file's
 	// declarations through its qualifier.
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "empty.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "empty.zx"), testOptions(), em); ok {
 		t.Fatal("expected empty::value to be rejected")
 	}
 	var buf bytes.Buffer
@@ -4183,7 +4293,7 @@ fn main() -> i32 { 0 }
 
 	// A file glob must consume `::` before `*` and reject a dangling separator.
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "badglob.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "badglob.zx"), testOptions(), em); ok {
 		t.Fatal("expected a dangling file-import separator to be rejected")
 	}
 	buf.Reset()
@@ -4198,6 +4308,7 @@ fn main() -> i32 { 0 }
 // program, while a private item from a `use`-imported module is not visible
 // unqualified in the importer.
 func TestModuleIsolation(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4236,7 +4347,7 @@ fn main() -> i32 { helper() }
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(filepath.Join(dir, "main.zx"), out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("isolated-module program failed to build")
 	}
@@ -4251,7 +4362,7 @@ fn main() -> i32 { helper() }
 	// A private item imported through `use` must not leak into the importer's
 	// unqualified namespace.
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "bad.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "bad.zx"), testOptions(), em); ok {
 		t.Fatal("expected a private used item to be unreachable unqualified")
 	}
 	var buf bytes.Buffer
@@ -4262,7 +4373,7 @@ fn main() -> i32 { helper() }
 
 	// The same is true for a module loaded with `mod name;`.
 	em = diag.NewEmitter()
-	if _, ok := driver.FrontEnd(filepath.Join(dir, "badmod.zx"), driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(filepath.Join(dir, "badmod.zx"), testOptions(), em); ok {
 		t.Fatal("expected a private `mod` item to be unreachable unqualified")
 	}
 	buf.Reset()
@@ -4275,6 +4386,7 @@ fn main() -> i32 { helper() }
 // TestModuleUnknownItem and TestModuleUsedAsValue cover the two other
 // qualified-path mistakes: a missing export and treating a module as a value.
 func TestModuleQualifiedDiagnostics(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, src, code string
 	}{
@@ -4289,7 +4401,7 @@ func TestModuleQualifiedDiagnostics(t *testing.T) {
 				t.Fatal(err)
 			}
 			em := diag.NewEmitter()
-			if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+			if _, ok := driver.FrontEnd(mainPath, testOptions(), em); ok {
 				t.Fatalf("expected %s for:\n%s", tc.code, tc.src)
 			}
 			var buf bytes.Buffer
@@ -4305,6 +4417,7 @@ func TestModuleQualifiedDiagnostics(t *testing.T) {
 // misspelled item and a misspelled import both name the likely target, and a
 // privacy error says how to export it.
 func TestModuleDiagnosticsSuggestFixes(t *testing.T) {
+	t.Parallel()
 	files := map[string]string{
 		"math.zx": "pub fn double(n: i64) -> i64 { n * 2 }\nfn hidden() -> i64 { 1 }\n",
 	}
@@ -4341,7 +4454,7 @@ func TestModuleDiagnosticsSuggestFixes(t *testing.T) {
 				t.Fatal(err)
 			}
 			em := diag.NewEmitter()
-			if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+			if _, ok := driver.FrontEnd(mainPath, testOptions(), em); ok {
 				t.Fatalf("expected diagnostics for:\n%s", tc.src)
 			}
 			var buf bytes.Buffer
@@ -4359,6 +4472,7 @@ func TestModuleDiagnosticsSuggestFixes(t *testing.T) {
 // TestStdRegexHelpers exercises the opt-in POSIX ERE facade, including its
 // compatible span ABI, invalid-pattern behavior, and string replacement.
 func TestStdRegexHelpers(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end regex test in short mode")
 	}
@@ -4388,7 +4502,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build regex program")
 	}
@@ -4404,6 +4518,7 @@ fn main() -> i32 {
 // TestStdSysLocalHelpers covers local process state and deliberately
 // non-recursive filesystem operations through the friendly os facade.
 func TestStdSysLocalHelpers(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end local-system test in short mode")
 	}
@@ -4445,7 +4560,7 @@ fn main() -> i32 {
 	}
 	out := filepath.Join(dir, "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(mainPath, out, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(mainPath, out, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build local-system program")
 	}
@@ -4467,6 +4582,7 @@ fn main() -> i32 {
 // calls it. `#[inline]` and `#[inline(never)]` are passed through to the C
 // compiler, and `#[repr(C)]` names the layout the backend already uses.
 func TestExportedAttributes(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4534,6 +4650,7 @@ fn main() -> i32 {
 // TestUnknownAttributeIsRejected checks that a misspelled attribute is a
 // diagnostic rather than a silent no-op.
 func TestUnknownAttributeIsRejected(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "bad.zx")
 	src := `#[Copy]
@@ -4548,7 +4665,7 @@ fn main() -> i32 { 0 }
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(path, driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(path, testOptions(), em); ok {
 		t.Fatal("expected the unknown attributes to be rejected")
 	}
 	var buf strings.Builder
@@ -4566,6 +4683,7 @@ fn main() -> i32 { 0 }
 // fail there with a raw "conflicting types for 'zx_String'" error, and
 // `struct i32` silently shadowed the primitive.
 func TestBuiltinTypeNamesAreReserved(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		src  string
@@ -4585,7 +4703,7 @@ func TestBuiltinTypeNamesAreReserved(t *testing.T) {
 				t.Fatal(err)
 			}
 			em := diag.NewEmitter()
-			if _, ok := driver.FrontEnd(path, driver.Options{}, em); ok {
+			if _, ok := driver.FrontEnd(path, testOptions(), em); ok {
 				t.Fatalf("%s should have been rejected", tc.name)
 			}
 			var buf strings.Builder
@@ -4602,6 +4720,7 @@ func TestBuiltinTypeNamesAreReserved(t *testing.T) {
 // and the program that imports it links and runs with no compiler change and no
 // extra C file on the command line.
 func TestLibraryShipsItsOwnC(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4651,6 +4770,7 @@ fn main() -> i32 {
 // TestInlineCLinkLibs checks that `#[link("m")]` reaches the C compiler: the
 // program calls libm's `sqrt` without Options.LinkLibs being set by the caller.
 func TestInlineCLinkLibs(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("no C compiler available")
 	}
@@ -4669,7 +4789,7 @@ fn main() -> i32 {
 	}
 	bin := filepath.Join(dir, "app")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(entry, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(entry, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the libm program")
 	}
@@ -4688,6 +4808,7 @@ fn main() -> i32 {
 // The check is structural — no C file under internal/driver, and every standard
 // module that ships C ships it in a self-contained block.
 func TestStandardLibraryNeedsNoCompilerC(t *testing.T) {
+	t.Parallel()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
@@ -4733,6 +4854,7 @@ func TestStandardLibraryNeedsNoCompilerC(t *testing.T) {
 // a malformed, slow, or oversized request with a status line instead of holding
 // a worker forever, and it must keep serving normal traffic throughout.
 func TestServerRejectsBadRequests(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -4763,7 +4885,7 @@ fn main() -> i32 {
 	}
 	bin := filepath.Join(dir, "server")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build(src, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build(src, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the hostile-client server")
 	}
@@ -4844,6 +4966,7 @@ fn main() -> i32 {
 // TestPanicReportsMessageAndExitCode checks that `panic(msg)` writes its
 // message to stderr, stops the program there, and exits with status 101.
 func TestPanicReportsMessageAndExitCode(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end build in short mode")
 	}
@@ -4853,7 +4976,7 @@ func TestPanicReportsMessageAndExitCode(t *testing.T) {
 
 	bin := filepath.Join(t.TempDir(), "prog")
 	em := diag.NewEmitter()
-	if _, ok := driver.Build("../../tests/panic_message.zx", bin, driver.Options{}, em); !ok {
+	if _, ok := driver.Build("../../tests/panic_message.zx", bin, testOptions(), em); !ok {
 		t.Fatal("build failed")
 	}
 
@@ -4886,6 +5009,7 @@ func TestPanicReportsMessageAndExitCode(t *testing.T) {
 // function stays `static` (so one translation unit can inline it into callers),
 // and the body text appears exactly as written.
 func TestCBodyIsEmittedVerbatim(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := filepath.Join(dir, "prog.zx")
 	prog := `fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -4905,7 +5029,7 @@ fn main() {
 		t.Fatal(err)
 	}
 	em := diag.NewEmitter()
-	art, ok := driver.FrontEndFiles([]string{src}, driver.Options{}, em)
+	art, ok := driver.FrontEndFiles([]string{src}, testOptions(), em)
 	if !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("front end reported errors")

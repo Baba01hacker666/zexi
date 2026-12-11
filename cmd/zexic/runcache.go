@@ -55,13 +55,15 @@ func runCacheDir() (string, bool) {
 // runCacheKey hashes everything that determines the built binary. It returns
 // false when an input cannot be read, in which case the caller builds normally
 // instead of caching a guess.
-func runCacheKey(files []string, opts driver.Options) (string, bool) {
+func runCacheKey(files, includes []string, opts driver.Options) (string, bool) {
 	h := sha256.New()
 	io.WriteString(h, "zexi-run-v1\x00")
 	io.WriteString(h, versionString())
 	fmt.Fprintf(h, "\x00opt=%s\x00cc=%s\x00backend=%s\x00root=%s\x00jobs=%d\x00",
 		opts.OptLevel, opts.CC, opts.Backend, opts.Root, opts.Jobs)
-	for _, list := range [][]string{opts.LinkLibs, opts.LibDirs, opts.IncludeDirs, opts.CFiles} {
+	// CFiles appear here by content below; hashing their paths here too would
+	// only duplicate what the csrc entries already cover.
+	for _, list := range [][]string{opts.LinkLibs, opts.LibDirs, opts.IncludeDirs} {
 		for _, v := range list {
 			io.WriteString(h, v)
 			io.WriteString(h, "\x00")
@@ -85,6 +87,27 @@ func runCacheKey(files []string, opts driver.Options) (string, bool) {
 		}
 		fmt.Fprintf(h, "csrc=%s\x00len=%d\x00", f, len(b))
 		h.Write(b)
+	}
+	// User headers are inputs even though the C compiler reads them, not the
+	// loader: editing one must invalidate the entry. Resolve them the way cc
+	// does with -I, first directory wins; a header not found there can only be
+	// named (it comes from the system search path, whose identity the compiler
+	// check below covers as well as anything portable).
+	for _, hdr := range includes {
+		found := false
+		for _, dir := range opts.IncludeDirs {
+			b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(hdr)))
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(h, "header=%s\x00len=%d\x00", hdr, len(b))
+			h.Write(b)
+			found = true
+			break
+		}
+		if !found {
+			io.WriteString(h, "header="+hdr+"\x00")
+		}
 	}
 	// The compiler binary's own identity: a source build's version string
 	// records the commit and dirty flag, not the bytes of an uncommitted

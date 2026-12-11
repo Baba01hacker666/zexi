@@ -205,6 +205,46 @@ func PtrTo(elem *Type) *Type { return &Type{Kind: Ptr, Elem: elem} }
 // RefTo returns &T or &mut T.
 func RefTo(elem *Type, mut bool) *Type { return &Type{Kind: Ref, Elem: elem, Mut: mut} }
 
+// Deref strips every reference and pointer layer and returns the underlying
+// type. It is how `p.x` and `p.method()` auto-deref a receiver.
+func Deref(t *Type) *Type {
+	for t != nil && (t.Kind == Ref || t.Kind == Ptr) {
+		t = t.Elem
+	}
+	return t
+}
+
+// SliceElem returns the element type when t is a slice or a reference to one,
+// and nil otherwise.
+func SliceElem(t *Type) *Type {
+	if t == nil {
+		return nil
+	}
+	if t.Kind == Slice {
+		return t.Elem
+	}
+	if t.Kind == Ref && t.Elem != nil && t.Elem.Kind == Slice {
+		return t.Elem.Elem
+	}
+	return nil
+}
+
+// BorrowIterElem reports the element type when `for x in e` iterates a shared
+// borrow: `&Vec<T>` or `&[T; N]` binds `&T` instead of copying T, so the
+// elements need not be Copy (a `Vec<String>` can be visited without moving or
+// copying any element). A plain slice value is already a shared borrow, so
+// `for x in slice` keeps yielding elements by value and this returns nil.
+func BorrowIterElem(t *Type) *Type {
+	if t == nil || t.Kind != Ref || t.Elem == nil {
+		return nil
+	}
+	switch t.Elem.Kind {
+	case Array, VecKind:
+		return t.Elem.Elem
+	}
+	return nil
+}
+
 // Numeric-kind predicates.
 
 func (k Kind) IsInt() bool {

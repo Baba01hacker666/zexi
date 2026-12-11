@@ -2,7 +2,6 @@ package mir
 
 import (
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,7 +54,7 @@ func (e *lowerErr) Error() string { return e.msg }
 // construct without blocking on any single feature.
 func Lower(info *sema.Info) *Result {
 	res := &Result{Prog: &Program{Structs: info.StructOrd, Enums: info.EnumOrd}}
-	used := reachableFns(info)
+	used := info.ReachedFns()
 
 	// Pass 1: create the Fn shells, so a call can reference a function that is
 	// lowered later (mutual recursion needs this).
@@ -95,21 +94,45 @@ func Lower(info *sema.Info) *Result {
 	}
 
 	// Pass 3: a function that calls something which failed cannot be lowered
-	// either — propagate to a fixpoint so the report names the real cause and
-	// nothing in the IR calls a bodyless function.
-	for changed := true; changed; {
-		changed = false
-		for _, fn := range res.Prog.Fns {
+	// either. Walk the caller graph breadth-first from the initial failures
+	// instead of rescanning every function until nothing changes: the old
+	// fixpoint was O(functions²) on a deep chain of callers.
+	callers := make(map[*Fn][]*Fn)
+	for _, fn := range res.Prog.Fns {
+		if fn.Body == nil || fn.Extern != "" {
+			continue
+		}
+		seen := make(map[*Fn]bool, 4)
+		for _, blk := range fn.Body.Blocks {
+			c, ok := blk.Term.(*Call)
+			if !ok || c.Callee.Fn == nil || seen[c.Callee.Fn] {
+				continue
+			}
+			seen[c.Callee.Fn] = true
+			callers[c.Callee.Fn] = append(callers[c.Callee.Fn], fn)
+		}
+	}
+	var queue []*Fn
+	for _, fn := range res.Prog.Fns {
+		if _, bad := failed[fn]; bad {
+			queue = append(queue, fn)
+		}
+	}
+	for len(queue) > 0 {
+		bad := queue[0]
+		queue = queue[1:]
+		for _, fn := range callers[bad] {
 			if fn.Body == nil || fn.Extern != "" {
 				continue
 			}
-			if name, ok := firstUnloweredCallee(fn.Body, failed); ok {
-				failed[fn] = fmt.Sprintf("calls `%s`, which is not lowered", name)
-				res.Unsupported = append(res.Unsupported, Unsupported{Fn: fn.Name, Feature: failed[fn]})
-				fn.Body = nil
-				res.Lowered--
-				changed = true
+			if _, already := failed[fn]; already {
+				continue
 			}
+			failed[fn] = fmt.Sprintf("calls `%s`, which is not lowered", bad.Name)
+			res.Unsupported = append(res.Unsupported, Unsupported{Fn: fn.Name, Feature: failed[fn]})
+			fn.Body = nil
+			res.Lowered--
+			queue = append(queue, fn)
 		}
 	}
 
@@ -131,28 +154,6 @@ func Lower(info *sema.Info) *Result {
 	return res
 }
 
-// firstUnloweredCallee reports the first call in a body that targets a function
-// that failed to lower.
-func firstUnloweredCallee(b *Body, failed map[*Fn]string) (string, bool) {
-	var check func(t Terminator) (string, bool)
-	check = func(t Terminator) (string, bool) {
-		c, ok := t.(*Call)
-		if !ok || c.Callee.Fn == nil {
-			return "", false
-		}
-		if _, bad := failed[c.Callee.Fn]; bad {
-			return c.Callee.Fn.Name, true
-		}
-		return "", false
-	}
-	for _, blk := range b.Blocks {
-		if name, ok := check(blk.Term); ok {
-			return name, true
-		}
-	}
-	return "", false
-}
-
 func spanOf(err error, src *sema.Fn) token.Span {
 	if le, ok := err.(*lowerErr); ok {
 		return le.sp
@@ -168,97 +169,6 @@ func externSymbol(src *sema.Fn) string {
 		return src.Decl.Name
 	}
 	return src.Name
-}
-
-// --- reachability ---------------------------------------------------------
-
-// reachableFns mirrors the C backend's usedFns: start from `main` and every
-// `#[no_mangle]` function, then follow resolved calls, method calls, and names
-// used as values. Without an entry point everything is kept, which is what a
-// library-only module needs.
-func reachableFns(info *sema.Info) map[*sema.Fn]bool {
-	if info.Main == nil || info.Main.Decl == nil || info.Main.Decl.Body == nil {
-		all := make(map[*sema.Fn]bool, len(info.FnOrder))
-		for _, f := range info.FnOrder {
-			all[f] = true
-		}
-		return all
-	}
-	used := map[*sema.Fn]bool{}
-	var queue []*sema.Fn
-	add := func(f *sema.Fn) {
-		if f != nil && !used[f] {
-			used[f] = true
-			queue = append(queue, f)
-		}
-	}
-	add(info.Main)
-	for _, f := range info.FnOrder {
-		if f.NoMangle {
-			add(f)
-		}
-	}
-	for len(queue) > 0 {
-		f := queue[0]
-		queue = queue[1:]
-		if f.Decl == nil || f.Decl.Body == nil {
-			continue
-		}
-		walkExprs(f.Decl.Body, func(e ast.Expr) {
-			switch x := e.(type) {
-			case *ast.CallExpr:
-				add(info.Resolved[x])
-			case *ast.MethodCallExpr:
-				add(info.Resolved[x])
-			case *ast.IdentExpr:
-				if r := info.FnValues[x]; r != nil {
-					add(r)
-				} else {
-					add(info.Fns[x.Name])
-				}
-			case *ast.PathExpr:
-				if len(x.Segments) == 1 {
-					add(info.Fns[x.Segments[0]])
-				}
-			}
-		})
-	}
-	return used
-}
-
-// walkExprs visits every expression in a syntax subtree. Reflection keeps the
-// walk correct as AST nodes are added, which matters because a missed call edge
-// would silently drop a reachable function from the program.
-func walkExprs(root any, fn func(ast.Expr)) {
-	spanPkg := reflect.TypeOf(token.Span{}).PkgPath()
-	var walk func(v reflect.Value)
-	walk = func(v reflect.Value) {
-		if !v.IsValid() {
-			return
-		}
-		switch v.Kind() {
-		case reflect.Pointer, reflect.Interface:
-			if v.IsNil() {
-				return
-			}
-			if e, ok := v.Interface().(ast.Expr); ok {
-				fn(e)
-			}
-			walk(v.Elem())
-		case reflect.Struct:
-			if v.Type().PkgPath() == spanPkg {
-				return // source positions carry no expressions
-			}
-			for i := 0; i < v.NumField(); i++ {
-				walk(v.Field(i))
-			}
-		case reflect.Slice, reflect.Array:
-			for i := 0; i < v.Len(); i++ {
-				walk(v.Index(i))
-			}
-		}
-	}
-	walk(reflect.ValueOf(root))
 }
 
 // --- the lowerer ----------------------------------------------------------
@@ -1530,7 +1440,7 @@ func (l *lowerer) panicInto(x *ast.CallExpr) error {
 }
 
 func (l *lowerer) callInto(x *ast.CallExpr, dest Place) error {
-	if name, ok := calleeName(x.Callee); ok {
+	if name, ok := ast.CalleeName(x.Callee); ok {
 		switch name {
 		case "print", "println":
 			return l.printInto(x, name == "println")
@@ -1577,18 +1487,6 @@ func (l *lowerer) callInto(x *ast.CallExpr, dest Place) error {
 		return unsupportedf(x.Sp, "indirect call through a function value")
 	}
 	return l.directCallInto(fn, x.Args, dest, x.Sp, nil)
-}
-
-func calleeName(e ast.Expr) (string, bool) {
-	switch x := e.(type) {
-	case *ast.IdentExpr:
-		return x.Name, true
-	case *ast.PathExpr:
-		if len(x.Segments) == 1 {
-			return x.Segments[0], true
-		}
-	}
-	return "", false
 }
 
 // directCallInto emits a Call terminator. recv, when non-nil, is the already

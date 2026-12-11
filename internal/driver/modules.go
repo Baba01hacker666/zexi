@@ -227,10 +227,11 @@ func (l *loader) loadDiskFile(filePath string) int {
 	return m.fileID
 }
 
-// loadDisk loads one on-disk file as a module (or returns the already-loaded
-// one). Symbols are resolved so that two imports reaching the same file through
-// a real path and a symlink share one module.
-func (l *loader) loadDisk(filePath string) *module {
+// canonPath is the canonical form used to key files and overlay entries:
+// absolute, and symlink-resolved when the file exists. Two spellings of the
+// same file must produce one module, and an unsaved buffer must shadow the
+// path the loader would have read.
+func canonPath(filePath string) string {
 	abs, err := filepath.Abs(filePath)
 	if err != nil {
 		abs = filepath.Clean(filePath)
@@ -238,6 +239,14 @@ func (l *loader) loadDisk(filePath string) *module {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = resolved
 	}
+	return abs
+}
+
+// loadDisk loads one on-disk file as a module (or returns the already-loaded
+// one). Symbols are resolved so that two imports reaching the same file through
+// a real path and a symlink share one module.
+func (l *loader) loadDisk(filePath string) *module {
+	abs := canonPath(filePath)
 	key := "file:" + abs
 	if m, ok := l.mods[key]; ok {
 		return m
@@ -257,17 +266,11 @@ func (l *loader) loadDisk(filePath string) *module {
 // exists in the overlay (an unsaved editor buffer) or on disk. It is the
 // overlay-aware version of the stat probes used to resolve imports.
 func (l *loader) probeFile(path string) bool {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		abs = filepath.Clean(path)
-	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
-	}
+	abs := canonPath(path)
 	if _, ok := l.overlay[abs]; ok {
 		return true
 	}
-	if st, err := os.Stat(path); err == nil && !st.IsDir() {
+	if st, err := os.Stat(abs); err == nil && !st.IsDir() {
 		return true
 	}
 	return false
@@ -281,14 +284,7 @@ func normalizeOverlay(overlay map[string][]byte) map[string][]byte {
 	}
 	out := make(map[string][]byte, len(overlay))
 	for k, src := range overlay {
-		abs, err := filepath.Abs(k)
-		if err != nil {
-			abs = filepath.Clean(k)
-		}
-		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-			abs = resolved
-		}
-		out[abs] = src
+		out[canonPath(k)] = src
 	}
 	return out
 }
@@ -705,12 +701,6 @@ func (l *loader) loadPackage(dir string) *module {
 	return pkg
 }
 
-// fileExists reports whether path is an existing regular file.
-func fileExists(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && !st.IsDir()
-}
-
 // bind records one import binding, skipping exact duplicates and reporting a
 // conflict when the same qualifier names two different modules.
 func (l *loader) bind(m *module, prefix []string, target *module, sp token.Span) {
@@ -745,9 +735,13 @@ func equalPath(a, b []string) bool {
 // finish rewrites qualified paths in every module and merges the resulting
 // items into the one program sema checks.
 func (l *loader) finish() {
-	l.buildSymbols()
-	l.resolveSymbolImports()
-	l.assignInternalNames()
+	// Every module is known once loading stops; build the list once so the
+	// symbol, re-export, and naming passes agree on one deterministic order
+	// instead of each walking the module graph again.
+	mods := l.allModules()
+	l.buildSymbols(mods)
+	l.resolveSymbolImports(mods)
+	l.assignInternalNames(mods)
 	for _, m := range l.order {
 		newRewriter(l, m).items(m.file.Items)
 	}

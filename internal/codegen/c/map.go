@@ -453,7 +453,7 @@ func (g *gen) mapKeyArg(e ast.Expr, key *types.Type) (prelude, expr, postlude st
 
 // mapMethodCall lowers a builtin method call on a `HashMap<K, V>`.
 func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
-	t := recvBase(g.info.TypeOf(x.Recv))
+	t := types.Deref(g.info.TypeOf(x.Recv))
 	if t == nil || t.Kind != types.MapKind {
 		return "0 /* unresolved HashMap method */"
 	}

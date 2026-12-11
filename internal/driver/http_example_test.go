@@ -29,6 +29,7 @@ import (
 // disconnects mid-response, and a clean shutdown. It is skipped in short mode
 // and when no C compiler is available.
 func TestHTTPExampleServer(t *testing.T) {
+	t.Parallel()
 	bin := buildHTTPExample(t)
 	srv := startExampleServer(t, bin)
 	client := newExampleClient()
@@ -374,6 +375,7 @@ func TestHTTPExampleServer(t *testing.T) {
 // TestHTTPExampleServerBudget runs the example with a request budget and
 // checks that it exits by itself once the budget is spent.
 func TestHTTPExampleServerBudget(t *testing.T) {
+	t.Parallel()
 	bin := buildHTTPExample(t)
 	srv := startExampleServer(t, bin, "2")
 	client := newExampleClient()
@@ -398,7 +400,7 @@ func buildHTTPExample(t *testing.T) string {
 	}
 	bin := filepath.Join(t.TempDir(), "http_server")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{"../../examples/http_server.zx", "../../lib/http.zx"}, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{"../../examples/http_server.zx", "../../lib/http.zx"}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build examples/http_server.zx")
 	}

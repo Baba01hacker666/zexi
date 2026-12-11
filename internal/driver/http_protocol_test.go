@@ -19,6 +19,7 @@ import (
 // the GET handler, a path that exists under another method is 405 with Allow
 // (not 404), and an unknown path stays 404.
 func TestHTTPMethodSemantics(t *testing.T) {
+	t.Parallel()
 	wantOutput(t, "http_methods", `use http;
 
 fn hello(req: &Request) -> Response { return Response::text(200, "hello body"); }
@@ -53,6 +54,7 @@ fn main() -> i32 {
 // response must carry the GET Content-Length but no body bytes, and the
 // one-request budget must shut the server down.
 func TestHEADSuppressesBody(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping end-to-end network test in short mode")
 	}
@@ -79,7 +81,7 @@ fn main() -> i32 {
 	}
 	bin := filepath.Join(dir, "srv")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{mainPath}, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{mainPath}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build the server")
 	}

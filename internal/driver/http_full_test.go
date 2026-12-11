@@ -27,7 +27,7 @@ func buildFullExample(t *testing.T) string {
 	}
 	bin := filepath.Join(t.TempDir(), "http_full")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{"../../examples/http_full.zx"}, bin, driver.Options{}, em); !ok {
+	if _, ok := driver.BuildFiles([]string{"../../examples/http_full.zx"}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build examples/http_full.zx")
 	}
@@ -42,6 +42,7 @@ func startFullServer(t *testing.T, bin, store string, extra ...string) *exampleS
 }
 
 func TestHTTPFullServer(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	store := filepath.Join(t.TempDir(), "notes.json")
 	srv := startFullServer(t, bin, store, "2")
@@ -283,6 +284,7 @@ func TestHTTPFullServer(t *testing.T) {
 // TestHTTPFullServerPersists checks that notes written by one run are read by
 // the next run from the same store file.
 func TestHTTPFullServerPersists(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	store := filepath.Join(t.TempDir(), "notes.json")
 	client := newExampleClient()
@@ -314,6 +316,7 @@ func TestHTTPFullServerPersists(t *testing.T) {
 // TestHTTPFullServerBudget checks the request budget: the server exits by
 // itself after the requested number of requests.
 func TestHTTPFullServerBudget(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	store := filepath.Join(t.TempDir(), "notes.json")
 	srv := startFullServer(t, bin, store, "2", "3")
@@ -334,6 +337,7 @@ func TestHTTPFullServerBudget(t *testing.T) {
 // socket the server is about to close. The client here is a raw connection
 // with no retry logic, so a server that keeps advertising keep-alive fails.
 func TestKeepAliveCapSignalsClose(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	conn := dialExample(t, srv.addr)
@@ -374,6 +378,7 @@ func TestKeepAliveCapSignalsClose(t *testing.T) {
 // half a second to send its request still gets an answer. Only a socket that
 // stays silent for the whole header budget may be dropped without a reply.
 func TestSlowFirstByteIsAnswered(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	conn := dialExample(t, srv.addr)
@@ -443,6 +448,7 @@ func keepAliveLoop(addr string, n int) error {
 // workers. Every request must get an answer: no connection may be dropped
 // early and no request may time out.
 func TestHTTPFullStressKeepAlive(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "4")
 	const clients = 40
@@ -477,6 +483,7 @@ func TestHTTPFullStressKeepAlive(t *testing.T) {
 // worker, so a new client is still answered at once, and the idle connections
 // still work afterwards.
 func TestIdleKeepAliveDoesNotStarveNewClients(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	req, err := stdhttp.NewRequest("GET", "http://"+srv.addr+"/health", nil)
@@ -536,6 +543,7 @@ func TestIdleKeepAliveDoesNotStarveNewClients(t *testing.T) {
 // clients would), so the server sees exactly these bytes. Each must get 403 or
 // 404, and no response may contain a file from outside the folder.
 func TestHTTPFullTraversalIsBlocked(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	cases := []string{
@@ -578,6 +586,7 @@ func TestHTTPFullTraversalIsBlocked(t *testing.T) {
 // head is split across two writes. The second request must not be read as
 // part of the first request's head (that merged its headers into the first).
 func TestPipelinedRequestsAreAnswered(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	last := "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
@@ -647,6 +656,7 @@ func TestPipelinedRequestsAreAnswered(t *testing.T) {
 // interval or two. Before this, one stalled head held a worker until its
 // absolute deadline: with 8 tricklers and 2 workers the probe waited ~4.4 s.
 func TestTricklingHeadCannotHoldWorkers(t *testing.T) {
+	t.Parallel()
 	bin := buildFullExample(t)
 	srv := startFullServer(t, bin, filepath.Join(t.TempDir(), "notes.json"), "2")
 	stop := make(chan struct{})

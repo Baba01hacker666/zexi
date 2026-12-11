@@ -303,7 +303,7 @@ func vecBorrowedReceiver(t *types.Type) bool {
 // vecMethodCall lowers a builtin method call on a `Vec<T>`. A call on a
 // temporary receiver borrows it for the duration and drops it afterwards.
 func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
-	t := recvBase(g.info.TypeOf(x.Recv))
+	t := types.Deref(g.info.TypeOf(x.Recv))
 	if t == nil || t.Kind != types.VecKind {
 		return "0 /* unresolved Vec method */"
 	}
@@ -491,7 +491,7 @@ func vecIndex(recv, idx string) string {
 // read in place rather than copied: copying it would alias the buffer, and the
 // copy's destructor would then free the caller's memory.
 func (g *gen) vecForLoop(x *ast.LoopExpr) string {
-	it := recvBase(g.info.TypeOf(x.Iter))
+	it := types.Deref(g.info.TypeOf(x.Iter))
 	if it == nil || it.Kind != types.VecKind {
 		return ""
 	}
@@ -506,7 +506,7 @@ func (g *gen) vecForLoop(x *ast.LoopExpr) string {
 	}
 	// `for s in &v` binds `&T` to the live element, so an owning element type
 	// can be visited without copying or moving it.
-	borrowed := borrowIterElem(g.info.TypeOf(x.Iter)) != nil
+	borrowed := types.BorrowIterElem(g.info.TypeOf(x.Iter)) != nil
 	g.pushScope()
 	name := g.bindLoopVar(x.Pat)
 	ctr := g.tmpName()
@@ -518,13 +518,13 @@ func (g *gen) vecForLoop(x *ast.LoopExpr) string {
 		g.w.line("%s %s = (%s).ptr[%s];", ctype(it.Elem), name, recv, ctr)
 	}
 	res := g.loopResult(x)
-	brk, cont := g.openLoop(res)
+	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
-	g.closeLoop()
-	g.endLoopBody(cont)
+	l := g.closeLoop()
+	g.endLoopBody(l)
 	g.w.indent--
 	g.w.line("}")
-	g.w.line("%s: ;", brk)
+	g.endLoopBreak(l)
 	g.popScope()
 	return res
 }

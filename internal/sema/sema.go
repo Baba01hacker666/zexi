@@ -1123,6 +1123,14 @@ func (c *checker) applyFnAttrs(fn *Fn, d *ast.FnDecl) {
 
 func (c *checker) makeFnInner(d *ast.FnDecl, recv *types.Type) *Fn {
 	fn := &Fn{Decl: d, Name: d.Name, Recv: recv}
+	// Params, ParamNames, and Defaults are built one slot per declared
+	// parameter (the receiver included); presize them so a long parameter
+	// list does not repeatedly grow three slices in lockstep.
+	if n := len(d.Params); n > 0 {
+		fn.Params = make([]*types.Type, 0, n)
+		fn.ParamNames = make([]string, 0, n)
+		fn.Defaults = make([]ast.Expr, 0, n)
+	}
 	c.applyFnAttrs(fn, d)
 	if d.Variadic {
 		if d.Extern == "" && d.Body != nil {
@@ -2485,7 +2493,7 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 		}
 		return nil
 	}
-	name, ok := calleeName(x.Callee)
+	name, ok := ast.CalleeName(x.Callee)
 	if !ok {
 		c.errAt(x.Callee, "E0618", "expression is not callable")
 		for _, a := range x.Args {
@@ -3702,7 +3710,7 @@ func (c *checker) inferLen(x *ast.CallExpr) *types.Type {
 		return types.UsizeT
 	}
 	t := c.checkExpr(x.Args[0], nil)
-	if base := recvBase(t); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(t); base != nil && base.Kind == types.VecKind {
 		return types.UsizeT
 	}
 	if t != nil && (t.Kind == types.Array || t.Kind == types.Str || t.Kind == types.Slice ||
@@ -3721,7 +3729,7 @@ func (c *checker) inferLen(x *ast.CallExpr) *types.Type {
 func (c *checker) inferIndex(x *ast.IndexExpr) *types.Type {
 	rt := c.checkExpr(x.Recv, nil)
 	it := c.checkExpr(x.Index, nil)
-	if base := recvBase(rt); base != nil && base.Kind == types.VecKind {
+	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
 		rt = base
 	}
 	if rt != nil && rt.Kind == types.Ref && rt.Elem != nil && rt.Elem.Kind == types.Slice {
@@ -4192,7 +4200,7 @@ func litPatKindName(k token.Kind) string {
 
 func (c *checker) inferMatch(x *ast.MatchExpr, expected *types.Type) *types.Type {
 	st := c.checkExpr(x.Scrutinee, nil)
-	base := recvBase(st)
+	base := types.Deref(st)
 	if base == nil || (base.Kind != types.EnumKind && !base.Kind.IsInt() && base.Kind != types.Bool && base.Kind != types.Char && base.Kind != types.Str) {
 		c.errAt(x.Scrutinee, "E0308", "`match` requires an enum, integer, `bool`, `char`, or `str` scrutinee, found `%s`", st)
 	}
@@ -4672,7 +4680,7 @@ func (c *checker) checkPattern(p ast.Pattern, st *types.Type, borrowed bool, pla
 		}
 		return
 	case *ast.PathPat:
-		base := recvBase(st)
+		base := types.Deref(st)
 		if base == nil || base.Kind != types.EnumKind {
 			c.errf(pt.Sp, "E0308", "variant patterns require an enum scrutinee, found `%s`", st)
 			return
@@ -4866,31 +4874,6 @@ func variantField(v *types.Variant, name string) (*types.Field, bool) {
 	return nil, false
 }
 
-// recvBase strips references and pointers to find the underlying type, which is
-// how `p.x` and `p.method()` auto-deref.
-func recvBase(t *types.Type) *types.Type {
-	for t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr) {
-		t = t.Elem
-	}
-	return t
-}
-
-// borrowIterElem reports the element type when `for x in e` iterates a shared
-// borrow: `&Vec<T>` or `&[T; N]` binds `&T` instead of copying T, so the
-// elements need not be `Copy` (a `Vec<String>` can be visited without moving
-// or copying any element). A plain slice value is already a shared borrow, so
-// `for x in slice` keeps yielding elements by value.
-func borrowIterElem(t *types.Type) *types.Type {
-	if t == nil || t.Kind != types.Ref || t.Elem == nil {
-		return nil
-	}
-	switch t.Elem.Kind {
-	case types.Array, types.VecKind:
-		return t.Elem.Elem
-	}
-	return nil
-}
-
 // explicitMutBorrow reports whether e is written `&mut ...`. Iterating a
 // variable whose type is `&mut Vec<T>` still reads elements by shared borrow;
 // only taking a new mutable borrow in the loop header is rejected.
@@ -4899,24 +4882,9 @@ func explicitMutBorrow(e ast.Expr) bool {
 	return ok && u.Op == token.KindAmp && u.Mut
 }
 
-// sliceElem returns the element type when t is a slice or a reference to one,
-// and nil otherwise.
-func sliceElem(t *types.Type) *types.Type {
-	if t == nil {
-		return nil
-	}
-	if t.Kind == types.Slice {
-		return t.Elem
-	}
-	if t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.Slice {
-		return t.Elem.Elem
-	}
-	return nil
-}
-
 func (c *checker) inferField(x *ast.FieldExpr) *types.Type {
 	rt := c.checkExpr(x.Recv, nil)
-	base := recvBase(rt)
+	base := types.Deref(rt)
 	if base == nil || base.Kind != types.StructKind {
 		c.errAt(x, "E0609", "no field `%s` on type `%s`", x.Field, rt)
 		return nil
@@ -5010,7 +4978,7 @@ func (c *checker) typeNames() []string {
 
 func (c *checker) inferMethodCall(x *ast.MethodCallExpr) *types.Type {
 	rt := c.checkExpr(x.Recv, nil)
-	base := recvBase(rt)
+	base := types.Deref(rt)
 	if base != nil && base.Kind == types.StringKind {
 		return c.inferStringMethod(x)
 	}
@@ -5471,7 +5439,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 		// otherwise the loop binding would alias (and possibly double-free) an
 		// owned element.
 		it := c.checkExpr(x.Iter, nil)
-		elem := borrowIterElem(it)
+		elem := types.BorrowIterElem(it)
 		if elem != nil && it.Mut && explicitMutBorrow(x.Iter) {
 			// A mutable borrow would let the body reallocate the collection or
 			// move an element while the loop holds a pointer into it; that needs
@@ -5502,7 +5470,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 			c.popScope()
 			return types.UnitT
 		}
-		if elem := sliceElem(it); elem != nil {
+		if elem := types.SliceElem(it); elem != nil {
 			// A slice yields `Copy` elements by value, like an array.
 			if !elem.IsCopy() {
 				c.errAt(x.Iter, "E0507", "cannot iterate a slice of non-`Copy` element type `%s` by value", elem)
@@ -5515,7 +5483,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 			c.popScope()
 			return types.UnitT
 		}
-		if base := recvBase(it); base != nil && base.Kind == types.VecKind {
+		if base := types.Deref(it); base != nil && base.Kind == types.VecKind {
 			// As with arrays, elements must be `Copy`: the binding is a copy
 			// of each element, and an owned element would be dropped twice.
 			if !base.Elem.IsCopy() {
@@ -6033,18 +6001,6 @@ func (c *checker) lookupScope(name string) *types.Type {
 	return nil
 }
 
-func calleeName(e ast.Expr) (string, bool) {
-	switch x := e.(type) {
-	case *ast.IdentExpr:
-		return x.Name, true
-	case *ast.PathExpr:
-		if len(x.Segments) == 1 {
-			return x.Segments[0], true
-		}
-	}
-	return "", false
-}
-
 // --- constant evaluation --------------------------------------------------
 
 // ConstVal is a compile-time constant value.
@@ -6331,8 +6287,7 @@ func (c *checker) evalConstBinary(x *ast.BinExpr) (ConstVal, bool) {
 
 // firstRune decodes the first decoded rune of a char literal's inner text.
 func firstRune(s string) rune {
-	r, _ := decodeCharInner(s)
-	return r
+	return DecodeCharRune(s)
 }
 
 // decodeCharLiteral decodes the inner text of a char or byte literal,
@@ -6373,6 +6328,13 @@ func escapeLen(s string) int {
 		return len(s)
 	}
 	return 1
+}
+
+// DecodeCharRune returns the rune of a char literal's inner text, or 0 when
+// the text holds no decodable character.
+func DecodeCharRune(s string) rune {
+	r, _ := decodeCharInner(s)
+	return r
 }
 
 // decodeCharInner decodes one character (with escapes) from a char literal's

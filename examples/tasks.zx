@@ -1,0 +1,169 @@
+# tasks.zx — a small persistent task list, written the way a user would.
+#
+#     zexic run examples/tasks.zx add write the internals map
+#     zexic run examples/tasks.zx list
+#     zexic run examples/tasks.zx done 1
+#     zexic run examples/tasks.zx rm 1
+#     zexic run examples/tasks.zx clear
+#
+# Tasks live in `.zexi-tasks.json` beside the working directory. The point of
+# this example is not the feature set; it exercises args, JSON, files, Vec,
+# structs, match-on-Result, f-strings, and error paths in one small program so
+# the rough edges show up.
+
+use json;
+use fs;
+use io;
+use fmt;
+use strconv;
+
+const TASKS_FILE = ".zexi-tasks.json";
+
+struct Task {
+    text: String,
+    done: bool,
+}
+
+# load reads the task file. A missing or corrupt file is an empty list: the
+# first `add` recreates it, and a bad edit should not make the tool unusable.
+fn load() -> Vec<Task> {
+    let mut tasks: Vec<Task> = Vec::new();
+    let raw = match fs::read(TASKS_FILE) {
+        Ok(s) => s,
+        Err(_) => return tasks,
+    };
+    let doc = match json::parse(raw.as_str()) {
+        Ok(v) => v,
+        Err(_) => return tasks,
+    };
+    let items = doc.get("tasks");
+    let mut i = 0;
+    while i < items.items.len() {
+        let item = &items.items[i];
+        tasks.push(Task {
+            text: item.get_str("text"),
+            done: item.get_bool("done"),
+        });
+        i += 1;
+    }
+    return tasks;
+}
+
+# save writes the list back as pretty JSON. It returns false instead of
+# panicking so main can report the path and exit nonzero.
+fn save(tasks: &Vec<Task>) -> bool {
+    let mut arr = json::array();
+    for i in 0..tasks.len() {
+        let mut obj = json::object();
+        obj.set_str("text", tasks[i].text.as_str());
+        obj.set_bool("done", tasks[i].done);
+        arr.push(obj);
+    }
+    let mut doc = json::object();
+    doc.set("tasks", arr);
+    let text = json::pretty(&doc);
+    return match fs::write_str(TASKS_FILE, text.as_str()) {
+        Ok(_) => true,
+        Err(_) => false,
+    };
+}
+
+# join_args glues the words after the command back into one task text.
+fn join_args(start: i32) -> String {
+    let mut out = String::new();
+    let mut i = start;
+    while i < arg_count() {
+        if i > start {
+            out.push(' ');
+        }
+        out.push_str(arg_at(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn list(tasks: &Vec<Task>) {
+    if tasks.is_empty() {
+        println("no tasks");
+        return;
+    }
+    for i in 0..tasks.len() {
+        let box = if tasks[i].done { "x" } else { " " };
+        let number = fmt::align_right(strconv::itoa(i as i64 + 1).as_str(), 3);
+        println(f"{number}. [{box}] {tasks[i].text}");
+    }
+}
+
+fn task_at(tasks: &Vec<Task>, raw: String) -> i64 {
+    let n = raw.parse_i64();
+    if n < 1 || n > tasks.len() as i64 {
+        io::eprintln(f"no task {n} (there are {tasks.len()})");
+        return -1;
+    }
+    return n;
+}
+
+fn main() -> i32 {
+    if arg_count() < 2 {
+        io::eprintln("usage: tasks <add|list|done|rm|clear> [arguments]");
+        return 2;
+    }
+    let mut tasks = load();
+    let command = arg_at(1);
+
+    if command.as_str() == "add" {
+        if arg_count() < 3 {
+            io::eprintln("usage: tasks add <text>");
+            return 2;
+        }
+        tasks.push(Task { text: join_args(2), done: false });
+        if !save(&tasks) {
+            io::eprintln(f"could not write {TASKS_FILE}");
+            return 1;
+        }
+        println(f"added task {tasks.len()}");
+        return 0;
+    }
+
+    if command.as_str() == "list" {
+        list(&tasks);
+        return 0;
+    }
+
+    if command.as_str() == "done" || command.as_str() == "rm" {
+        if arg_count() < 3 {
+            io::eprintln(f"usage: tasks {command} <number>");
+            return 2;
+        }
+        let n = task_at(&tasks, arg_at(2));
+        if n < 0 {
+            return 1;
+        }
+        let index = (n - 1) as usize;
+        if command.as_str() == "done" {
+            tasks[index].done = true;
+            println(f"done: {tasks[index].text}");
+        } else {
+            let removed = tasks.remove(index);
+            println(f"removed: {removed.text}");
+        }
+        if !save(&tasks) {
+            io::eprintln(f"could not write {TASKS_FILE}");
+            return 1;
+        }
+        return 0;
+    }
+
+    if command.as_str() == "clear" {
+        tasks.clear();
+        if !save(&tasks) {
+            io::eprintln(f"could not write {TASKS_FILE}");
+            return 1;
+        }
+        println("cleared");
+        return 0;
+    }
+
+    io::eprintln(f"unknown command: {command}");
+    return 2;
+}

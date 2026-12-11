@@ -17,6 +17,7 @@ import (
 )
 
 func TestDiagnosticSpansPointAtTheirFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mainPath := filepath.Join(dir, "main.zx")
 	libPath := filepath.Join(dir, "lib.zx")
@@ -31,7 +32,7 @@ func TestDiagnosticSpansPointAtTheirFile(t *testing.T) {
 	}
 
 	em := diag.NewEmitter()
-	if _, ok := driver.FrontEnd(mainPath, driver.Options{}, em); ok {
+	if _, ok := driver.FrontEnd(mainPath, testOptions(), em); ok {
 		t.Fatal("expected a type error from lib.zx")
 	}
 

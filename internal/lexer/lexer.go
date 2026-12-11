@@ -34,7 +34,10 @@ func (l *Lexer) Errors() []diag.Diagnostic { return l.errs }
 // All scans the whole input and returns the tokens, including a trailing EOF
 // token. It is a convenience for tests and the `tokenize` driver command.
 func (l *Lexer) All() []token.Token {
-	var toks []token.Token
+	// Source bytes per token averages around four (identifiers, literals, and
+	// inter-token whitespace), so this caps the growth reallocations without
+	// over-reserving for the common case.
+	toks := make([]token.Token, 0, (len(l.src)-l.off)/4+16)
 	for {
 		t := l.Next()
 		toks = append(toks, t)
@@ -454,39 +457,158 @@ func (l *Lexer) scanChar(startPos token.Position, startOff int, isByte bool) tok
 // --- operators ------------------------------------------------------------
 
 func (l *Lexer) scanOperator(startPos token.Position, startOff int) token.Token {
-	type entry struct {
-		text string
-		kind token.Kind
-	}
-	// Longest-match first.
-	table := []entry{
-		{"<<=", token.KindShlEq}, {">>=", token.KindShrEq}, {"...", token.KindEllipsis},
-		{"..=", token.KindDotDotEq},
-		{"==", token.KindEqEq}, {"!=", token.KindBangEq}, {"<=", token.KindLe},
-		{">=", token.KindGe}, {"&&", token.KindAmpAmp}, {"||", token.KindPipePipe},
-		{"+=", token.KindPlusEq}, {"-=", token.KindMinusEq}, {"*=", token.KindStarEq},
-		{"/=", token.KindSlashEq}, {"%=", token.KindPercentEq}, {"&=", token.KindAmpEq},
-		{"|=", token.KindPipeEq}, {"^=", token.KindCaretEq}, {"<<", token.KindShl},
-		{">>", token.KindShr}, {"->", token.KindArrow}, {"=>", token.KindFatArrow},
-		{"..", token.KindDotDot}, {"::", token.KindColonColon},
-		{"+", token.KindPlus}, {"-", token.KindMinus}, {"*", token.KindStar},
-		{"/", token.KindSlash}, {"%", token.KindPercent}, {"&", token.KindAmp},
-		{"|", token.KindPipe}, {"^", token.KindCaret}, {"!", token.KindBang},
-		{"~", token.KindTilde}, {"=", token.KindEq}, {"<", token.KindLt},
-		{">", token.KindGt}, {".", token.KindDot}, {":", token.KindColon},
-		{",", token.KindComma}, {";", token.KindSemicolon}, {"?", token.KindQuestion},
-		{"@", token.KindAt}, {"#", token.KindHash},
-		{"(", token.KindLParen}, {")", token.KindRParen},
-		{"{", token.KindLBrace}, {"}", token.KindRBrace},
-		{"[", token.KindLBracket}, {"]", token.KindRBracket},
-	}
-	for _, e := range table {
-		if l.hasPrefix(e.text) {
-			for range e.text {
-				l.advance()
+	// Longest-match first, dispatched on the first byte. A switch keeps the
+	// common single-character punctuation cases to one comparison instead of
+	// a linear scan over every operator, and avoids allocating on each probe.
+	kind, n := token.KindInvalid, 1
+	switch l.peek() {
+	case '<':
+		switch l.peekAt(1) {
+		case '<':
+			if l.peekAt(2) == '=' {
+				kind, n = token.KindShlEq, 3
+			} else {
+				kind, n = token.KindShl, 2
 			}
-			return l.tok(e.kind, e.text, startPos)
+		case '=':
+			kind, n = token.KindLe, 2
+		default:
+			kind = token.KindLt
 		}
+	case '>':
+		switch l.peekAt(1) {
+		case '>':
+			if l.peekAt(2) == '=' {
+				kind, n = token.KindShrEq, 3
+			} else {
+				kind, n = token.KindShr, 2
+			}
+		case '=':
+			kind, n = token.KindGe, 2
+		default:
+			kind = token.KindGt
+		}
+	case '.':
+		switch {
+		case l.peekAt(1) == '.' && l.peekAt(2) == '.':
+			kind, n = token.KindEllipsis, 3
+		case l.peekAt(1) == '.' && l.peekAt(2) == '=':
+			kind, n = token.KindDotDotEq, 3
+		case l.peekAt(1) == '.':
+			kind, n = token.KindDotDot, 2
+		default:
+			kind = token.KindDot
+		}
+	case '=':
+		switch l.peekAt(1) {
+		case '=':
+			kind, n = token.KindEqEq, 2
+		case '>':
+			kind, n = token.KindFatArrow, 2
+		default:
+			kind = token.KindEq
+		}
+	case '!':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindBangEq, 2
+		} else {
+			kind = token.KindBang
+		}
+	case '&':
+		switch l.peekAt(1) {
+		case '&':
+			kind, n = token.KindAmpAmp, 2
+		case '=':
+			kind, n = token.KindAmpEq, 2
+		default:
+			kind = token.KindAmp
+		}
+	case '|':
+		switch l.peekAt(1) {
+		case '|':
+			kind, n = token.KindPipePipe, 2
+		case '=':
+			kind, n = token.KindPipeEq, 2
+		default:
+			kind = token.KindPipe
+		}
+	case '+':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindPlusEq, 2
+		} else {
+			kind = token.KindPlus
+		}
+	case '-':
+		switch l.peekAt(1) {
+		case '=':
+			kind, n = token.KindMinusEq, 2
+		case '>':
+			kind, n = token.KindArrow, 2
+		default:
+			kind = token.KindMinus
+		}
+	case '*':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindStarEq, 2
+		} else {
+			kind = token.KindStar
+		}
+	case '/':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindSlashEq, 2
+		} else {
+			kind = token.KindSlash
+		}
+	case '%':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindPercentEq, 2
+		} else {
+			kind = token.KindPercent
+		}
+	case '^':
+		if l.peekAt(1) == '=' {
+			kind, n = token.KindCaretEq, 2
+		} else {
+			kind = token.KindCaret
+		}
+	case ':':
+		if l.peekAt(1) == ':' {
+			kind, n = token.KindColonColon, 2
+		} else {
+			kind = token.KindColon
+		}
+	case '~':
+		kind = token.KindTilde
+	case ',':
+		kind = token.KindComma
+	case ';':
+		kind = token.KindSemicolon
+	case '?':
+		kind = token.KindQuestion
+	case '@':
+		kind = token.KindAt
+	case '#':
+		kind = token.KindHash
+	case '(':
+		kind = token.KindLParen
+	case ')':
+		kind = token.KindRParen
+	case '{':
+		kind = token.KindLBrace
+	case '}':
+		kind = token.KindRBrace
+	case '[':
+		kind = token.KindLBracket
+	case ']':
+		kind = token.KindRBracket
+	}
+	if kind != token.KindInvalid {
+		for range n {
+			l.advance()
+		}
+		// Every operator kind's String() is its source spelling, so reuse it
+		// instead of allocating a fresh string per punctuation token.
+		return l.tok(kind, kind.String(), startPos)
 	}
 
 	bad := l.advance()
@@ -511,13 +633,6 @@ func (l *Lexer) peekAt(n int) byte {
 		return 0
 	}
 	return l.src[l.off+n]
-}
-
-func (l *Lexer) hasPrefix(s string) bool {
-	if l.off+len(s) > len(l.src) {
-		return false
-	}
-	return string(l.src[l.off:l.off+len(s)]) == s
 }
 
 // advance consumes and returns one byte, maintaining line/column. Newlines

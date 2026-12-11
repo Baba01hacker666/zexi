@@ -36,26 +36,11 @@ func itemsOf(m *module) []ast.Item {
 
 // buildSymbols creates the declaration table for every module, including
 // inline modules and directory packages, and assigns each module a stable id.
-func (l *loader) buildSymbols() {
-	seen := map[*module]bool{}
-	var add func(*module)
-	add = func(m *module) {
-		if m == nil || seen[m] {
-			return
-		}
-		seen[m] = true
+func (l *loader) buildSymbols(mods []*module) {
+	for _, m := range mods {
 		l.nextModID++
 		m.id = l.nextModID
 		l.buildModuleSymbols(m)
-		for _, name := range sortedSubmodNames(m) {
-			add(m.submods[name])
-		}
-	}
-	for _, m := range l.order {
-		add(m)
-	}
-	for _, key := range sortedModuleKeys(l.mods) {
-		add(l.mods[key])
 	}
 }
 
@@ -111,8 +96,8 @@ func (l *loader) buildModuleSymbols(m *module) {
 
 // initExports prepares every module's qualified-export table from its own
 // public declarations.
-func (l *loader) initExports() {
-	for _, m := range l.allModules() {
+func (l *loader) initExports(mods []*module) {
+	for _, m := range mods {
 		if m.exportSyms == nil {
 			m.exportSyms = map[string]*symbol{}
 		}
@@ -131,9 +116,8 @@ func (l *loader) initExports() {
 // resolveSymbolImports computes re-exports and the unqualified import scope.
 // Re-exports are iterated to a fixpoint because a facade may re-export another
 // facade.
-func (l *loader) resolveSymbolImports() {
-	l.initExports()
-	mods := l.allModules()
+func (l *loader) resolveSymbolImports(mods []*module) {
+	l.initExports(mods)
 
 	for changed := true; changed; {
 		changed = false
@@ -270,14 +254,14 @@ func (l *loader) allModules() []*module {
 
 // assignInternalNames decides which declarations keep their source spelling
 // and gives every other declaration a collision-free internal name.
-func (l *loader) assignInternalNames() {
+func (l *loader) assignInternalNames(mods []*module) {
 	count := map[string]int{}
-	for _, m := range l.allModules() {
+	for _, m := range mods {
 		for name := range m.symbols {
 			count[name]++
 		}
 	}
-	for _, m := range l.allModules() {
+	for _, m := range mods {
 		for name, sym := range m.symbols {
 			switch {
 			case sym.kind == symFn && name == "main" && m == l.entry:

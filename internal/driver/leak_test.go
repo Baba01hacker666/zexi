@@ -68,6 +68,7 @@ func compileLeakCase(t *testing.T, prog, want string) {
 // compiled with AddressSanitizer + LeakSanitizer, like scripts/leaks.sh, and
 // must run cleanly with its expected output.
 func TestTempStringBorrowDoesNotLeak(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping sanitizer build in short mode")
 	}
@@ -164,6 +165,7 @@ fn main() {
 // pointing at it goes away. Each case is built with ASan + LeakSanitizer, so
 // both a leaked environment and a double release (or a use after free) fail.
 func TestClosureEnvironmentsDoNotLeak(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		prog   string
@@ -279,6 +281,7 @@ fn main() {
 // leave the temporary's buffer (and every field the projection did not take)
 // allocated forever.
 func TestOwningTemporariesDoNotLeak(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		prog   string
@@ -330,6 +333,7 @@ fn main() {
 // unnoticed. Each file must run cleanly; output is not pinned here (the
 // driver's run-program tests already do that).
 func TestLeakCorpus(t *testing.T) {
+	t.Parallel()
 	files := []string{
 		"../../tests/vec.zx",
 		"../../tests/tour.zx",
