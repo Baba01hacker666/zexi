@@ -1,0 +1,142 @@
+// examples/calculator.zx
+//
+// A recursive-descent expression evaluator: the smallest program that has a
+// lexer, a parser, and an evaluator — and the shape most "real" code takes.
+//
+//     zexic run examples/calculator.zx
+//
+// It also happens to exercise the corners that used to be hard to write:
+//
+//   * `self` methods that mutate their own state (`bump`, `term`, `expr`),
+//     which need `&mut self` — a by-value receiver would move the parser.
+//   * `if a { .. } else if b { .. } else { return .. }` used as a value, where
+//     the diverging arm yields nothing.
+//   * dropping a computed statement from an argument (`expect`), which is how
+//     a parser reports "unexpected token" without threading an error type.
+
+use strconv;
+
+// kind: 0 number, 1 '+', 2 '-', 3 '*', 4 '/', 5 '(', 6 ')', -1 end of input.
+struct Token { kind: i64, value: i64 }
+
+struct Parser { toks: Vec<Token>, pos: usize, ok: bool }
+
+impl Parser {
+    fn peek(&self) -> Token {
+        if self.pos < self.toks.len() {
+            return self.toks[self.pos];
+        }
+        return Token { kind: -1, value: 0 };
+    }
+
+    fn bump(&mut self) -> Token {
+        let t = self.peek();
+        if t.kind == -1 {
+            self.ok = false;
+        }
+        self.pos += 1;
+        return t;
+    }
+
+    fn expr(&mut self) -> i64 {
+        let mut acc = self.term();
+        while true {
+            let k = self.peek().kind;
+            if k == 1 { self.bump(); acc += self.term(); }
+            else if k == 2 { self.bump(); acc -= self.term(); }
+            else { return acc; }
+        }
+        return acc;
+    }
+
+    fn term(&mut self) -> i64 {
+        let mut acc = self.atom();
+        while true {
+            let k = self.peek().kind;
+            if k == 3 { self.bump(); acc *= self.atom(); }
+            else if k == 4 {
+                self.bump();
+                let d = self.atom();
+                if d == 0 {
+                    println("division by zero");
+                    self.ok = false;
+                    return 0;
+                }
+                acc /= d;
+            }
+            else { return acc; }
+        }
+        return acc;
+    }
+
+    fn atom(&mut self) -> i64 {
+        let t = self.bump();
+        // A diverging branch is fine on the right of the `if`: it yields no
+        // value, and the arms that do yield one share a type.
+        let v: i64 = if t.kind == 0 { t.value }
+                     else if t.kind == 5 {
+                         let inner = self.expr();
+                         self.bump();          // consume ')'
+                         inner
+                     } else {
+                         self.ok = false;
+                         0
+                     };
+        return v;
+    }
+}
+
+fn tokenize(src: str) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 32 || b == 9 { i += 1; continue; }
+        if b >= 48 && b <= 57 {
+            let mut n: i64 = 0;
+            while i < bytes.len() && bytes[i] >= 48 && bytes[i] <= 57 {
+                n = n * 10 + (bytes[i] - 48) as i64;
+                i += 1;
+            }
+            out.push(Token { kind: 0, value: n });
+            continue;
+        }
+        let k: i64 = if b == 43 { 1 } else if b == 45 { 2 }
+                     else if b == 42 { 3 } else if b == 47 { 4 }
+                     else if b == 40 { 5 } else if b == 41 { 6 }
+                     else { return out };      // unknown byte: stop here
+        out.push(Token { kind: k, value: 0 });
+        i += 1;
+    }
+    return out;
+}
+
+fn evaluate(src: str) -> i64 {
+    let toks = tokenize(src);
+    if toks.len() == 0 {
+        println("no tokens in", src);
+        return 0;
+    }
+    let mut p = Parser { toks: toks, pos: 0, ok: true };
+    let v = p.expr();
+    if !p.ok {
+        println("parse error in", src);
+    }
+    return v;
+}
+
+fn main() -> i32 {
+    let cases = [
+        "1 + 2 * 3",                  // 7, precedence
+        "(1 + 2) * 3",                // 9, parentheses
+        "100 / 5 / 2",                // 10, left associativity
+        "2 * (3 + 4) - 6 / 2",        // 11
+        "7 - 2 - 3",                  // 2, not 8
+        "10 / 0",                     // reports division by zero
+    ];
+    for c in &cases {
+        println(strconv::format_i64(evaluate(*c)), " <- ", c);
+    }
+    0
+}

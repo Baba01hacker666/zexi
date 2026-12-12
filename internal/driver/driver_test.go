@@ -40,6 +40,7 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../examples/math_tools.zx",
 		"../../examples/result.zx",
 		"../../examples/enum_match.zx",
+		"../../examples/calculator.zx",
 		"../../examples/tasks.zx",
 		"../../tests/tour.zx",
 		"../../tests/structs.zx",

@@ -824,7 +824,9 @@ filesystem, OS, and regex patterns.
 Command-line arguments are builtins: `arg_count()` counts them (index 0
 is the program name) and `arg_at(i)` returns argument `i` as a `String`
 (`""` when out of range) — see `examples/args.zx`. For a complete small
-program that ties it all together, see `examples/guess.zx`.
+program that ties it all together, see `examples/guess.zx`; for a worked
+lexer + recursive-descent parser with `&mut self` methods, see
+`examples/calculator.zx`.
 
 ## 7.16 Adding native code from a library
 
