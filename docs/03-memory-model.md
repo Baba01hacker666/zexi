@@ -137,6 +137,16 @@ automatically. Lifetimes are erased before codegen.
   build|run|emit --report-bounds` prints how many checks were elided and how
   many stayed. Elision is an optimization; soundness never depends on it — an
   unprovable index still panics.
+- **`zx_bounds` is the whole cost of hand-written sort.** `bench/sort` (a
+  quicksort over a 400 000-element array, every access checked) runs in 151 ms
+  against plain C's 132 ms. Replacing `zx_bounds` with an identity function in
+  the emitted C and rebuilding makes the Zexi binary run in 132 ms — exactly the
+  C time. So there is no other overhead to chase there; the 1.14× is the check.
+  A `__builtin_expect` hint does not help (153 ms), so it is not branch
+  prediction but the dataflow itself. Closing the gap needs a relational fact,
+  not a cheaper check: the partition loop's indices are bounded by `hi`, which
+  is bounded by the array length, and today's facts only describe a loop
+  variable directly compared against a constant or a length.
 - Integer arithmetic **checks overflow in debug** (panic) and wraps in release;
   `+%`/`Wrapping<T>` would opt into wrap everywhere. Unsigned arithmetic wraps
   by definition — there is no "overflow" to report — so only signed overflow is
