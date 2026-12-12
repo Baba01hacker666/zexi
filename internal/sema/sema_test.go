@@ -56,6 +56,42 @@ fn main() -> i32 {
 	}
 }
 
+func TestUserFunctionShadowsBuiltin(t *testing.T) {
+	// A helper named after a builtin must win: `fn len(buf: &[u8])` is how one
+	// measures a C-style buffer, and the builtin would reject its argument.
+	ok, codes := check(t, `fn len(buf: &[u8]) -> i64 { return buf[0] as i64; }
+fn main() -> i32 {
+    let a: [u8; 4] = [1, 2, 3, 0];
+    println(len(&a));
+    0
+}`)
+	if !ok {
+		t.Fatalf("a user function must shadow a builtin of the same name, got %v", codes)
+	}
+
+	// The builtin is still there when nothing shadows it.
+	ok, codes = check(t, `fn main() -> i32 {
+    let s = "hello";
+    println(len(s));
+    0
+}`)
+	if !ok {
+		t.Fatalf("the builtin `len` must keep working, got %v", codes)
+	}
+
+	// And a shadowing function is checked against its own signature, so a
+	// mismatched argument is still caught rather than silently reaching the
+	// builtin.
+	ok, codes = check(t, `fn len(buf: &[u8]) -> i64 { return 0; }
+fn main() -> i32 {
+    println(len(1));
+    0
+}`)
+	if ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 against the user signature, got ok=%v codes=%v", ok, codes)
+	}
+}
+
 func TestFieldLevelMoves(t *testing.T) {
 	// Moving two different fields of one struct is legal: this is the swap
 	// pattern, and rejecting it made a whole class of ordinary code unwritable.

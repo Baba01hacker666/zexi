@@ -2519,6 +2519,14 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 		}
 		return nil
 	}
+	// A function the program declares wins over the builtin of the same name.
+	// Otherwise a perfectly reasonable helper — `fn len(buf: &[u8]) -> i64` to
+	// measure a C-style buffer — would be shadowed by the builtin and rejected
+	// for having an argument the builtin does not accept. The builtins below
+	// stay reachable under their own names as long as nothing shadows them.
+	if _, shadowed := c.info.Fns[name]; shadowed {
+		return c.inferCallToFn(x, name, expected)
+	}
 	if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
 		return c.inferPrint(x)
 	}
@@ -2651,8 +2659,7 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 		}
 		return ft.Ret
 	}
-	fn, ok := c.info.Fns[name]
-	if !ok {
+	if _, ok := c.info.Fns[name]; !ok {
 		// A bare variant name (`Ok(x)`, `Some(x)`) resolves against the
 		// expected enum type, so the examples read naturally.
 		if t := c.inferBareVariantCtor(x, name, expected); t != nil {
@@ -2663,6 +2670,22 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 			cands = append(cands, n)
 		}
 		c.errAt(x.Callee, "E0425", "cannot find function `%s` in this scope%s", name, suggest.Name(name, cands))
+		for _, a := range x.Args {
+			c.checkExpr(a, nil)
+		}
+		return nil
+	}
+	return c.inferCallToFn(x, name, expected)
+}
+
+// inferCallToFn checks a call to a top-level function the program declares.
+// A user function with a builtin's name takes precedence over the builtin, so
+// this runs before the builtin switch when the name is already known.
+func (c *checker) inferCallToFn(x *ast.CallExpr, name string, expected *types.Type) *types.Type {
+	fn, ok := c.info.Fns[name]
+	if !ok {
+		// Callers check this first; keep the diagnostic honest if one does not.
+		c.errAt(x.Callee, "E0425", "cannot find function `%s` in this scope", name)
 		for _, a := range x.Args {
 			c.checkExpr(a, nil)
 		}
