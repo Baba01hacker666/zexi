@@ -1215,6 +1215,15 @@ func (c *checker) makeFnInner(d *ast.FnDecl, recv *types.Type) *Fn {
 		fn.Ret = c.resolveType(d.Ret)
 	}
 	if fn.Ret == nil {
+		// An unresolvable return type was already reported (E0412). Record it as
+		// `Invalid` rather than `()`, so the body check does not pile a false
+		// "this function returns `()`, so `return` cannot take a value" on top of
+		// every `return value` in it: one missing type used to produce one real
+		// error and one phantom error per return.
+		if d.Ret != nil {
+			fn.Ret = types.InvalidT
+			return fn
+		}
 		fn.Ret = types.UnitT
 	}
 	// A body-less function must be extern/FFI.
@@ -5669,6 +5678,11 @@ func (c *checker) inferJump(x *ast.JumpExpr) *types.Type {
 			return types.NeverT
 		}
 		vt := c.checkExpr(x.Val, c.cur.Ret)
+		if c.cur.Ret.Kind == types.Invalid || (vt != nil && vt.Kind == types.Invalid) {
+			// The return type did not resolve (already reported); do not pile a
+			// mismatch on top of it.
+			return types.NeverT
+		}
 		if c.cur.Ret.Kind == types.Unit {
 			if vt != nil && vt.Kind != types.Unit && vt.Kind != types.Never {
 				c.errAt(x.Val, "E0308", "this function returns `()`, so `return` cannot take a value")

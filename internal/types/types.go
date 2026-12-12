@@ -149,6 +149,10 @@ var (
 	CharT  = &Type{Kind: Char}
 	StrT   = &Type{Kind: Str}
 	NeverT = &Type{Kind: Never}
+	// InvalidT stands for a type that could not be resolved. The error has
+	// already been reported, so later checks must stay quiet about it instead of
+	// reporting a cascade of consequential errors.
+	InvalidT = &Type{Kind: Invalid}
 	I32T   = &Type{Kind: I32}
 	I64T   = &Type{Kind: I64}
 	F64T   = &Type{Kind: F64}

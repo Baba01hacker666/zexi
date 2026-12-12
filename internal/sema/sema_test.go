@@ -848,6 +848,31 @@ func TestAssociatedFunctions(t *testing.T) {
 	}
 }
 
+// TestUnresolvedReturnTypeDoesNotCascade pins that an unknown return type
+// produces exactly the E0412 that names it, and no phantom mismatch on every
+// `return value` in the body. Without this, one missing `use` produced one real
+// error plus one "this function returns `()`" per return statement, which buried
+// the cause (found in examples/http_server.zx: 36 phantom errors).
+func TestUnresolvedReturnTypeDoesNotCascade(t *testing.T) {
+	src := "fn f() -> Answer {\n    return Answer::text(403, \"no\");\n}\nfn main() -> i32 { 0 }\n"
+	ok, codes := check(t, src)
+	if ok {
+		t.Fatal("expected the unresolved type to be reported")
+	}
+	if !has(codes, "E0412") {
+		t.Fatalf("expected E0412, got %v", codes)
+	}
+	for _, c := range codes {
+		if c == "E0308" {
+			t.Fatalf("phantom E0308 on top of the unresolved return type (got %v)", codes)
+		}
+	}
+	// The real diagnostic must survive: a `()` function returning a value.
+	if ok, codes := check(t, "fn g() { return 5; }\nfn main() -> i32 { g(); 0 }"); ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 for a value returned from `()`, got %v", codes)
+	}
+}
+
 // TestBreakValues covers `break <expr>` as the value of a `loop`.
 func TestBreakValues(t *testing.T) {
 	accepted := []struct{ name, src string }{
