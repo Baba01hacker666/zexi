@@ -271,6 +271,13 @@ func (g *gen) emitPrefix() {
 	// `keys_vec`/`values_vec` materialize a Vec of the map's key or value type,
 	// which no source type mentions; collect them once the maps are known.
 	g.collectMapVecTypes()
+	// The `&[u8]` view that String::from_bytes/as_bytes use appears in no
+	// declared type, so register it only for a program that has Strings at all
+	// (any such call needs one). Gating keeps String-free programs as small as
+	// before: examples/hello.zx must not grow the entire String runtime.
+	if g.hasString {
+		g.seedByteSlice()
+	}
 	g.collectDropTypes()
 	g.runtime()
 	g.typeDefs()
@@ -760,6 +767,22 @@ func (g *gen) emitArrayDef(name string, t *types.Type) {
 	}
 	g.w.indent--
 	g.w.line("};")
+}
+
+// seedByteSlice registers the `&[u8]` view the String helpers take and return.
+// It appears in no declared type — `String::from_bytes(&v)` and `s.as_bytes()`
+// are builtins — so walking the program's types cannot find it, yet the emitted
+// call names `zx_slice_u8`.
+func (g *gen) seedByteSlice() {
+	st := &types.Type{Kind: types.Slice, Elem: types.U8T}
+	name := sliceTypeName(st)
+	g.hasString = true
+	if g.sliceSeen[name] {
+		return
+	}
+	g.sliceSeen[name] = true
+	g.slices[name] = st
+	g.sliceOrder = append(g.sliceOrder, name)
 }
 
 // collectArrayTypes walks every type reachable from the program and records the

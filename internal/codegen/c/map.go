@@ -223,8 +223,10 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		case types.Str:
 			g.w.line(`return (size_t)zx_hash_fnv((const unsigned char *)key, strlen(key));`)
 		case types.StringKind:
-			g.w.line("const char *s = zx_string_as_str(&key);")
-			g.w.line(`return (size_t)zx_hash_fnv((const unsigned char *)s, strlen(s));`)
+			// Hash the String's own length, not strlen: a key may contain an
+			// embedded NUL, and the borrowed-key lookup hashes the full byte
+			// range, so both sides have to agree.
+			g.w.line("return (size_t)zx_hash_fnv((const unsigned char *)key.ptr, key.len);")
 		default:
 			g.w.line("return (size_t)zx_hash_mix((uint64_t)key);")
 		}
@@ -236,7 +238,7 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		case types.Str:
 			g.w.line(`return strcmp(a, b) == 0;`)
 		case types.StringKind:
-			g.w.line(`return strcmp(zx_string_as_str(&a), zx_string_as_str(&b)) == 0;`)
+			g.w.line("return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);")
 		default:
 			g.w.line("return a == b;")
 		}
@@ -419,18 +421,33 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		g.w.line("")
 		g.w.line("/* Borrowed-key lookups for maps keyed by String: hash and compare over")
 		g.w.line(" * the bytes of the borrowed `str`, with no key allocation. */")
+		// The lookup key's length is measured once and reused: the hash needs
+		// it, and comparing against the stored key can use the String's own
+		// length instead of calling strcmp, which would measure the stored key
+		// on every probe. A length mismatch settles most mismatches without
+		// touching memory.
 		g.w.line("static int zx_hashmap_get_strkey_%s(%s *m, const char *key, %s **out) {", mn, mn, vt)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) & (m->cap - 1);")
-		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) & (m->cap - 1);")
+		g.w.line("    size_t keylen = strlen(key);")
+		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, keylen) & (m->cap - 1);")
+		g.w.line("    while (m->entries[idx].used) {")
+		g.w.line("        const zx_String *k = &m->entries[idx].key;")
+		g.w.line("        if (k->len == keylen && memcmp(k->ptr, key, keylen) == 0) break;")
+		g.w.line("        idx = (idx + 1) & (m->cap - 1);")
+		g.w.line("    }")
 		g.w.line("    if (!m->entries[idx].used) return 0;")
 		g.w.line("    *out = &m->entries[idx].value;")
 		g.w.line("    return 1;")
 		g.w.line("}")
 		g.w.line("static int zx_hashmap_contains_strkey_%s(%s *m, const char *key) {", mn, mn)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) & (m->cap - 1);")
-		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) & (m->cap - 1);")
+		g.w.line("    size_t keylen = strlen(key);")
+		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, keylen) & (m->cap - 1);")
+		g.w.line("    while (m->entries[idx].used) {")
+		g.w.line("        const zx_String *k = &m->entries[idx].key;")
+		g.w.line("        if (k->len == keylen && memcmp(k->ptr, key, keylen) == 0) break;")
+		g.w.line("        idx = (idx + 1) & (m->cap - 1);")
+		g.w.line("    }")
 		g.w.line("    return m->entries[idx].used;")
 		g.w.line("}")
 	}

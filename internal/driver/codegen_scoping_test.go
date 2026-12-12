@@ -881,6 +881,29 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestHashMapKeyWithNUL pins that a String key containing an embedded NUL is
+// distinct from its prefix. The runtime compares length + memcmp, so `"A\0B"`
+// and `"A"` are different keys — a strcmp-based comparison would conflate them.
+func TestHashMapKeyWithNUL(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(65); raw.push(0); raw.push(66);
+    let k = String::from_bytes(&raw);
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("A"), 1);
+    m.insert(k, 2);
+    println(m.len());
+    println(m.contains_str("A"), m.contains_str("AB"));
+}
+`
+	want := "2\ntrue false\n"
+	wantOutput(t, "hashmap_nul_key", src, want)
+}
+
 // TestGenericFnClosureArgument pins a closure passed to a generic function
 // whose parameter is `fn(T, T) -> bool`. The template's type is not yet
 // concrete, so the closure never got a target type and the call was rejected
