@@ -2557,6 +2557,40 @@ func (g *gen) textDecl(buf string, e ast.Expr) string {
 // from an owning `String`. Temporary `String` arguments are bound to locals
 // inside a statement expression so their buffers outlive the call and are then
 // freed. When retType is "", the call is emitted as a statement.
+// stabilizeArgs pins the evaluation point of every argument when one of them
+// moves an owned value out of a place. C leaves argument order unspecified, so
+// `take(p.name.clone(), p)` could move `p` first and hand the callee a cleared
+// string; the same shape appears in `m.insert(st.name.clone(), st)`. When any
+// argument emits a move, all of them are bound to temporaries in source order,
+// the call reads those, and the temporaries that were moved out are cleared
+// afterwards — a by-value pass transfers ownership, so clearing is what keeps
+// the destructor a no-op rather than a double free.
+func (g *gen) stabilizeArgs(ps []string, ts []*types.Type) (decls, call, clears []string, ok bool) {
+	if len(ps) < 2 {
+		return nil, ps, nil, false
+	}
+	moves := false
+	for _, p := range ps {
+		if strings.Contains(p, "zx_move_") {
+			moves = true
+			break
+		}
+	}
+	if !moves {
+		return nil, ps, nil, false
+	}
+	call = make([]string, len(ps))
+	for i, p := range ps {
+		tm := g.tmpName()
+		decls = append(decls, ctype(ts[i])+" "+tm+" = "+p+";")
+		call[i] = tm
+		if strings.Contains(p, "zx_move_") {
+			clears = append(clears, "memset(&"+tm+", 0, sizeof("+tm+"));")
+		}
+	}
+	return decls, call, clears, true
+}
+
 func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, call func(ps []string) string, variadic bool) string {
 	ps := make([]string, len(args))
 	var decls, drops []string
@@ -2600,6 +2634,16 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		drops = append(drops, g.argPost[beforePost:]...)
 		g.argPre, g.argPost = g.argPre[:beforePre], g.argPost[:beforePost]
 	}
+	gts := make([]*types.Type, len(args))
+	for i, e := range args {
+		gts[i] = g.info.TypeOf(e)
+	}
+	var clears []string
+	if sdecls, sps, sclears, ok := g.stabilizeArgs(ps, gts); ok {
+		decls = append(decls, sdecls...)
+		clears = sclears
+		ps = sps
+	}
 	if len(decls) == 0 && len(drops) == 0 {
 		return call(ps)
 	}
@@ -2614,11 +2658,17 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		for _, d := range drops {
 			b.WriteString(d + " ")
 		}
+		for _, d := range clears {
+			b.WriteString(d + " ")
+		}
 		b.WriteString(r + "; })")
 		return b.String()
 	}
 	b.WriteString(call(ps) + "; ")
 	for _, d := range drops {
+		b.WriteString(d + " ")
+	}
+	for _, d := range clears {
 		b.WriteString(d + " ")
 	}
 	b.WriteString("(void)0; })")
