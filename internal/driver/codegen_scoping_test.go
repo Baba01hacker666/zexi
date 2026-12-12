@@ -881,6 +881,35 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestDivergingIfBranchValue pins `if c { v } else { return }` used as a value.
+// The diverging branch yields no value, so codegen must not assign its statement
+// expression to the result temp: that emitted `void value not ignored` and the
+// C step failed, and the sema side had reported the inner `if` against the wrong
+// type first.
+func TestDivergingIfBranchValue(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn classify(x: i64) -> i64 {
+    let k: i64 = if x == 1 { 10 } else if x == 2 { return 99 } else { 30 };
+    return k;
+}
+
+fn pick(flag: bool) -> String {
+    let s: String = if flag { String::from("yes") } else { return String::from("early") };
+    return s;
+}
+
+fn main() {
+    println(classify(1), classify(2), classify(3));
+    println(pick(true), pick(false));
+}
+`
+	want := "10 99 30\nyes early\n"
+	wantOutput(t, "diverging_if_value", src, want)
+}
+
 // TestVecSwapAndElementMoves pins two things that go together: `Vec::swap`
 // exchanges elements without moving them, and moving one *element* out of a Vec
 // leaves the others readable. Before, `let a = v[0]; let b = v[1];` was a

@@ -2813,23 +2813,43 @@ func (g *gen) ifValue(x *ast.IfExpr) string {
 	tmp := g.tmpName()
 	sub := &writer{indent: g.w.indent + 1}
 	sub.line("%s %s;", ctype(t), tmp)
+	// A branch that diverges (`return`, `break`, `panic`) produces no value: its
+	// statement expression ends in `(void)0`, so assigning it to `tmp` would be
+	// "void value not ignored". Emit it as a plain statement instead.
+	thenDiverges := diverges(g.info.TypeOf(x.Then))
 	sub.line("if (%s) {", g.value(x.Cond))
 	sub.indent++
-	sub.line("%s = %s;", tmp, g.branchValue(x.Then))
+	if thenDiverges {
+		sub.line("%s;", g.branchValue(x.Then))
+	} else {
+		sub.line("%s = %s;", tmp, g.branchValue(x.Then))
+	}
 	sub.indent--
 	var elseV string
+	elseDiverges := false
 	if blk, ok := x.Else.(*ast.Block); ok {
 		elseV = g.branchValue(blk)
+		elseDiverges = diverges(g.info.TypeOf(blk))
 	} else {
 		elseV = g.value(x.Else)
+		elseDiverges = diverges(g.info.TypeOf(x.Else))
 	}
 	sub.line("} else {")
 	sub.indent++
-	sub.line("%s = %s;", tmp, elseV)
+	if elseDiverges {
+		sub.line("%s;", elseV)
+	} else {
+		sub.line("%s = %s;", tmp, elseV)
+	}
 	sub.indent--
 	sub.line("}")
 	sub.line("%s;", tmp)
 	return "({ " + sub.b.String() + " })"
+}
+
+// diverges reports whether a branch type never produces a value.
+func diverges(t *types.Type) bool {
+	return t != nil && (t.Kind == types.Never || t.Kind == types.Invalid)
 }
 
 // branchValue emits a block's value: statements followed by the tail as a

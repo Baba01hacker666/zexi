@@ -5412,7 +5412,16 @@ func (c *checker) inferIf(x *ast.IfExpr, expected *types.Type) *types.Type {
 		}
 		return types.UnitT
 	}
-	elseT := c.checkExpr(x.Else, thenT)
+	// An `else if` chain is one expression: the inner `if` must be compared
+	// against the *expected* type, not against this branch's type. Otherwise
+	// `if a { x } else if b { return } else { y }` compared the inner `if`
+	// (`never` once its else returns) with `x`'s type and reported a mismatch,
+	// and codegen then dropped the `return` on the floor.
+	want := thenT
+	if expected != nil {
+		want = expected
+	}
+	elseT := c.checkExpr(x.Else, want)
 	// A diverging branch takes on the type of the other branch.
 	if thenT.Kind == types.Never && elseT.Kind == types.Never {
 		return types.NeverT
