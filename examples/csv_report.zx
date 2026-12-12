@@ -1,0 +1,132 @@
+# csv_report.zx — read a CSV file and print a small report.
+#
+#     zexic run examples/csv_report.zx sales.csv
+#
+# Exercises the pieces a data-wrangling script reaches for: HashMap grouping,
+# parsed numbers with real error paths, checked Vec access, slice borrowing
+# into the stdlib, and sorting. Every failure is reported rather than swallowed.
+
+use fs;
+use text;
+use strconv;
+use fmt;
+
+struct Sale {
+    region: String,
+    units: i64,
+    revenue: f64,
+}
+
+# parse_line splits one CSV record into a Sale. The header row is skipped by
+# the caller, so an unexpected shape is a real error worth reporting.
+fn parse_line(line: str) -> Result<Sale, String> {
+    let cells = text::split(line, ",");
+    if cells.len() != 3 {
+        return Err(f"expected 3 columns, found {cells.len()}");
+    }
+    let units = match strconv::parse_i64(cells[1].as_str()) {
+        Some(n) => n,
+        None => return Err(f"bad units: {cells[1]}"),
+    };
+    let revenue = match strconv::parse_f64(cells[2].as_str()) {
+        Some(x) => x,
+        None => return Err(f"bad revenue: {cells[2]}"),
+    };
+    return Ok(Sale { region: cells[0].clone(), units: units, revenue: revenue });
+}
+
+fn main() -> i32 {
+    if arg_count() < 2 {
+        eprintln("usage: csv_report.zx <file.csv>");
+        return 2;
+    }
+    let raw = match fs::read(arg_at(1)) {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln(f"cannot read {arg_at(1)}");
+            return 1;
+        }
+    };
+
+    let mut sales: Vec<Sale> = Vec::new();
+    let mut line_no: i64 = 0;
+    let mut bad: i64 = 0;
+
+    let lines = text::lines(raw.as_str());
+    for line in &lines {
+        line_no += 1;
+        if line_no == 1 || text::is_blank(line.as_str()) {
+            continue;
+        }
+        match parse_line(line.as_str()) {
+            Ok(s) => sales.push(s),
+            Err(e) => {
+                println(f"line {line_no}: {e}");
+                bad += 1;
+            }
+        }
+    }
+
+    if sales.is_empty() {
+        println("no usable rows");
+        return 1;
+    }
+
+    # Group by region: units and revenue totals, in first-seen order.
+    let mut order: Vec<String> = Vec::new();
+    let mut units_by: HashMap<String, i64> = HashMap::new();
+    let mut revenue_by: HashMap<String, f64> = HashMap::new();
+    for s in &sales {
+        let key = s.region.clone();
+        if !units_by.contains_key(key.clone()) {
+            order.push(key.clone());
+        }
+        let u = match units_by.get_str(key.as_str()) {
+            Some(n) => *n,
+            None => 0,
+        };
+        let r = match revenue_by.get_str(key.as_str()) {
+            Some(x) => *x,
+            None => 0.0,
+        };
+        units_by.insert(key.clone(), u + s.units);
+        revenue_by.insert(key, r + s.revenue);
+    }
+
+    # Rank regions by revenue, highest first.
+    let mut ranked: Vec<String> = Vec::new();
+    for r in &order {
+        ranked.push(r.clone());
+    }
+    let mut i: usize = 1;
+    while i < ranked.len() {
+        let mut j = i;
+        while j > 0 {
+            let a = revenue_by.get_str(ranked[j - 1].as_str()).unwrap();
+            let b = revenue_by.get_str(ranked[j].as_str()).unwrap();
+            if *a >= *b {
+                break;
+            }
+            let tmp = ranked[j - 1].clone();
+            ranked[j - 1] = ranked[j].clone();
+            ranked[j] = tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+
+    let mut total_units: i64 = 0;
+    let mut total_revenue: f64 = 0.0;
+    println(fmt::pad_right("region", 10, ' ') + fmt::pad_left("units", 8, ' ') + fmt::pad_left("revenue", 12, ' '));
+    for region in &ranked {
+        let u = *units_by.get_str(region.as_str()).unwrap();
+        let r = *revenue_by.get_str(region.as_str()).unwrap();
+        total_units += u;
+        total_revenue += r;
+        println(fmt::pad_right(region.as_str(), 10, ' ') + fmt::pad_left(strconv::itoa(u).as_str(), 8, ' ') + fmt::pad_left(strconv::format_f64(r, 2).as_str(), 12, ' '));
+    }
+
+    println(f"rows: {sales.len()} ok, {bad} bad");
+    println(f"totals: {total_units} units, {total_revenue} revenue");
+    0
+}

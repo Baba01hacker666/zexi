@@ -912,3 +912,65 @@ func TestHashMapSnapshot(t *testing.T) {
 	want := "3 3\n6\n3\n"
 	wantOutput(t, "map_snapshot", src, want)
 }
+
+// TestCSVReport exercises the pieces a data-wrangling script reaches for, in
+// one program: parsed numbers with real error paths, `HashMap` grouping and
+// snapshotting, checked `Vec` access, slice borrowing, and padded formatting.
+// It is the shape of program that found the interpolation bug, so it stays as
+// an end-to-end check rather than a unit test of each part.
+func TestCSVReport(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use text;
+use strconv;
+use fmt;
+
+struct Sale { region: String, units: i64, revenue: f64 }
+
+fn parse_line(line: str) -> Result<Sale, String> {
+    let cells = text::split(line, ",");
+    if cells.len() != 3 {
+        return Err(String::from("expected 3 columns"));
+    }
+    let units = match strconv::parse_i64(cells[1].as_str()) {
+        Some(n) => n,
+        None => return Err(String::from("bad units")),
+    };
+    let revenue = match strconv::parse_f64(cells[2].as_str()) {
+        Some(x) => x,
+        None => return Err(String::from("bad revenue")),
+    };
+    return Ok(Sale { region: cells[0].clone(), units: units, revenue: revenue });
+}
+
+fn main() -> i32 {
+    let raw = "region,units,revenue\nnorth,10,120.5\nsouth,4,44.25\nnorth,5,60.0\nbroken,x,1\n";
+    let mut sales: Vec<Sale> = Vec::new();
+    let mut bad: i64 = 0;
+    let lines = text::lines(raw);
+    let mut n: i64 = 0;
+    for line in &lines {
+        n += 1;
+        if n == 1 || text::is_blank(line.as_str()) { continue; }
+        match parse_line(line.as_str()) {
+            Ok(s) => sales.push(s),
+            Err(_) => bad += 1,
+        }
+    }
+    let mut units_by: HashMap<String, i64> = HashMap::new();
+    for s in &sales {
+        let k = s.region.clone();
+        let prev = match units_by.get_str(k.as_str()) { Some(v) => *v, None => 0 };
+        units_by.insert(k, prev + s.units);
+    }
+    let keys = units_by.keys_vec();
+    let mut total: i64 = 0;
+    for k in &keys { total += *units_by.get_str(k.as_str()).unwrap(); }
+    println(fmt::pad_right("done", 8, '.'), sales.len(), bad, total);
+    0
+}
+`
+	wantOutput(t, "csv_report", src, "done.... 3 1 19\n")
+}

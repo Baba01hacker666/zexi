@@ -1222,6 +1222,32 @@ func matchingBrace(src string, i int) int {
 	return -1
 }
 
+// hasFormatSpec reports whether an interpolation hole looks like `expr:spec`,
+// the format-spec form other languages use. A colon inside brackets or quotes
+// is part of the expression (`a[b ? 1 : 2]`, `{"x:y"}`), so those are skipped.
+func hasFormatSpec(inner string) bool {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		switch {
+		case quote != 0:
+			if ch == quote && (i == 0 || inner[i-1] != '\\') {
+				quote = 0
+			}
+		case ch == '"' || ch == '\'':
+			quote = ch
+		case ch == '(' || ch == '[' || ch == '{':
+			depth++
+		case ch == ')' || ch == ']' || ch == '}':
+			depth--
+		case ch == ':' && depth == 0:
+			return true
+		}
+	}
+	return false
+}
+
 // parseInterpHole parses the inside of one `{...}` hole as an expression.
 // innerOff is the hole's byte offset within the f-string's inner text.
 func (p *parser) parseInterpHole(inner string, tok token.Token, innerOff int) ast.Expr {
@@ -1244,7 +1270,14 @@ func (p *parser) parseInterpHole(inner string, tok token.Token, innerOff int) as
 	sub := &parser{fileID: tok.Pos.FileID, src: []byte(inner), toks: toks}
 	e := sub.parseExpr()
 	if len(lx.Errors()) > 0 || len(sub.errs) > 0 || !sub.at(token.KindEOF) || e == nil {
-		p.errf(tok, "E0202", "invalid expression in string interpolation")
+		// A trailing `:...` is Python/Rust format-spec syntax, which Zexi does
+		// not have. Saying "invalid expression" for it sends the reader looking
+		// for a bug in the expression, so name the real problem.
+		if hasFormatSpec(inner) {
+			p.errf(tok, "E0202", "interpolation does not take a format spec (`:...`); format with `fmt::pad_left`/`pad_right`, or interpolate the value alone")
+		} else {
+			p.errf(tok, "E0202", "invalid expression in string interpolation")
+		}
 		return &ast.LiteralExpr{Kind: token.KindInteger, Text: "0", Sp: token.Span{Start: tok.Pos.Offset, End: tok.End}}
 	}
 	return e
