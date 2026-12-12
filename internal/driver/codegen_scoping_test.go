@@ -881,6 +881,33 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestStringFromBytes pins `String::from_bytes`. A lexer or decoder builds its
+// output in a byte buffer; without this the only way to turn those bytes into an
+// owned String was a NUL-terminated C pointer. Embedded NULs must survive (they
+// are bytes, not terminators), and a `&Vec<u8>` must unsize to `&[u8]`.
+func TestStringFromBytes(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let empty: Vec<u8> = Vec::new();
+    println(String::from_bytes(&empty).len());
+
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(65); raw.push(0); raw.push(66);
+    let b = String::from_bytes(&raw);
+    println(b.len(), b.as_bytes()[1]);
+
+    let s = "hello";
+    println(String::from_bytes(s.as_bytes()).as_str());
+    println(String::from_bytes(s.as_bytes()[1..4]).as_str());
+}
+`
+	want := "0\n3 0\nhello\nell\n"
+	wantOutput(t, "string_from_bytes", src, want)
+}
+
 // TestSortStrings pins `sort::str`. The stdlib could sort i64 and f64 but not
 // strings, so a program with a list of names had to hand-roll a comparison sort.
 // Byte order is also pinned: same order String equality uses, so equal strings

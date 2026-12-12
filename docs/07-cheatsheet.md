@@ -352,6 +352,7 @@ let greeting = "hi, " + s + "!";   // `+` concatenates any mix of `str`/`String`
 let report = "lines: " + 12 + " (" + true + ")";  // numbers/bool/char are rendered
 s += 3;                // `+=` appends; a number is rendered as text
 let t = s.clone();     // deep copy
+let fromb = String::from_bytes("abc".as_bytes());  // bytes -> owned String
 let u = s;             // move: `s` is unusable afterwards (E0382)
 ```
 

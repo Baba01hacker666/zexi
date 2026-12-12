@@ -655,6 +655,19 @@ static zx_slice_u8 zx_string_as_bytes(const zx_String *s) {
     r.len = s->len;
     return r;
 }
+
+/* Copy a byte slice into a new owned String. The bytes need not be
+   NUL-terminated and may contain any byte value. */
+static zx_String zx_string_from_bytes(zx_slice_u8 b) {
+    zx_String s;
+    s.len = b.len;
+    s.ptr = (char *)malloc(s.len + 1);
+    if (!s.ptr) zx_panicf("out of memory");
+    if (s.len) memcpy(s.ptr, b.ptr, s.len);
+    s.ptr[s.len] = 0;
+    s.cap = s.len + 1;
+    return s;
+}
 `
 
 // constCType renders a constant's type with `const` attached exactly once.
@@ -3093,8 +3106,13 @@ func cQuote(s string) string {
 // stringCtorValue emits the builtin `String` constructors.
 func (g *gen) stringCtorValue(x *ast.CallExpr, name string) string {
 	var wants []*types.Type
-	if name == "from" {
+	switch name {
+	case "from":
 		wants = []*types.Type{types.StrT}
+	case "from_bytes":
+		// A byte slice parameter, so `String::from_bytes(&v)` accepts a
+		// `Vec<u8>` through the usual `&Vec<T>` -> `&[T]` coercion.
+		wants = []*types.Type{{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}}
 	}
 	return g.withArgs(x.Args, wants, "zx_String", func(ps []string) string {
 		return "zx_string_" + name + "(" + strings.Join(ps, ", ") + ")"

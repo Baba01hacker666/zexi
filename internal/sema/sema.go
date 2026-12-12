@@ -3508,6 +3508,10 @@ var stringCtorSig = map[string][]*types.Type{
 	"new":           nil,
 	"from":          {types.StrT},
 	"with_capacity": {types.UsizeT},
+	// from_bytes copies a byte slice, so a buffer assembled by hand (a lexer's
+	// scratch space, a decoder's output) becomes an ordinary String without
+	// going through a NUL-terminated pointer.
+	"from_bytes": {{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}},
 }
 
 // inferStringCtor checks `String::new()`, `String::from(str)`, and

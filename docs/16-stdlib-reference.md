@@ -382,6 +382,7 @@ input, while `hex_decode_bytes`/`base64_decode_bytes` return
 | `arg_count()` / `arg_at(i)` | command-line arguments (`arg_at` returns `String`) |
 | `project_dir()` | directory of the entry file, baked into the binary |
 | `String::from`, `Vec::new`, `HashMap::new` | container constructors |
+| `String::from_bytes(&bytes)` | copy a `&[u8]` / `&Vec<u8>` into an owned `String`; embedded NULs are kept as bytes |
 | `s.push_str(a, b, ...)` | append one or more `str` arguments in order (a `String` argument is borrowed) |
 | `HashMap::get_str(key: str)`, `HashMap::contains_str(key: str)` | borrowed-key lookups on `HashMap<String, V>` (no key allocation) |
 | `HashMap::keys_vec()`, `HashMap::values_vec()` | snapshot every key or value into a fresh `Vec` (there is no map iterator) |
