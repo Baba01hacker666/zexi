@@ -36,6 +36,13 @@ func (g *gen) collectVecTypes() {
 		}
 		switch t.Kind {
 		case types.VecKind:
+			// A Vec of Strings needs the zx_String typedef even when the program
+			// never names a String itself: the element type appears in the
+			// generated struct and helpers (this is how `sort::str` reaches a
+			// program whose only String use is behind the stdlib's signature).
+			if t.Elem != nil && (t.Elem.Kind == types.StringKind || t.Elem.NeedsDrop()) {
+				g.hasString = true
+			}
 			name := vecTypeName(t)
 			if g.vecSeen[name] {
 				return
@@ -100,6 +107,32 @@ func (g *gen) collectVecTypes() {
 	}
 }
 
+// collectMapVecTypes seeds the `Vec` types that `HashMap::keys_vec` and
+// `values_vec` return. Those never appear in the source, so without this the
+// generated map helpers would name a Vec type whose struct and push/reserve
+// helpers were never emitted. It must run after collectMapTypes has filled
+// mapOrder, and before typeDefs freezes the ordering.
+func (g *gen) collectMapVecTypes() {
+	for _, name := range g.mapOrder {
+		m := g.maps[name]
+		for _, elem := range []*types.Type{m.Key, m.Val} {
+			if elem == nil || elem.Kind == types.Invalid {
+				continue
+			}
+			t := &types.Type{Kind: types.VecKind, Elem: elem}
+			vn := vecTypeName(t)
+			if g.vecSeen[vn] {
+				continue
+			}
+			g.vecSeen[vn] = true
+			g.vecs[vn] = t
+			g.vecOrder = append(g.vecOrder, vn)
+			// The element type may itself own a Vec or a map.
+			g.hasPanic = true
+		}
+	}
+}
+
 // vecForwardDecls emits the incomplete typedefs. They must precede every struct
 // definition, because a struct may hold a Vec by value.
 func (g *gen) vecForwardDecls() {
@@ -143,6 +176,7 @@ func (g *gen) vecRuntimeProtos() {
 		g.w.line("%s%s zx_vec_remove_%s(%s *v, size_t i);", link, et, name, name)
 		g.w.line("%s%s zx_vec_swap_remove_%s(%s *v, size_t i);", link, et, name, name)
 		g.w.line("%svoid zx_vec_insert_%s(%s *v, size_t i, %s x);", link, name, name, et)
+		g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j);", link, name, name)
 		g.w.line("%svoid zx_vec_truncate_%s(%s *v, size_t n);", link, name, name)
 		if t.Elem.IsCopy() {
 			g.w.line("%s%s zx_vec_clone_%s(const %s *v);", link, name, name, name)
@@ -240,6 +274,50 @@ func (g *gen) emitVecRuntime(name string, t *types.Type) {
 	g.w.line("}")
 	g.w.line("")
 
+	// Element equality, emitted once per Vec element type, field-wise: a
+	// struct may hold a String, whose pointer is not its value, so a byte
+	// comparison would report two equal elements as different.
+	g.w.line("%sint zx_vec_elem_eq_%s(const void *pa, const void *pb) {", lp, name)
+	g.w.line("    const %s *a = (const %s *)pa;", et, et)
+	g.w.line("    const %s *b = (const %s *)pb;", et, et)
+	g.w.line("    return %s;", g.valueEq(t.Elem, "(*a)", "(*b)"))
+	g.w.line("}")
+	g.w.line("")
+
+	g.w.line("%svoid zx_vec_reverse_%s(%s *v) {", lp, name, name)
+	g.w.line("    if (v->len < 2) return;")
+	g.w.line("    size_t i = 0, j = v->len - 1;")
+	g.w.line("    while (i < j) { %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t; i++; j--; }", et)
+	g.w.line("}")
+	g.w.line("")
+
+	g.w.line("%sint64_t zx_vec_index_of_%s(const %s *v, %s needle) {", lp, name, name, et)
+	g.w.line("    for (size_t i = 0; i < v->len; i++) {")
+	g.w.line("        if (zx_vec_elem_eq_%s(&v->ptr[i], &needle)) return (int64_t)i;", name)
+	g.w.line("    }")
+	g.w.line("    return -1;")
+	g.w.line("}")
+	g.w.line("")
+	if t.Elem.Kind == types.StringKind {
+		// A borrowed needle: compare in place, no String allocated.
+		g.w.line("%sint64_t zx_vec_index_of_str_%s(const %s *v, const char *needle) {", lp, name, name)
+		g.w.line("    size_t n = strlen(needle);")
+		g.w.line("    for (size_t i = 0; i < v->len; i++) {")
+		g.w.line("        const zx_String *k = &v->ptr[i];")
+		g.w.line("        if (k->len == n && memcmp(k->ptr, needle, n) == 0) return (int64_t)i;")
+		g.w.line("    }")
+		g.w.line("    return -1;")
+		g.w.line("}")
+		g.w.line("")
+	}
+
+	g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j) {", lp, name, name)
+	g.w.line(`    if (i >= v->len || j >= v->len) zx_panicf("swap index out of bounds");`)
+	g.w.line("    if (i == j) return;")
+	g.w.line("    %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t;", et)
+	g.w.line("}")
+	g.w.line("")
+
 	g.w.line("%svoid zx_vec_truncate_%s(%s *v, size_t n) {", lp, name, name)
 	g.w.line("    if (n >= v->len) return;")
 	if dropElem {
@@ -300,6 +378,36 @@ func vecBorrowedReceiver(t *types.Type) bool {
 	return t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr)
 }
 
+// hoistRecv binds an owning receiver expression to a local in the enclosing
+// scope: the temporary then outlives any borrow the method hands back, and its
+// destructor runs at scope exit, after the call's value has been used. Inside a
+// value-position sub-writer (a match or if arm) the local could not outlive the
+// expression, so those contexts keep an expression-local temporary instead; the
+// flag is false there and the caller binds the drop inside the statement
+// expression.
+func (g *gen) hoistRecv(e ast.Expr) (string, bool) {
+	if g.subExpr != 0 || g.borrowOutlives != 0 {
+		return "", false
+	}
+	return g.materialize(e), true
+}
+
+// tempRecv assembles a statement expression whose value is `val`, evaluated
+// while a temporary receiver holding `epilogue`'s destructor is alive. Both
+// orderings matter: the drop has to run after `val` (otherwise the destroyed
+// receiver becomes the statement expression's value and a void call cannot be
+// one), and it must not run while `val` still borrows the receiver.
+func (g *gen) tempRecv(prologue, setup, val, epilogue string, rt *types.Type) string {
+	if epilogue == "" {
+		return "({ " + prologue + setup + val + "; })"
+	}
+	if rt == nil || rt.Kind == types.Unit || rt.Kind == types.Never {
+		return "({ " + prologue + setup + val + ";" + epilogue + " })"
+	}
+	r := g.tmpName()
+	return "({ " + prologue + setup + ctype(rt) + " " + r + " = " + val + "; " + epilogue + " " + r + "; })"
+}
+
 // vecMethodCall lowers a builtin method call on a `Vec<T>`. A call on a
 // temporary receiver borrows it for the duration and drops it afterwards.
 func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
@@ -308,13 +416,18 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 		return "0 /* unresolved Vec method */"
 	}
 	vn := vecTypeName(t)
+	rt := g.info.TypeOf(x)
 	recv := g.vecReceiverValue(x.Recv)
 	var prologue, epilogue string
 	if !ast.IsPlace(x.Recv) && !vecBorrowedReceiver(g.info.TypeOf(x.Recv)) {
-		tm := g.tmpName()
-		prologue = ctype(t) + " " + tm + " = " + recv + "; "
-		recv = tm
-		epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		if tm, ok := g.hoistRecv(x.Recv); ok {
+			recv = tm
+		} else {
+			tm := g.tmpName()
+			prologue = ctype(t) + " " + tm + " = " + recv + "; "
+			recv = tm
+			epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		}
 	}
 	// expr is the call's value; a void method uses "(void)0".
 	var expr string
@@ -331,6 +444,28 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 		expr = "zx_vec_reserve_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
 	case "truncate":
 		expr = "zx_vec_truncate_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
+	case "swap":
+		expr = "zx_vec_swap_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "), (size_t)(" +
+			g.value(x.Args[1]) + "))"
+	case "reverse":
+		expr = "zx_vec_reverse_" + vn + "(&" + recv + ")"
+	case "index_of", "contains":
+		// A `str` argument (only reachable for a `Vec<String>`) goes to the
+		// borrowed-needle variant, so no key is allocated to ask a question.
+		var call string
+		if at := g.info.TypeOf(x.Args[0]); at != nil && at.Kind == types.Str && t.Elem.Kind == types.StringKind {
+			pre, arg, post := g.strKeyArg(x.Args[0])
+			res := g.tmpName()
+			call = "({ " + pre + "int64_t " + res + " = zx_vec_index_of_str_" + vn + "(&" + recv + ", " + arg + ");" +
+				post + " " + res + "; })"
+		} else {
+			call = "zx_vec_index_of_" + vn + "(&" + recv + ", " + g.value(x.Args[0]) + ")"
+		}
+		if x.Name == "contains" {
+			expr = "(" + call + " >= 0)"
+		} else {
+			expr = call
+		}
 	case "push":
 		// A non-`Copy` element moves into the buffer, leaving the caller's
 		// copy empty so the buffer is not freed twice.
@@ -343,29 +478,34 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	case "pop":
 		// `pop` yields `Option<T>`, so the empty case builds `None` instead of
 		// faulting. The runtime helper's own empty check stays as a backstop.
-		return "({ " + prologue + popOption(recv, vn, g.info.TypeOf(x), t.Elem) + epilogue + " })"
+		return g.tempRecv(prologue, "", popOption(recv, vn, rt, t.Elem), epilogue, rt)
+	case "get", "first", "last":
+		idx := ""
+		if x.Name == "get" {
+			idx = "(size_t)(" + g.value(x.Args[0]) + ")"
+		}
+		return g.tempRecv(prologue, "", lookupOption(recv, idx, rt, t.Elem, x.Name == "last"), epilogue, rt)
 	case "each", "count", "any", "all", "fold":
-		return g.vecClosureLoop(x, recv, t)
+		return g.vecClosureLoop(x, recv, t, prologue, epilogue)
 
 	case "remove", "swap_remove":
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
 		fn := "zx_vec_remove_"
 		if x.Name == "swap_remove" {
 			fn = "zx_vec_swap_remove_"
 		}
 		call := fn + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
-		return "({ " + prologue + ctype(rt) + " " + res + " = " + call + ";" + epilogue + " " + res + "; })"
+		return g.tempRecv(prologue, ctype(rt)+" "+res+" = "+call+"; ", res, epilogue, rt)
 	default:
 		return "0 /* unhandled Vec method */"
 	}
-	return "({ " + prologue + expr + ";" + epilogue + " })"
+	return g.tempRecv(prologue, "", expr, epilogue, rt)
 }
 
 // vecClosureLoop lowers the closure-taking Vec methods (`each`, `count`, `any`,
 // `all`) to an inline loop over the buffer. The element is copied per
 // iteration, which is why sema requires `Copy` elements.
-func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) string {
+func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type, prologue, epilogue string) string {
 	elem := t.Elem
 	argIdx := 0
 	if x.Name == "fold" {
@@ -380,8 +520,13 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 	el := g.tmpName()
 	vec := g.tmpName()
 	// A closure that declares `&T` borrows the element in place; anything else
-	// receives a copy (which sema only allows for `Copy` elements).
-	byRef := len(fnTy.Params) > 0 && fnTy.Params[0].Kind == types.Ref
+	// receives a copy (which sema only allows for `Copy` elements). `fold`'s
+	// first parameter is the accumulator, so its element is the second one.
+	eIdx := 0
+	if x.Name == "fold" {
+		eIdx = 1
+	}
+	byRef := len(fnTy.Params) > eIdx && fnTy.Params[eIdx].Kind == types.Ref
 	elemArg := el
 	if byRef {
 		elemArg = "(&(" + vec + ").ptr[" + ctr + "])"
@@ -412,9 +557,17 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 	case "all":
 		body = "if (!(" + call + ")) { zx_ok = false; break; }"
 	case "fold":
-		body = acc + " = " + g.callClosure(f, fnTy, []string{acc, elemArg}) + ";"
+		// The accumulator is owned: move it into the closure so the closure's
+		// drop frame releases the value it replaces (or consumes it again when
+		// the body returns the accumulator). A plain copy would double-free.
+		accIn := acc
+		if elem.NeedsDrop() {
+			accIn = "zx_move_" + typeMangle(elem) + "(&" + acc + ")"
+		}
+		body = acc + " = " + g.callClosure(f, fnTy, []string{accIn, elemArg}) + ";"
 	}
 	out := "({ "
+	out += prologue
 	out += ctype(t) + " " + vec + " = " + recv + "; "
 	// Bind the closure once into a temporary that owns its reference: `coerce`
 	// retains a borrowed `fn` value, and an rvalue closure already owns one.
@@ -431,6 +584,7 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 	if tail != "" {
 		out += tail + "; "
 	}
+	out += epilogue
 	out += "})"
 	return out
 }
@@ -477,6 +631,55 @@ func popOption(recv, vn string, opt, elem *types.Type) string {
 	fmt.Fprintf(&b, "else { %s %s = zx_vec_pop_%s(&%s); ", ot, el, vn, recv)
 	fmt.Fprintf(&b, "%s = ((%s){ .tag = %d, .u.v%d = { .%s = %s } }); } ",
 		res, rt, someTag, someTag, someField, el)
+	fmt.Fprintf(&b, "%s; ", res)
+	return b.String()
+}
+
+// lookupOption lowers `v.get(i)` / `v.first()` / `v.last()` to an `Option<&T>`:
+// the Some arm points at the live slot, so no element is copied or moved, and
+// the None arm is taken for an empty Vec or an out-of-range index. `idx` is a C
+// expression for the index, or empty for the ends.
+func lookupOption(recv, idx string, opt, elem *types.Type, wantLast bool) string {
+	res, p := "zx__o", "zx__p"
+	someTag, someField, noneTag := 0, "f0", 1
+	if opt != nil && opt.Kind == types.EnumKind && opt.En != nil {
+		for _, v := range opt.En.Variants {
+			switch v.Name {
+			case "Some":
+				someTag = v.Index
+				if len(v.Fields) > 0 {
+					someField = fieldName(v.Fields[0].Name)
+				}
+			case "None":
+				noneTag = v.Index
+			}
+		}
+	}
+	rt, et := ctype(opt), ctype(elem)
+	var cond string
+	switch {
+	case idx != "":
+		cond = "(size_t)(" + idx + ") < (" + recv + ").len"
+	case wantLast:
+		cond = "(" + recv + ").len != 0"
+	default:
+		cond = "(" + recv + ").len != 0"
+	}
+	var slot string
+	switch {
+	case idx != "":
+		slot = "&(" + recv + ").ptr[" + idx + "]"
+	case wantLast:
+		slot = "&(" + recv + ").ptr[(" + recv + ").len - 1]"
+	default:
+		slot = "&(" + recv + ").ptr[0]"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s; ", rt, res)
+	fmt.Fprintf(&b, "if (!(%s)) { %s = ((%s){ .tag = %d }); } ", cond, res, rt, noneTag)
+	fmt.Fprintf(&b, "else { %s *%s = %s; ", et, p, slot)
+	fmt.Fprintf(&b, "%s = ((%s){ .tag = %d, .u.v%d = { .%s = %s } }); } ",
+		res, rt, someTag, someTag, someField, p)
 	fmt.Fprintf(&b, "%s; ", res)
 	return b.String()
 }
@@ -541,4 +744,44 @@ func (g *gen) vecLenValue(x *ast.CallExpr) string {
 	tm := g.tmpName()
 	return "({ " + ctype(t) + " " + tm + " = " + g.value(x.Args[0]) +
 		"; size_t zx_n = " + tm + ".len; zx_drop_" + typeMangle(t) + "(&" + tm + "); zx_n; })"
+}
+
+// valueEq returns a C expression that is true when the values `ea` and `eb` of
+// type t are equal. A String compares by content and a struct field-wise; every
+// other type is a flat `Copy` value whose C representation compares exactly, so
+// `==` (or memcmp for an array) is the right answer.
+func (g *gen) valueEq(t *types.Type, ea, eb string) string {
+	if t == nil {
+		return "0"
+	}
+	switch t.Kind {
+	case types.StringKind:
+		return "(" + ea + ".len == " + eb + ".len && (" + ea + ".len == 0 || memcmp(" +
+			ea + ".ptr, " + eb + ".ptr, " + ea + ".len) == 0))"
+	case types.Str:
+		return "(strcmp(" + ea + ", " + eb + ") == 0)"
+	case types.EnumKind:
+		// Only reached for a payload-less enum (sema rejects the rest): such a
+		// value is exactly its tag.
+		return "(" + ea + ".tag == " + eb + ".tag)"
+	case types.StructKind:
+		if t.St == nil || len(t.St.Fields) == 0 {
+			return "1"
+		}
+		parts := make([]string, 0, len(t.St.Fields))
+		for _, f := range t.St.Fields {
+			// fieldName, not f.Name: a field such as `is_dir` is emitted as
+			// `is_5fdir` (the underscore is escaped so C names stay unique).
+			parts = append(parts, g.valueEq(f.Ty, "("+ea+")."+fieldName(f.Name), "("+eb+")."+fieldName(f.Name)))
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
+	case types.Array:
+		return "(memcmp(&(" + ea + "), &(" + eb + "), sizeof(" + ctype(t) + ")) == 0)"
+	case types.VecKind, types.MapKind, types.Ptr, types.Ref, types.Fn, types.Tuple, types.Slice:
+		// No value comparison exists for these, so `==` would not even compile.
+		// sema rejects `index_of`/`contains` on such an element type, so this
+		// body is only here to keep the (unused) helper well-formed.
+		return "(memcmp(pa, pb, sizeof(" + ctype(t) + ")) == 0)"
+	}
+	return "(" + ea + " == " + eb + ")"
 }

@@ -224,6 +224,14 @@ consistent "did you mean" hint.
 5. **No GC pauses**; deterministic memory.
 6. **Profile-guided optimization** passthrough (`--pgo`) in M2.
 
+One measurement worth keeping: `-O1` builds a program that pulls in the
+HTTP/thread C blocks in 1.36 s against `-O2`'s 2.43 s, but it runs 2.6–4.3×
+slower (fib 0.570 s vs 0.221 s, matmul 0.444 s vs 0.104 s). `-O2` is not
+negotiable for the default profile; the build cost is gcc's interprocedural
+passes over runtime code that every program links, not something the compiler
+driver can trade away. What *is* available is `--opt-level=0` for the
+edit/run loop, where process start-up and one-shot work dominate.
+
 ## 4.9 CLI
 
 ```

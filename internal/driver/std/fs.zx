@@ -224,17 +224,17 @@ fn join_path(dir: str, name: str) -> String {
 // exists reports whether path names anything (file, directory, symlink target,
 // pipe, ...). A dangling symlink does not exist.
 pub fn exists(path: str) -> bool {
-    return zxf_kind(path) != 0;
+    return zxfs_kind(path) != 0;
 }
 
 // is_file reports whether path names a regular file.
 pub fn is_file(path: str) -> bool {
-    return zxf_kind(path) == 1;
+    return zxfs_kind(path) == 1;
 }
 
 // is_dir reports whether path names a directory.
 pub fn is_dir(path: str) -> bool {
-    return zxf_kind(path) == 2;
+    return zxfs_kind(path) == 2;
 }
 
 // is_symlink reports whether path itself is a symbolic link (lstat).
@@ -602,7 +602,7 @@ pub fn canonicalize(path: str) -> Result<String, IoError> {
     return Ok(out);
 }
 
-extern "C" fn zxf_kind(path: str) -> i32;
+extern "C" fn zxfs_kind(path: str) -> i32;
 extern "C" fn zxf_lkind(path: str) -> i32;
 extern "C" fn zxf_is_link(path: str) -> i32;
 extern "C" fn zxf_stat(path: str, size: &mut i64, mode: &mut i32, mtime_ms: &mut i64, kind: &mut i32) -> i32;
@@ -637,7 +637,11 @@ static int32_t zxf_kind_of(mode_t m) {
     return 3;
 }
 
-int32_t zxf_kind(const char *path) {
+/* zxfs_kind, not zxf_kind: std:flag's C block declares a `zxf_kind` typedef
+ * (its flag-value tag), and both modules are routinely used together. Two
+ * translation units would keep these apart; the program is one unit, so the
+ * symbols must not collide. */ 
+int32_t zxfs_kind(const char *path) {
     struct stat st;
     if (!path || stat(path, &st) != 0) return 0;
     return zxf_kind_of(st.st_mode);

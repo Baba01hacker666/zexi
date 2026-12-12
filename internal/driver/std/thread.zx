@@ -125,6 +125,14 @@ impl Thread {
         return self.id;
     }
 
+    // ok reports whether a thread actually started. Starting fails once 256
+    // threads are live and unjoined (the slot table is fixed at 256), or when
+    // pthread_create itself fails; the handle is then 0 and join() returns 0,
+    // which looks exactly like a thread whose function returned 0.
+    pub fn ok(&self) -> bool {
+        return self.id != 0;
+    }
+
     pub fn join(self) -> i64 {
         return zxt_join(self.id);
     }
@@ -223,6 +231,16 @@ pub struct Chan { id: i64 }
 impl Chan {
     pub fn new(cap: i32) -> Chan {
         return Chan { id: zxt_chan_new(cap as i64) };
+    }
+
+    // ok reports whether the channel was allocated. Creation fails once the
+    // 256-handle table is full (it is bounded and live until `close`) or when
+    // the queue cannot be allocated; the handle is then 0, and every operation
+    // on it fails. Check ok() before spawning threads that would silently do
+    // nothing: send/recv returning false is otherwise indistinguishable from a
+    // closed channel.
+    pub fn ok(&self) -> bool {
+        return self.id != 0;
     }
 
     pub fn id(&self) -> i64 {
@@ -467,6 +485,12 @@ impl Atomic {
         return Atomic { id: zxt_atomic_new(value) };
     }
 
+    // ok reports whether the counter was allocated; the handle table is
+    // bounded, and a failed handle is 0 (every operation on it is a no-op).
+    pub fn ok(&self) -> bool {
+        return self.id != 0;
+    }
+
     pub fn id(&self) -> i64 {
         return self.id;
     }
@@ -649,8 +673,14 @@ impl Pool {
 // file, so `use thread;` links it (and `-pthread`) with no driver-side list.
 #[link("pthread")]
 c """
+/* Guarded: the compiler prelude already requests this when a module
+ * needs it, and an unguarded second define warns on every build. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>

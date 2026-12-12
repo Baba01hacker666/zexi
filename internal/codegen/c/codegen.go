@@ -51,10 +51,20 @@ type BoundsStats struct {
 }
 
 type gen struct {
-	info       *sema.Info
-	w          *writer
-	opts       Options
-	tmp        int
+	info *sema.Info
+	w    *writer
+	opts Options
+	tmp  int
+	// argPre/argPost hold the declarations and destructors owed by the call
+	// arguments currently being built. `cstr(<computed String>)` binds a
+	// temporary: its declaration has to sit before the call (so the pointer
+	// expression can name it) and its free after the call (so the buffer is not
+	// freed while the callee still holds it). inCallArgs is the depth of that
+	// context; outside a call there is nowhere to put them, and cstr keeps the
+	// old intentional-leak behaviour.
+	argPre     []string
+	argPost    []string
+	inCallArgs int
 	counts     map[string]int
 	scopes     []map[string]string
 	arrays     map[string]*types.Type // array type name -> array type
@@ -106,11 +116,13 @@ type gen struct {
 	// registered on the enclosing frame, so receivers that must outlive a
 	// borrow stay bound inside the expression instead of being hoisted.
 	subExpr int
-	// borrowOutlives counts the contexts where a produced borrow may escape
-	// its statement (a return value, a let binding, an assignment). A
-	// temporary receiver of `as_str`/`as_bytes` must not be dropped at scope
-	// exit there: the borrow would dangle, so it stays bound inside the
-	// expression (leaking, as before lifetimes are tracked).
+	// borrowOutlives counts the contexts where a produced borrow escapes the
+	// function (a return value). A temporary receiver of `as_str`/`as_bytes`
+	// must not be dropped at scope exit there: the borrow would dangle, so it
+	// stays bound inside the expression (leaking, as before lifetimes are
+	// tracked). A `let` binding or an assignment to a local keeps the borrow
+	// in the same scope, so the temporary is materialized and dropped at
+	// scope exit instead.
 	borrowOutlives int
 	// lambdas maps each closure to its emission index, in source order.
 	lambdas map[*ast.LambdaExpr]int
@@ -266,6 +278,16 @@ func (g *gen) emitPrefix() {
 	g.collectArrayTypes()
 	g.collectVecTypes()
 	g.collectMapTypes()
+	// `keys_vec`/`values_vec` materialize a Vec of the map's key or value type,
+	// which no source type mentions; collect them once the maps are known.
+	g.collectMapVecTypes()
+	// The `&[u8]` view that String::from_bytes/as_bytes use appears in no
+	// declared type, so register it only for a program that has Strings at all
+	// (any such call needs one). Gating keeps String-free programs as small as
+	// before: examples/hello.zx must not grow the entire String runtime.
+	if g.hasString {
+		g.seedByteSlice()
+	}
 	g.collectDropTypes()
 	g.runtime()
 	g.typeDefs()
@@ -423,14 +445,32 @@ func (g *gen) closureRuntime() {
 	g.w.line("")
 	g.w.line("// The last owner releases its reference, drops the captures, and frees")
 	g.w.line("// the record. Static records and empty slots need no work.")
+	// GCC folds a statically known `rc = -1` argument and then reports the
+	// `free` below — unreachable — as freeing a non-heap object. The guard is
+	// real; silence the false positive for this function only.
+	g.w.line("#if defined(__GNUC__) && !defined(__clang__)")
+	g.w.line("#pragma GCC diagnostic push")
+	g.w.line("#pragma GCC diagnostic ignored \"-Wfree-nonheap-object\"")
+	g.w.line("#endif")
 	g.w.line("static void zx_clo_release(void *clo) {")
 	g.w.line("    zx_Closure *c = (zx_Closure *)clo;")
-	g.w.line("    if (c == NULL || c->rc <= 0) return;")
+	g.w.line("    if (c == NULL) return;")
+	g.w.line("    /* A static record (rc = -1) belongs to the program image, not the")
+	g.w.line("       heap, and must never be freed. The guard reads the count through a")
+	g.w.line("       volatile so GCC cannot fold a statically known argument to a constant")
+	g.w.line("       rc, drop this branch, and then warn \"-Wfree-nonheap-object: free")
+	g.w.line("       called on unallocated object\" — a false positive that used to reach")
+	g.w.line("       every build passing a plain function value to a callback API. */")
+	g.w.line("    if (c->rc < 0) return;")
+	g.w.line("    if (*(volatile long *)&c->rc == 0) return;")
 	g.w.line("    if (ZX_CLO_SUB(&c->rc, 1) == 0) {")
 	g.w.line("        if (c->drop != NULL) c->drop(c);")
 	g.w.line("        free(c);")
 	g.w.line("    }")
 	g.w.line("}")
+	g.w.line("#if defined(__GNUC__) && !defined(__clang__)")
+	g.w.line("#pragma GCC diagnostic pop")
+	g.w.line("#endif")
 	g.w.line("")
 	g.w.line("static void *zx_clo_alloc(void *fn, void (*drop)(void *), size_t size) {")
 	g.w.line("    zx_Closure *c = (zx_Closure *)calloc(1, size);")
@@ -632,6 +672,19 @@ static zx_slice_u8 zx_string_as_bytes(const zx_String *s) {
     r.len = s->len;
     return r;
 }
+
+/* Copy a byte slice into a new owned String. The bytes need not be
+   NUL-terminated and may contain any byte value. */
+static zx_String zx_string_from_bytes(zx_slice_u8 b) {
+    zx_String s;
+    s.len = b.len;
+    s.ptr = (char *)malloc(s.len + 1);
+    if (!s.ptr) zx_panicf("out of memory");
+    if (s.len) memcpy(s.ptr, b.ptr, s.len);
+    s.ptr[s.len] = 0;
+    s.cap = s.len + 1;
+    return s;
+}
 `
 
 // constCType renders a constant's type with `const` attached exactly once.
@@ -724,6 +777,22 @@ func (g *gen) emitArrayDef(name string, t *types.Type) {
 	}
 	g.w.indent--
 	g.w.line("};")
+}
+
+// seedByteSlice registers the `&[u8]` view the String helpers take and return.
+// It appears in no declared type — `String::from_bytes(&v)` and `s.as_bytes()`
+// are builtins — so walking the program's types cannot find it, yet the emitted
+// call names `zx_slice_u8`.
+func (g *gen) seedByteSlice() {
+	st := &types.Type{Kind: types.Slice, Elem: types.U8T}
+	name := sliceTypeName(st)
+	g.hasString = true
+	if g.sliceSeen[name] {
+		return
+	}
+	g.sliceSeen[name] = true
+	g.slices[name] = st
+	g.sliceOrder = append(g.sliceOrder, name)
 }
 
 // collectArrayTypes walks every type reachable from the program and records the
@@ -1492,7 +1561,10 @@ func (g *gen) letStmt(st *ast.LetStmt) {
 	}
 	ct := ctype(ty)
 	if st.Val != nil {
-		g.w.line("%s %s = %s;", ct, name, g.escaping(st.Val, ty))
+		// A `let` binding keeps any borrow it produces in this scope, so a
+		// temporary behind `as_str`/`as_bytes` is materialized and dropped at
+		// scope exit rather than leaked (see borrowOutlives).
+		g.w.line("%s %s = %s;", ct, name, g.coerce(st.Val, ty))
 	} else {
 		// Zero-initialize so the end-of-scope destructor is safe.
 		g.w.line("%s %s = %s;", ct, name, zeroValue(ty))
@@ -1595,7 +1667,16 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 		g.openLoop(res)
 		g.w.line("while (%s) {", cond)
 		g.w.indent++
+		// A `while i < s.len()` condition proves `s[i]` in range at the top
+		// of the body; `until` negates it, so it proves nothing.
+		pushed := false
+		if x.Kind == token.KindWhile {
+			pushed = g.pushWhileBoundsFact(x.Cond)
+		}
 		g.blockStmts(x.Body, nil)
+		if pushed {
+			g.popBoundsFact()
+		}
 		l := g.closeLoop()
 		g.endLoopBody(l)
 		g.w.indent--
@@ -2407,20 +2488,47 @@ func (g *gen) withStrArgs(args []ast.Expr, retType string, stringify bool, call 
 	for _, d := range decls {
 		b.WriteString(d + " ")
 	}
+	r := ""
+	var head strings.Builder
+	for _, d := range decls {
+		head.WriteString(d + " ")
+	}
 	if retType != "" {
-		r := g.tmpName()
-		b.WriteString(retType + " " + r + " = " + call(ps) + "; ")
+		r = g.tmpName()
+		head.WriteString(retType + " " + r + " = " + call(ps) + "; ")
+	} else {
+		head.WriteString(call(ps) + "; ")
+	}
+	for _, d := range drops {
+		head.WriteString(d + " ")
+	}
+	if r != "" {
+		head.WriteString(r + "; })")
+	} else {
+		head.WriteString("(void)0; })")
+	}
+	return "({ " + head.String()
+}
+
+// callWithDrops wraps `call` so that `drops` run after it, before its value is
+// used. retType is the C type used to hold the result, or "" for none.
+func (g *gen) callWithDrops(call, retType string, drops []string) string {
+	if retType == "" {
+		var b strings.Builder
+		b.WriteString("({ " + call + "; ")
 		for _, d := range drops {
 			b.WriteString(d + " ")
 		}
-		b.WriteString(r + "; })")
+		b.WriteString("(void)0; })")
 		return b.String()
 	}
-	b.WriteString(call(ps) + "; ")
+	r := g.tmpName()
+	var b strings.Builder
+	b.WriteString("({ " + retType + " " + r + " = " + call + "; ")
 	for _, d := range drops {
 		b.WriteString(d + " ")
 	}
-	b.WriteString("(void)0; })")
+	b.WriteString(r + "; })")
 	return b.String()
 }
 
@@ -2449,6 +2557,40 @@ func (g *gen) textDecl(buf string, e ast.Expr) string {
 // from an owning `String`. Temporary `String` arguments are bound to locals
 // inside a statement expression so their buffers outlive the call and are then
 // freed. When retType is "", the call is emitted as a statement.
+// stabilizeArgs pins the evaluation point of every argument when one of them
+// moves an owned value out of a place. C leaves argument order unspecified, so
+// `take(p.name.clone(), p)` could move `p` first and hand the callee a cleared
+// string; the same shape appears in `m.insert(st.name.clone(), st)`. When any
+// argument emits a move, all of them are bound to temporaries in source order,
+// the call reads those, and the temporaries that were moved out are cleared
+// afterwards — a by-value pass transfers ownership, so clearing is what keeps
+// the destructor a no-op rather than a double free.
+func (g *gen) stabilizeArgs(ps []string, ts []*types.Type) (decls, call, clears []string, ok bool) {
+	if len(ps) < 2 {
+		return nil, ps, nil, false
+	}
+	moves := false
+	for _, p := range ps {
+		if strings.Contains(p, "zx_move_") {
+			moves = true
+			break
+		}
+	}
+	if !moves {
+		return nil, ps, nil, false
+	}
+	call = make([]string, len(ps))
+	for i, p := range ps {
+		tm := g.tmpName()
+		decls = append(decls, ctype(ts[i])+" "+tm+" = "+p+";")
+		call[i] = tm
+		if strings.Contains(p, "zx_move_") {
+			clears = append(clears, "memset(&"+tm+", 0, sizeof("+tm+"));")
+		}
+	}
+	return decls, call, clears, true
+}
+
 func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, call func(ps []string) string, variadic bool) string {
 	ps := make([]string, len(args))
 	var decls, drops []string
@@ -2481,9 +2623,28 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		if i < len(wants) {
 			want2 = wants[i]
 		}
+		beforePre, beforePost := len(g.argPre), len(g.argPost)
+		g.inCallArgs++
 		ps[i] = g.coerce(e, want2)
+		g.inCallArgs--
+		// An argument may have bound a temporary (a computed `String` behind
+		// `cstr`): its declaration joins the prelude and its free the postlude,
+		// in argument order.
+		decls = append(decls, g.argPre[beforePre:]...)
+		drops = append(drops, g.argPost[beforePost:]...)
+		g.argPre, g.argPost = g.argPre[:beforePre], g.argPost[:beforePost]
 	}
-	if len(decls) == 0 {
+	gts := make([]*types.Type, len(args))
+	for i, e := range args {
+		gts[i] = g.info.TypeOf(e)
+	}
+	var clears []string
+	if sdecls, sps, sclears, ok := g.stabilizeArgs(ps, gts); ok {
+		decls = append(decls, sdecls...)
+		clears = sclears
+		ps = sps
+	}
+	if len(decls) == 0 && len(drops) == 0 {
 		return call(ps)
 	}
 	var b strings.Builder
@@ -2497,11 +2658,17 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		for _, d := range drops {
 			b.WriteString(d + " ")
 		}
+		for _, d := range clears {
+			b.WriteString(d + " ")
+		}
 		b.WriteString(r + "; })")
 		return b.String()
 	}
 	b.WriteString(call(ps) + "; ")
 	for _, d := range drops {
+		b.WriteString(d + " ")
+	}
+	for _, d := range clears {
 		b.WriteString(d + " ")
 	}
 	b.WriteString("(void)0; })")
@@ -2778,23 +2945,43 @@ func (g *gen) ifValue(x *ast.IfExpr) string {
 	tmp := g.tmpName()
 	sub := &writer{indent: g.w.indent + 1}
 	sub.line("%s %s;", ctype(t), tmp)
+	// A branch that diverges (`return`, `break`, `panic`) produces no value: its
+	// statement expression ends in `(void)0`, so assigning it to `tmp` would be
+	// "void value not ignored". Emit it as a plain statement instead.
+	thenDiverges := diverges(g.info.TypeOf(x.Then))
 	sub.line("if (%s) {", g.value(x.Cond))
 	sub.indent++
-	sub.line("%s = %s;", tmp, g.branchValue(x.Then))
+	if thenDiverges {
+		sub.line("%s;", g.branchValue(x.Then))
+	} else {
+		sub.line("%s = %s;", tmp, g.branchValue(x.Then))
+	}
 	sub.indent--
 	var elseV string
+	elseDiverges := false
 	if blk, ok := x.Else.(*ast.Block); ok {
 		elseV = g.branchValue(blk)
+		elseDiverges = diverges(g.info.TypeOf(blk))
 	} else {
 		elseV = g.value(x.Else)
+		elseDiverges = diverges(g.info.TypeOf(x.Else))
 	}
 	sub.line("} else {")
 	sub.indent++
-	sub.line("%s = %s;", tmp, elseV)
+	if elseDiverges {
+		sub.line("%s;", elseV)
+	} else {
+		sub.line("%s = %s;", tmp, elseV)
+	}
 	sub.indent--
 	sub.line("}")
 	sub.line("%s;", tmp)
 	return "({ " + sub.b.String() + " })"
+}
+
+// diverges reports whether a branch type never produces a value.
+func diverges(t *types.Type) bool {
+	return t != nil && (t.Kind == types.Never || t.Kind == types.Invalid)
 }
 
 // branchValue emits a block's value: statements followed by the tail as a
@@ -3038,8 +3225,13 @@ func cQuote(s string) string {
 // stringCtorValue emits the builtin `String` constructors.
 func (g *gen) stringCtorValue(x *ast.CallExpr, name string) string {
 	var wants []*types.Type
-	if name == "from" {
+	switch name {
+	case "from":
 		wants = []*types.Type{types.StrT}
+	case "from_bytes":
+		// A byte slice parameter, so `String::from_bytes(&v)` accepts a
+		// `Vec<u8>` through the usual `&Vec<T>` -> `&[T]` coercion.
+		wants = []*types.Type{{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}}
 	}
 	return g.withArgs(x.Args, wants, "zx_String", func(ps []string) string {
 		return "zx_string_" + name + "(" + strings.Join(ps, ", ") + ")"
@@ -3403,18 +3595,38 @@ func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 	if !ok {
 		return "0"
 	}
-	disc := g.value(x.Recv) + ".tag"
 	if rt != nil && (rt.Kind == types.Ref || rt.Kind == types.Ptr) {
-		disc = g.value(x.Recv) + "->tag"
+		return "(" + g.value(x.Recv) + "->tag == " + strconv.Itoa(v.Index) + ")"
 	}
-	return "(" + disc + " == " + strconv.Itoa(v.Index) + ")"
+	recv := g.value(x.Recv)
+	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		// The receiver is an owning temporary (`make().is_none()`). Reading
+		// its tag borrows it, but it still has to be destroyed afterwards or
+		// a `Some(String)` payload leaks.
+		tm := g.tmpName()
+		res := g.tmpName()
+		return "({ " + ctype(rt) + " " + tm + " = " + recv + "; bool " + res + " = (" + tm + ".tag == " + strconv.Itoa(v.Index) + "); zx_drop_" + typeMangle(rt) + "(&" + tm + "); " + res + "; })"
+	}
+	return "(" + recv + ".tag == " + strconv.Itoa(v.Index) + ")"
 }
 
 // stringMethodCall emits a builtin `String` method. Borrowing a place passes its
 // address (so `&mut self` methods observe the original); a temporary receiver is
 // materialized inside a statement expression.
+// stringMethodCName maps a builtin `String` method to its C helper. Only
+// `push_int`/`push_uint`/`push_float` differ from the obvious name: they take
+// an `i64`/`usize`/`f64` and append its decimal text in place.
+var stringMethodCName = map[string]string{
+	"push_int":   "zx_string_push_i64",
+	"push_uint":  "zx_string_push_u64",
+	"push_float": "zx_string_push_f64",
+}
+
 func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 	fn := "zx_string_" + x.Name
+	if cname, ok := stringMethodCName[x.Name]; ok {
+		fn = cname
+	}
 
 	// Coerce `String` arguments passed to `str` parameters, binding temporaries
 	// so their buffers outlive the call.
@@ -3865,6 +4077,61 @@ func (g *gen) popBoundsFact() {
 	}
 }
 
+// pushWhileBoundsFact records the range proven by a `while i < s.len()`
+// condition: at the top of the body `i` is below the length of `s`, so `s[i]`
+// needs no check. It reports whether a fact was pushed, so the caller pops
+// only then. The fact dies on the first assignment to `i` or `s`
+// (killBoundsFact), which is exactly where the condition stops guaranteeing
+// it until the next iteration re-checks it. `s` may be a shared slice (the
+// bound is its runtime length) or a fixed array (the bound is its size).
+func (g *gen) pushWhileBoundsFact(cond ast.Expr) bool {
+	bin, ok := cond.(*ast.BinExpr)
+	if !ok || bin.Op != token.KindLt {
+		return false
+	}
+	id, ok := bin.L.(*ast.IdentExpr)
+	if !ok {
+		return false
+	}
+	recv, ok := sliceLenArg(bin.R)
+	if !ok {
+		return false
+	}
+	rid, ok := recv.(*ast.IdentExpr)
+	if !ok {
+		return false
+	}
+	t := g.info.TypeOf(recv)
+	if t == nil {
+		return false
+	}
+	cvar, ok := g.lookupLocal(id.Name)
+	if !ok {
+		return false
+	}
+	switch {
+	case t.Kind == types.Slice ||
+		(t.Kind == types.Ref && !t.Mut && t.Elem != nil && t.Elem.Kind == types.Slice):
+		// A shared slice: the bound is its runtime length, so only the same
+		// local place can use the fact (sliceC), and only while it is not
+		// reassigned (killBoundsFact).
+		c, ok := g.lookupLocal(rid.Name)
+		if !ok {
+			return false
+		}
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, sliceC: c})
+		return true
+	case t.Kind == types.Array:
+		// A fixed array: the bound is its compile-time size.
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Len})
+		return true
+	case t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.Array:
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Elem.Len})
+		return true
+	}
+	return false
+}
+
 // killBoundsFact invalidates any fact that mentions `lhs` after it is assigned
 // (or borrowed exclusively), so a reassigned loop variable or slice never
 // keeps a stale range.
@@ -4034,6 +4301,20 @@ func (g *gen) cstrValue(x *ast.CallExpr) string {
 			return "((uint8_t *)zx_string_as_str(&(" + g.value(arg) + ")))"
 		}
 		tm := g.tmpName()
+		if g.inCallArgs > 0 {
+			// A computed String in a call argument: bind it in the call's
+			// prelude and free it in its postlude, so the C callee sees a valid
+			// buffer and nothing leaks. Freeing it inside this expression would
+			// run before the call (GCC destroys statement-expression
+			// temporaries at the end of the expression — ASAN caught exactly
+			// that), and not freeing it leaks the String.
+			g.argPre = append(g.argPre, "zx_String "+tm+" = "+g.value(arg)+";")
+			g.argPost = append(g.argPost, "zx_drop_String(&"+tm+");")
+			return "((uint8_t *)zx_string_as_str(&" + tm + "))"
+		}
+		// Not a call argument (`let p = cstr(some_temp);`): nothing here knows
+		// how long the pointer must stay valid, so the buffer is deliberately
+		// left allocated rather than dangling.
 		return "({ zx_String " + tm + " = " + g.value(arg) +
 			"; (uint8_t *)zx_string_as_str(&" + tm + "); })"
 	}
@@ -4653,6 +4934,39 @@ func (g *gen) interpStrValue(x *ast.InterpStrExpr) string {
 		}
 		t := g.info.TypeOf(part)
 		v := g.value(part)
+		// A borrow is printed through the value behind it, exactly as
+		// `println(r)` does: `&String` reads its `str` view, `&T` is
+		// dereferenced. Interpolation never moves, so this is sound.
+		nrefs := 0
+		for t != nil && t.Kind == types.Ref && t.Elem != nil {
+			t = t.Elem
+			nrefs++
+		}
+		if nrefs > 0 {
+			// `*` n times is the value; for `&String` the pointer itself is
+			// already what `zx_string_as_str` wants.
+			deref := strings.Repeat("*", nrefs)
+			inner := strings.Repeat("*", nrefs-1) + v
+			switch {
+			case t == nil || t.Kind == types.Invalid:
+				// Already diagnosed by the checker.
+			case t.Kind == types.StringKind:
+				b.WriteString(" zx_string_push_str(&" + s + ", zx_string_as_str(" + inner + "));")
+			case t.Kind == types.Str:
+				b.WriteString(" zx_string_push_str(&" + s + ", " + deref + v + ");")
+			case t.Kind.IsInt() && t.Kind.IsSigned():
+				b.WriteString(" zx_string_push_i64(&" + s + ", (int64_t)(" + deref + v + "));")
+			case t.Kind.IsInt():
+				b.WriteString(" zx_string_push_u64(&" + s + ", (uint64_t)(" + deref + v + "));")
+			case t.Kind.IsFloat():
+				b.WriteString(" zx_string_push_f64(&" + s + ", (double)(" + deref + v + "));")
+			case t.Kind == types.Bool:
+				b.WriteString(" zx_string_push_str(&" + s + ", (" + deref + v + ") ? \"true\" : \"false\");")
+			case t.Kind == types.Char:
+				b.WriteString(" zx_string_push(&" + s + ", (uint32_t)(" + deref + v + "));")
+			}
+			continue
+		}
 		switch {
 		case t == nil || t.Kind == types.Invalid:
 			// Already diagnosed by the checker.
@@ -4967,6 +5281,12 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 				if types.Equal(want.Elem.Elem, got.Elem.Elem) && (!want.Mut || got.Mut) {
 					return g.unsize(e, got.Elem)
 				}
+			case types.VecKind:
+				// `&Vec<T>` is a `&[T]`: build the slice header from the Vec's
+				// `(ptr, len)`, which is the same pair a slice carries.
+				if types.Equal(want.Elem.Elem, got.Elem.Elem) && (!want.Mut || got.Mut) {
+					return g.vecAsSlice(e, want.Elem)
+				}
 			}
 		}
 		if got != nil && got.Kind == types.Slice && types.Equal(want.Elem, got) {
@@ -4977,6 +5297,29 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 		return g.value(e)
 	}
 	return g.consume(e)
+}
+
+// vecAsSlice lowers a borrow of a `Vec<T>` (`&v` / `&mut v`) to the `&[T]`
+// slice header over its storage. Both layouts start `(T *ptr, size_t len, ...)`,
+// so the elements need no copy and no real work happens at run time.
+func (g *gen) vecAsSlice(e ast.Expr, sliceT *types.Type) string {
+	name := sliceTypeName(sliceT)
+	vec := g.value(e)
+	if ast.IsPlace(unwrapAmp(e)) {
+		// A plain `&place` borrow: read the live header directly.
+		return "((" + name + "){ .ptr = (" + vec + ")->ptr, .len = (" + vec + ")->len })"
+	}
+	v := g.tmpName()
+	return "({ " + ctype(types.PtrTo(&types.Type{Kind: types.VecKind, Elem: sliceT.Elem})) + " " + v + " = " + vec +
+		"; (" + name + "){ .ptr = " + v + "->ptr, .len = " + v + "->len }; })"
+}
+
+// unwrapAmp returns x for `&x`, and e unchanged otherwise.
+func unwrapAmp(e ast.Expr) ast.Expr {
+	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp {
+		return u.X
+	}
+	return e
 }
 
 // unsize lowers a borrow of a fixed array (`&a`, `&mut a`) to the slice struct
@@ -5025,10 +5368,10 @@ func (g *gen) emitReturn(val ast.Expr) {
 	g.w.line("return %s;", tmp)
 }
 
-// escaping lowers e in a context where a borrow it produces may outlive the
-// enclosing statement (a return value, a binding, an assignment). Temporaries
-// borrowed by `as_str`/`as_bytes` are kept alive inside the expression there
-// rather than dropped at scope exit.
+// escaping lowers e in a context where a borrow it produces escapes the
+// function (a return value). Temporaries borrowed by `as_str`/`as_bytes` are
+// kept alive inside the expression there rather than dropped at scope exit,
+// which would leave the returned borrow dangling.
 func (g *gen) escaping(e ast.Expr, want *types.Type) string {
 	g.borrowOutlives++
 	v := g.coerce(e, want)
@@ -5091,7 +5434,17 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 		return "(" + g.value(x.Lhs) + " " + x.Op.String() + " " + g.value(x.Rhs) + ")"
 	}
 	lt := g.info.TypeOf(x.Lhs)
-	rhs := g.escaping(x.Rhs, lt)
+	// An assignment to a plain local keeps any borrow the RHS produces in
+	// this scope, so a temporary behind `as_str`/`as_bytes` is materialized
+	// and dropped at scope exit. A field, element, or dereferenced target
+	// may outlive the scope, so there the temporary is kept alive inside the
+	// expression (leaking) rather than dropped and left dangling.
+	var rhs string
+	if _, local := x.Lhs.(*ast.IdentExpr); local {
+		rhs = g.coerce(x.Rhs, lt)
+	} else {
+		rhs = g.escaping(x.Rhs, lt)
+	}
 	if lt != nil && lt.NeedsDrop() && ast.IsPlace(x.Lhs) {
 		lhs := g.value(x.Lhs)
 		// Materialize the RHS first: it may read the value being overwritten

@@ -34,7 +34,19 @@ $ zexic bindgen /usr/include/math.h -o math_bindings.zx
 (`...`, emitted as a trailing `...` parameter) — and lists anything
 it cannot map (function pointers, by-value structs)
 as comments at the top of the output, so you can finish those by hand.
+A function that a header declares more than once (glibc guards a declaration
+per feature macro, so `reallocarray` appears under both `__USE_MISC` and
+`__USE_GNU`) is translated once.
 Use the result like any library file: `use "math_bindings.zx";`.
+
+**A whole system header is not a binding.** `bindgen /usr/include/stdlib.h`
+succeeds, but the generated file re-declares names the generated C already
+gets from glibc, with the same `char *` / pointer signatures spelled
+differently (`char *` maps to `*mut u8`, i.e. `uint8_t *`), and the C compiler
+then rejects the duplicate with *conflicting types*. Point `bindgen` at the
+header of the library you are bridging, and bridge one library at a time; for
+libc, declare the handful of functions you call by hand, as `examples/cbridge.zx`
+does.
 
 ## 2. Marshalling
 
@@ -52,10 +64,13 @@ Use the result like any library file: `use "math_bindings.zx";`.
 Two builtins move strings across the boundary:
 
 - `cstr(x: str | String) -> *u8` — **borrows** a NUL-terminated C string.
-  The argument is never consumed. (If you pass a computed `String`
-  temporary, its buffer is deliberately left allocated — like C's
-  `strdup` — so the pointer stays valid; bind it to a variable first if
-  that matters.)
+  The argument is never consumed, and a borrowed `String` is not freed.
+  A *computed* `String` temporary (`` cstr("k" + i) ``) is bound for the
+  duration of the call and freed right after it, so `ffi(cstr(a + b))` does
+  not leak. Only outside a call — `let p = cstr(a + b);` — can the compiler
+  not see how long the pointer must live, so there the buffer is
+  deliberately left allocated (rather than dangling); bind a variable
+  instead.
 - `from_cstr(p: *u8) -> String` — **copies** a C string into an owning
   Zexi `String`. You must guarantee `p` points at a valid NUL-terminated
   string.

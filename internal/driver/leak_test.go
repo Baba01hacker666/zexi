@@ -320,6 +320,23 @@ fn main() {
 }`,
 			stdout: "b\n",
 		},
+		{
+			// A tag test on an owning temporary borrows it for the tag read,
+			// but the temporary still has to be destroyed: a `Some(String)`
+			// payload used to leak here.
+			name: "tag test on a temporary Option",
+			prog: `fn make() -> Option<String> {
+    return Some(String::from("xy"));
+}
+fn bad() -> Result<String, String> {
+    return Err(String::from("no"));
+}
+fn main() {
+    println(make().is_none(), make().is_some());
+    println(bad().is_ok(), bad().is_err());
+}`,
+			stdout: "false true\nfalse true\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

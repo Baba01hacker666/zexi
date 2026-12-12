@@ -30,6 +30,9 @@ type vecMethodSig struct {
 	retElem bool
 	// retOptionElem means the result type is `Option<T>`.
 	retOptionElem bool
+	// retOptionRef means the result type is `Option<&T>`: a lookup that reads
+	// the slot instead of moving out of it.
+	retOptionRef bool
 	// mut marks a `&mut self` receiver.
 	mut bool
 	// closure marks a trailing closure parameter whose type is built from the
@@ -38,18 +41,32 @@ type vecMethodSig struct {
 }
 
 var vecMethods = map[string]vecMethodSig{
-	"len":         {ret: types.UsizeT},
-	"is_empty":    {ret: types.BoolT},
-	"capacity":    {ret: types.UsizeT},
-	"clone":       {retElem: false, ret: nil}, // filled in per instantiation
-	"push":        {params: []*types.Type{nil}, elem: []bool{true}, ret: types.UnitT, mut: true},
-	"reserve":     {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
-	"clear":       {ret: types.UnitT, mut: true},
-	"truncate":    {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
-	"pop":         {retOptionElem: true, mut: true},
+	"len":      {ret: types.UsizeT},
+	"is_empty": {ret: types.BoolT},
+	"capacity": {ret: types.UsizeT},
+	"clone":    {retElem: false, ret: nil}, // filled in per instantiation
+	"push":     {params: []*types.Type{nil}, elem: []bool{true}, ret: types.UnitT, mut: true},
+	"reserve":  {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"clear":    {ret: types.UnitT, mut: true},
+	"truncate": {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"pop":      {retOptionElem: true, mut: true},
+	// Safe accessors: `v[i]` panics out of bounds, `v.get(i)` yields `None`.
+	// `pop`/`remove` move their element out, so they need `mut`; a lookup only
+	// reads, and yields a shared borrow of the slot.
+	"get":         {params: []*types.Type{types.UsizeT}, retOptionRef: true},
+	"first":       {retOptionRef: true},
+	"last":        {retOptionRef: true},
 	"remove":      {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"swap_remove": {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"insert":      {params: []*types.Type{types.UsizeT, nil}, elem: []bool{false, true}, ret: types.UnitT, mut: true},
+	// `swap(i, j)` exchanges two elements in place without moving either out,
+	// so it needs no `Drop` handling and works for every element type.
+	"swap": {params: []*types.Type{types.UsizeT, types.UsizeT}, ret: types.UnitT, mut: true},
+	// `reverse` is an in-place swap loop; `index_of`/`contains` need element
+	// equality, which the backend emits per element type.
+	"reverse":  {ret: types.UnitT, mut: true},
+	"index_of": {params: []*types.Type{nil}, elem: []bool{false}, ret: types.I64T},
+	"contains": {params: []*types.Type{nil}, elem: []bool{false}, ret: types.BoolT},
 	// Closure-taking helpers. The closure's parameter type is the element
 	// type, so `v.each(|x| ...)` needs no annotation on the closure.
 	"each":  {params: []*types.Type{nil}, closure: 1, ret: types.UnitT},
@@ -87,11 +104,16 @@ func (c *checker) resolveVecType(sp token.Span, args []ast.Type) *types.Type {
 // vecResultType fills in the signatures whose result depends on `T`.
 func (c *checker) vecResultType(sp token.Span, sig vecMethodSig, elem *types.Type) *types.Type {
 	switch {
-	case sig.retOptionElem:
-		// `pop` yields `Option<T>`, instantiated through the ordinary generic
+	case sig.retOptionElem, sig.retOptionRef:
+		// `pop` yields `Option<T>` and `get`/`first`/`last` yield
+		// `Option<&T>`, both instantiated through the ordinary generic
 		// machinery so codegen sees an ordinary enum.
+		payload := elem
+		if sig.retOptionRef {
+			payload = types.RefTo(elem, false)
+		}
 		if tmpl, ok := c.info.Enums["Option"]; ok {
-			return c.instantiateEnum(sp, tmpl, []*types.Type{elem})
+			return c.instantiateEnum(sp, tmpl, []*types.Type{payload})
 		}
 		return &types.Type{Kind: types.Invalid}
 	case sig.retElem:
@@ -168,15 +190,26 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 		c.errAt(x, "E0277", "`Vec<%s>` cannot be cloned because `%s` is not `Copy`; build a new `Vec` and push each element", elem, elem)
 		return nil
 	}
+	// `index_of`/`contains` compare elements by value. Owning elements and
+	// structs with owning fields have no value comparison (the backend would
+	// fall back to comparing pointers, which answers -1 for an equal element),
+	// so reject them the way `clone` does instead of returning a wrong answer.
+	if (x.Name == "index_of" || x.Name == "contains") && !elemComparable(elem) {
+		c.errAt(x, "E0277",
+			"`Vec::%s` needs elements compared by value, but `%s` does not; search with a closure and `position`, or compare a field",
+			x.Name, elem)
+		return nil
+	}
 	// A closure may take the element by value (a copy, sound only when the
 	// element owns nothing) or by reference (`|s: &String| ...`), which borrows
-	// the element in place and is what owning elements need. `fold` is the
-	// exception: its accumulator is an element value, and the generated loop
-	// cannot drop the ones it replaces, so it stays by-value only.
-	borrowElem := sig.closure != 0 && sig.closure != 3 && c.vecClosureBorrows(x, sig, elem)
+	// the element in place and is what owning elements need. `fold` is no
+	// exception: its accumulator is an owned element value that is moved into
+	// the closure and back out each iteration, and its element parameter can
+	// borrow in place just like the other closure helpers.
+	borrowElem := sig.closure != 0 && c.vecClosureBorrows(x, sig, elem)
 	if sig.closure != 0 && !elem.IsCopy() && !borrowElem {
 		if sig.closure == 3 {
-			c.errAt(x, "E0277", "`Vec::fold` needs `Copy` elements, but `%s` owns memory; accumulate with a borrow and an index instead", elem)
+			c.errAt(x, "E0277", "`Vec::fold` needs `Copy` elements or a closure that borrows each element; write its second parameter as `&%s`", elem)
 		} else {
 			c.errAt(x, "E0277", "`Vec::%s` needs either `Copy` elements or a closure that borrows them; write the parameter as `&%s`", x.Name, elem)
 		}
@@ -195,12 +228,21 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 			case 2:
 				fn.Ret = types.BoolT
 			case 3:
-				fn.Params = []*types.Type{elem, elem}
+				// The accumulator is owned; the element can be borrowed in
+				// place when it owns memory (the first parameter stays owned).
+				fn.Params = []*types.Type{elem, pt}
 				fn.Ret = elem
 			}
 			want[i] = fn
 		case i < len(sig.elem) && sig.elem[i]:
-			want[i] = elem
+			// A `Vec<String>` search accepts a borrowed `str` needle, like
+			// `HashMap::contains_str`: no key has to be allocated to ask a
+			// question. Anything else must be the element type.
+			if lit, ok := x.Args[i].(*ast.LiteralExpr); ok && lit.Kind == token.KindString && elem.Kind == types.StringKind {
+				want[i] = types.StrT
+			} else {
+				want[i] = elem
+			}
 		default:
 			want[i] = p
 		}
@@ -226,23 +268,56 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 // counts, so an unannotated closure keeps taking the element by value.
 func (c *checker) vecClosureBorrows(x *ast.MethodCallExpr, sig vecMethodSig, elem *types.Type) bool {
 	idx := 0
+	// `fold` takes the closure as its second argument, and inside that closure
+	// the element is the second parameter (the first is the accumulator).
+	pIdx := 0
 	if sig.closure == 3 {
-		idx = 1
+		idx, pIdx = 1, 1
 	}
 	if idx >= len(x.Args) {
 		return false
 	}
 	lam, ok := x.Args[idx].(*ast.LambdaExpr)
-	if !ok || len(lam.Params) == 0 || lam.Params[0].Ty == nil {
+	if !ok || pIdx >= len(lam.Params) || lam.Params[pIdx].Ty == nil {
 		return false
 	}
-	pt := c.resolveType(lam.Params[0].Ty)
+	pt := c.resolveType(lam.Params[pIdx].Ty)
 	return pt != nil && pt.Kind == types.Ref && types.Equal(pt.Elem, elem)
 }
 
 // VecMethodMut reports whether the builtin `Vec` method takes `&mut self`.
 // Codegen uses it to decide whether the receiver is written through.
 func VecMethodMut(name string) bool { return vecMethods[name].mut }
+
+// elemComparable reports whether elements of type t can be compared by value.
+// A String compares by content (length + bytes); every `Copy` type compares
+// field-wise, which for a flat value is a byte comparison. A non-`Copy` struct
+// may hold an owning field (a String, a Vec) whose pointer is not the value, so
+// it is not comparable.
+func elemComparable(t *types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case types.StringKind, types.Str:
+		return true
+	case types.EnumKind:
+		// A payload-less enum IS its tag, so equality is exact. A payload lives
+		// in a union whose bytes are not the value, so it has no comparison.
+		return t.En != nil && !t.En.HasPayload()
+	case types.StructKind:
+		if t.St == nil {
+			return false
+		}
+		for _, f := range t.St.Fields {
+			if !elemComparable(f.Ty) {
+				return false
+			}
+		}
+		return true
+	}
+	return t.IsCopy()
+}
 
 // IsVecMethod reports whether name is a builtin `Vec` method.
 func IsVecMethod(name string) bool {

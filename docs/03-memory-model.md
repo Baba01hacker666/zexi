@@ -23,6 +23,9 @@ no pauses. The cost is compiler complexity — paid once, in Go, by us.
    field, an array element, or a heap allocation reachable from one.
 2. **Moves transfer ownership.** Assigning or passing a non-`Copy` value moves
    it; the source becomes *uninitialized* and using it is a compile error.
+   *Uninitialized* is tracked per **field**, so a struct may be taken apart one
+   field at a time — the compiler records that `p.second` is gone while `p.first`
+   is still live. See [§3.4](#34-partial-moves) for the rules.
 3. **Borrows are temporary, checked accesses.** `&T` is a shared borrow, `&mut T`
    is exclusive. Aliasing rules (below) are enforced by the checker.
 4. **Drop is static.** When an owner goes out of scope (or is moved into a
@@ -30,6 +33,43 @@ no pauses. The cost is compiler complexity — paid once, in Go, by us.
    runtime bookkeeping decides when to free. The one exception is the reference
    count on a closure record: the *points* where references are taken and
    released are still static, only the count is dynamic.
+
+## 3.4 Partial moves
+
+A move takes the field it names, not the whole variable. This is what makes the
+swap idiom — the reason `impl` blocks exist — expressible at all:
+
+```zexi
+struct Pair { first: i64, second: String }
+
+impl Pair {
+    fn swap(self) -> Pair2 {
+        return Pair2 { first: self.second, second: self.first };
+    }
+}
+struct Pair2 { first: String, second: i64 }
+```
+
+The checker keys moves by *path*: `self.second` is moved, `self.first` is not,
+and the two uses are independent. Reading one field after its sibling was moved
+is fine, and abandoning the binding once every field has been taken is fine too.
+The errors that remain are the ones that would free or duplicate an owner twice:
+
+| Situation | Result |
+| --- | --- |
+| `let a = p.a; let b = p.b;` — each field once | legal |
+| `let a = p.a; let b = p.a;` — one field twice | <code>E0382 use of moved value \`p.a\`</code> |
+| `let a = p.a; take(p);` — whole value after a field | <code>E0382 use of partially moved value \`p\`</code> |
+| `let a = p.a; println(p.b);` — reading a live sibling | legal |
+| `let a = p.a; p.a = v;` — writing the field back | legal (the move is repaired) |
+| `let s = o.inner.s; take(o.inner);` — parent of a moved field | `E0382` (paths nest) |
+| `if c { let a = p.a; } println(p.a);` — move on one path | `E0382` (joined conservatively) |
+
+Moves recorded inside a branch survive the join, matching the existing
+"moved on any path is moved" rule: reinitialization is not yet flow-sensitive,
+so a field refilled in the `else` arm stays considered moved. A field written
+back on the *same* straight-line path — `p.a = v` — does clear its record, which
+is what lets a loop or a retry refill the value it just consumed.
 
 ## 3.3 Aliasing rules (the "one mutable XOR many shared")
 
@@ -97,6 +137,16 @@ automatically. Lifetimes are erased before codegen.
   build|run|emit --report-bounds` prints how many checks were elided and how
   many stayed. Elision is an optimization; soundness never depends on it — an
   unprovable index still panics.
+- **`zx_bounds` is the whole cost of hand-written sort.** `bench/sort` (a
+  quicksort over a 400 000-element array, every access checked) runs in 151 ms
+  against plain C's 132 ms. Replacing `zx_bounds` with an identity function in
+  the emitted C and rebuilding makes the Zexi binary run in 132 ms — exactly the
+  C time. So there is no other overhead to chase there; the 1.14× is the check.
+  A `__builtin_expect` hint does not help (153 ms), so it is not branch
+  prediction but the dataflow itself. Closing the gap needs a relational fact,
+  not a cheaper check: the partition loop's indices are bounded by `hi`, which
+  is bounded by the array length, and today's facts only describe a loop
+  variable directly compared against a constant or a length.
 - Integer arithmetic **checks overflow in debug** (panic) and wraps in release;
   `+%`/`Wrapping<T>` would opt into wrap everywhere. Unsigned arithmetic wraps
   by definition — there is no "overflow" to report — so only signed overflow is

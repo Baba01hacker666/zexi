@@ -31,6 +31,11 @@ type mapMethodSig struct {
 	retOptionVal bool
 	// retOptionRef means the result is `Option<&V>`.
 	retOptionRef bool
+	// retVecKeys / retVecVals mean the result is a fresh `Vec` of every key or
+	// every value, cloned. Without them a map's contents cannot be visited at
+	// all: the table's order is internal and there is no iterator.
+	retVecKeys bool
+	retVecVals bool
 	// mut marks a `&mut self` receiver.
 	mut bool
 }
@@ -45,6 +50,8 @@ var mapMethods = map[string]mapMethodSig{
 	"contains_key": {params: []*types.Type{nil}, isKey: []bool{true}, ret: types.BoolT},
 	"contains_str": {params: []*types.Type{types.StrT}, ret: types.BoolT},
 	"clear":        {ret: types.UnitT, mut: true},
+	"keys_vec":     {retVecKeys: true},
+	"values_vec":   {retVecVals: true},
 }
 
 // mapKeyVal returns the key and value types of a `HashMap<K, V>` type.
@@ -188,6 +195,18 @@ func (c *checker) inferMapMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 		return c.optionOf(x.Sp, val, false)
 	case sig.retOptionRef:
 		return c.optionOf(x.Sp, val, true)
+	case sig.retVecKeys, sig.retVecVals:
+		// The snapshot clones every element so the map keeps ownership, so a
+		// payload with no clone (an arbitrary owning struct) is rejected here
+		// rather than lowering to a bitwise copy that would double-free.
+		elem := key
+		if sig.retVecVals {
+			elem = val
+		}
+		if !elem.IsCopy() && elem.Kind != types.StringKind {
+			c.errAt(x, "E0277", "`%s` needs a cloneable element type, but `%s` has none", x.Name, elem)
+		}
+		return &types.Type{Kind: types.VecKind, Elem: elem}
 	default:
 		return sig.ret
 	}

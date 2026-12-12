@@ -1215,6 +1215,15 @@ func (c *checker) makeFnInner(d *ast.FnDecl, recv *types.Type) *Fn {
 		fn.Ret = c.resolveType(d.Ret)
 	}
 	if fn.Ret == nil {
+		// An unresolvable return type was already reported (E0412). Record it as
+		// `Invalid` rather than `()`, so the body check does not pile a false
+		// "this function returns `()`, so `return` cannot take a value" on top of
+		// every `return value` in it: one missing type used to produce one real
+		// error and one phantom error per return.
+		if d.Ret != nil {
+			fn.Ret = types.InvalidT
+			return fn
+		}
 		fn.Ret = types.UnitT
 	}
 	// A body-less function must be extern/FFI.
@@ -2376,6 +2385,24 @@ func (c *checker) inferAssign(x *ast.AssignExpr) *types.Type {
 			c.errAt(x.Rhs, "E0308", "mismatched types: expected `%s`, found `%s`", lt, rt)
 		}
 	} else {
+		// A compound assignment reads the left side as a number (or a String
+		// to append to). An auto-deref would read a `&T` as its referent and
+		// then add a *pointer* to it in C, so a borrow is rejected here. The
+		// binary operators already reject one; `+=` used to accept it.
+		if lt.Kind == types.Ref {
+			c.errAt(x.Rhs, "E0308", "compound assignment requires a numeric type, found `%s`", lt)
+			return types.UnitT
+		}
+		// The right operand must itself match the left one. Without this,
+		// `n += &m` type-checked and emitted `n += ptr` in C, which the C
+		// compiler only flagged as a warning: the program then printed a
+		// pointer as an integer. A `String` target accepts any scalar text.
+		// Only report the operand mismatch when the left side itself is a
+		// type that `op=` supports; otherwise the message below already
+		// explains why the statement cannot work.
+		if rt != nil && c.compoundKindOK(x.Op, lt) && !c.compoundOperandOK(x.Op, lt, rt) {
+			c.errAt(x.Rhs, "E0308", "compound assignment cannot combine `%s` and `%s`", lt, rt)
+		}
 		switch {
 		case lt.Kind == types.StringKind && x.Op == token.KindPlusEq:
 			// `s += t` appends to an owning `String`; a scalar `t` is formatted
@@ -2500,6 +2527,14 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 			c.checkExpr(a, nil)
 		}
 		return nil
+	}
+	// A function the program declares wins over the builtin of the same name.
+	// Otherwise a perfectly reasonable helper — `fn len(buf: &[u8]) -> i64` to
+	// measure a C-style buffer — would be shadowed by the builtin and rejected
+	// for having an argument the builtin does not accept. The builtins below
+	// stay reachable under their own names as long as nothing shadows them.
+	if _, shadowed := c.info.Fns[name]; shadowed {
+		return c.inferCallToFn(x, name, expected)
 	}
 	if name == "print" || name == "println" || name == "eprint" || name == "eprintln" {
 		return c.inferPrint(x)
@@ -2633,8 +2668,7 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 		}
 		return ft.Ret
 	}
-	fn, ok := c.info.Fns[name]
-	if !ok {
+	if _, ok := c.info.Fns[name]; !ok {
 		// A bare variant name (`Ok(x)`, `Some(x)`) resolves against the
 		// expected enum type, so the examples read naturally.
 		if t := c.inferBareVariantCtor(x, name, expected); t != nil {
@@ -2645,6 +2679,22 @@ func (c *checker) inferCall(x *ast.CallExpr, expected *types.Type) *types.Type {
 			cands = append(cands, n)
 		}
 		c.errAt(x.Callee, "E0425", "cannot find function `%s` in this scope%s", name, suggest.Name(name, cands))
+		for _, a := range x.Args {
+			c.checkExpr(a, nil)
+		}
+		return nil
+	}
+	return c.inferCallToFn(x, name, expected)
+}
+
+// inferCallToFn checks a call to a top-level function the program declares.
+// A user function with a builtin's name takes precedence over the builtin, so
+// this runs before the builtin switch when the name is already known.
+func (c *checker) inferCallToFn(x *ast.CallExpr, name string, expected *types.Type) *types.Type {
+	fn, ok := c.info.Fns[name]
+	if !ok {
+		// Callers check this first; keep the diagnostic honest if one does not.
+		c.errAt(x.Callee, "E0425", "cannot find function `%s` in this scope", name)
 		for _, a := range x.Args {
 			c.checkExpr(a, nil)
 		}
@@ -2952,14 +3002,39 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 	}
 	x.Args = c.resolveArgs(x.Sp, x.Args, tmpl.ParamNames, tmpl.Defaults, label, false)
 	if !allBound(tmpl.Generics, bindings) {
+		// Two passes. A parameter is first inferred from a *direct* argument
+		// only: `first_of(&rows)` cannot bind `T` from `&Vec<T>` versus the
+		// argument's `&Vec<R>`, because the argument's own type says the same
+		// nothing the parameter does. Binding it anyway records a parametric
+		// type, which `bindGenericArgs` rejects as "could not infer" even
+		// though the answer was in hand. The second pass pairs each parameter
+		// with the argument's checked type, which is what lets
+		// `first_of::<R>(&rows)` bind through a `&Vec<T>` parameter.
 		for i, a := range x.Args {
+			if i >= len(tmpl.Params) {
+				c.checkExpr(a, nil)
+				continue
+			}
 			var hint *types.Type
-			if i < len(tmpl.Params) {
-				hint = hintType(tmpl.Params[i])
+			hint = hintType(tmpl.Params[i])
+			// A closure argument needs its `fn(..)` shape even when some of its
+			// element types are still unbound: `max_of(3, 9, |x, y| ..)` has `T`
+			// pinned by the first argument by the time the closure is reached,
+			// so substituting what is known types it fully.
+			if _, isLambda := a.(*ast.LambdaExpr); isLambda {
+				if ft := c.maybeFnType(tmpl.Params[i], bindings); ft != nil {
+					hint = ft
+				}
 			}
 			at := c.checkExpr(a, hint)
-			if i < len(tmpl.Params) {
-				c.unify(tmpl.Params[i], at, bindings)
+			// A reference parameter accepts a reference argument, so pair the
+			// pointees: the caller's `&rows` is `&Vec<R>`, which says what
+			// `&Vec<T>` needs to learn.
+			direct := tmpl.Params[i]
+			if direct.Kind == types.Ref && at != nil && at.Kind == types.Ref {
+				c.unify(direct.Elem, at.Elem, bindings)
+			} else {
+				c.unify(direct, at, bindings)
 			}
 		}
 	}
@@ -2971,6 +3046,82 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 	// Re-check the arguments against the concrete signature so that integer
 	// literals adopt the instantiated type (e.g. `id::<i64>(1)`).
 	return c.checkCallArgs(x, inst, label)
+}
+
+// maybeFnType substitutes already-bound parameters into a template type and
+// reports it when the result is a concrete `fn` type. It is how a closure
+// argument to a generic function gets a target type: the shape comes from the
+// template, the element types from whatever has been inferred so far.
+func (c *checker) maybeFnType(t *types.Type, bindings map[string]*types.Type) *types.Type {
+	sub, ok := c.substType(t, bindings)
+	if !ok || sub == nil || sub.Kind != types.Fn {
+		return nil
+	}
+	return sub
+}
+
+// substType copies t with every bound type parameter replaced. It reports false
+// when a parameter is still unbound, so callers can tell "not yet".
+func (c *checker) substType(t *types.Type, bindings map[string]*types.Type) (*types.Type, bool) {
+	if t == nil {
+		return nil, false
+	}
+	switch t.Kind {
+	case types.ParamKind:
+		b, ok := bindings[t.ParamName]
+		if !ok || b == nil || b.Kind == types.Invalid || containsParam(b) {
+			return nil, false
+		}
+		return b, true
+	case types.Fn:
+		out := *t
+		out.Params = make([]*types.Type, len(t.Params))
+		for i, p := range t.Params {
+			sp, ok := c.substType(p, bindings)
+			if !ok {
+				return nil, false
+			}
+			out.Params[i] = sp
+		}
+		sr, ok := c.substType(t.Ret, bindings)
+		if !ok {
+			return nil, false
+		}
+		out.Ret = sr
+		return &out, true
+	case types.Ref, types.Ptr, types.Slice, types.Array:
+		se, ok := c.substType(t.Elem, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Elem = se
+		return &out, true
+	case types.VecKind:
+		se, ok := c.substType(t.Elem, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Elem = se
+		return &out, true
+	case types.MapKind:
+		sk, ok := c.substType(t.Key, bindings)
+		if !ok {
+			return nil, false
+		}
+		sv, ok := c.substType(t.Val, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Key, out.Val = sk, sv
+		return &out, true
+	}
+	if containsParam(t) {
+		return nil, false
+	}
+	return t, true
 }
 
 // bindGenericArgs materializes the concrete arguments for a generic item,
@@ -3043,6 +3194,17 @@ func (c *checker) unify(pat, got *types.Type, b map[string]*types.Type) bool {
 	switch pat.Kind {
 	case types.Ref, types.Ptr, types.Slice:
 		return c.unify(pat.Elem, got.Elem, b)
+	case types.VecKind:
+		// `Vec<T>` carries its element type in Elem, but unify had no case for
+		// it, so no parameter inside a Vec could ever be inferred: `fn
+		// len_of<T>(v: &Vec<T>)` called as `len_of(&v)` reported E0282 even
+		// though the argument is a `Vec<R>` that says what T is.
+		return c.unify(pat.Elem, got.Elem, b)
+	case types.MapKind:
+		if !c.unify(pat.Key, got.Key, b) {
+			return false
+		}
+		return c.unify(pat.Val, got.Val, b)
 	case types.Array:
 		if pat.Len != got.Len {
 			return false
@@ -3065,12 +3227,22 @@ func (c *checker) unify(pat, got *types.Type, b map[string]*types.Type) bool {
 		}
 		ok := true
 		for i := range pat.Params {
+			// Unify both ways here. A parameter type is contravariant, so when
+			// the template says `fn(T, T) -> bool` and the argument supplies
+			// `fn(i64, i64) -> bool`, the binding has to happen from the
+			// argument's parameter — the first direction alone leaves `T`
+			// unbound and the call dies with E0282 even though the answer is
+			// right there in the argument.
 			if !c.unify(pat.Params[i], got.Params[i], b) {
-				ok = false
+				if !c.unify(got.Params[i], pat.Params[i], b) {
+					ok = false
+				}
 			}
 		}
 		if !c.unify(pat.Ret, got.Ret, b) {
-			ok = false
+			if !c.unify(got.Ret, pat.Ret, b) {
+				ok = false
+			}
 		}
 		return ok
 	case types.StructKind:
@@ -3278,6 +3450,10 @@ func containsParam(t *types.Type) bool {
 		return true
 	case types.Ref, types.Ptr, types.Slice, types.Array:
 		return containsParam(t.Elem)
+	case types.VecKind:
+		return containsParam(t.Elem)
+	case types.MapKind:
+		return containsParam(t.Key) || containsParam(t.Val)
 	case types.Tuple:
 		if slices.ContainsFunc(t.Elems, containsParam) {
 			return true
@@ -3467,6 +3643,10 @@ var stringCtorSig = map[string][]*types.Type{
 	"new":           nil,
 	"from":          {types.StrT},
 	"with_capacity": {types.UsizeT},
+	// from_bytes copies a byte slice, so a buffer assembled by hand (a lexer's
+	// scratch space, a decoder's output) becomes an ordinary String without
+	// going through a NUL-terminated pointer.
+	"from_bytes": {{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}},
 }
 
 // inferStringCtor checks `String::new()`, `String::from(str)`, and
@@ -3535,14 +3715,20 @@ func stringMethodNames() []string {
 }
 
 var stringMethods = map[string]stringMethodSig{
-	"len":         {params: nil, ret: types.UsizeT},
-	"is_empty":    {params: nil, ret: types.BoolT},
-	"as_str":      {params: nil, ret: types.StrT},
-	"clone":       {params: nil, ret: types.StringT},
-	"clear":       {params: nil, ret: types.UnitT, mut: true},
-	"push":        {params: []*types.Type{types.CharT}, ret: types.UnitT, mut: true},
-	"push_str":    {params: []*types.Type{types.StrT}, ret: types.UnitT, mut: true, variadic: true},
-	"push_byte":   {params: []*types.Type{types.U8T}, ret: types.UnitT, mut: true},
+	"len":       {params: nil, ret: types.UsizeT},
+	"is_empty":  {params: nil, ret: types.BoolT},
+	"as_str":    {params: nil, ret: types.StrT},
+	"clone":     {params: nil, ret: types.StringT},
+	"clear":     {params: nil, ret: types.UnitT, mut: true},
+	"push":      {params: []*types.Type{types.CharT}, ret: types.UnitT, mut: true},
+	"push_str":  {params: []*types.Type{types.StrT}, ret: types.UnitT, mut: true, variadic: true},
+	"push_byte": {params: []*types.Type{types.U8T}, ret: types.UnitT, mut: true},
+	// In-place numeric appends. `f"{n}"` allocates a whole String to add a
+	// single number; these write the digits straight into the receiver and
+	// reuse its buffer, which is what a log line or a serializer wants.
+	"push_int":    {params: []*types.Type{types.I64T}, ret: types.UnitT, mut: true},
+	"push_uint":   {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"push_float":  {params: []*types.Type{types.F64T}, ret: types.UnitT, mut: true},
 	"push_bytes":  {params: []*types.Type{{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}}, ret: types.UnitT, mut: true},
 	"as_bytes":    {params: nil, ret: &types.Type{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}},
 	"byte_at":     {params: []*types.Type{types.UsizeT}, ret: types.I64T},
@@ -5365,7 +5551,16 @@ func (c *checker) inferIf(x *ast.IfExpr, expected *types.Type) *types.Type {
 		}
 		return types.UnitT
 	}
-	elseT := c.checkExpr(x.Else, thenT)
+	// An `else if` chain is one expression: the inner `if` must be compared
+	// against the *expected* type, not against this branch's type. Otherwise
+	// `if a { x } else if b { return } else { y }` compared the inner `if`
+	// (`never` once its else returns) with `x`'s type and reported a mismatch,
+	// and codegen then dropped the `return` on the floor.
+	want := thenT
+	if expected != nil {
+		want = expected
+	}
+	elseT := c.checkExpr(x.Else, want)
 	// A diverging branch takes on the type of the other branch.
 	if thenT.Kind == types.Never && elseT.Kind == types.Never {
 		return types.NeverT
@@ -5460,7 +5655,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 		}
 		if it != nil && it.Kind == types.Array {
 			if !it.Elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate an array of non-`Copy` element type `%s` by value", it.Elem)
+				c.errByValueIter(x.Iter, "an array", it.Elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, it.Elem)
@@ -5473,7 +5668,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 		if elem := types.SliceElem(it); elem != nil {
 			// A slice yields `Copy` elements by value, like an array.
 			if !elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate a slice of non-`Copy` element type `%s` by value", elem)
+				c.errByValueIter(x.Iter, "a slice", elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, elem)
@@ -5487,7 +5682,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 			// As with arrays, elements must be `Copy`: the binding is a copy
 			// of each element, and an owned element would be dropped twice.
 			if !base.Elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate a `Vec` of non-`Copy` element type `%s` by value", base.Elem)
+				c.errByValueIter(x.Iter, "a `Vec`", base.Elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, base.Elem)
@@ -5534,6 +5729,11 @@ func (c *checker) inferJump(x *ast.JumpExpr) *types.Type {
 			return types.NeverT
 		}
 		vt := c.checkExpr(x.Val, c.cur.Ret)
+		if c.cur.Ret.Kind == types.Invalid || (vt != nil && vt.Kind == types.Invalid) {
+			// The return type did not resolve (already reported); do not pile a
+			// mismatch on top of it.
+			return types.NeverT
+		}
 		if c.cur.Ret.Kind == types.Unit {
 			if vt != nil && vt.Kind != types.Unit && vt.Kind != types.Never {
 				c.errAt(x.Val, "E0308", "this function returns `()`, so `return` cannot take a value")
@@ -5755,6 +5955,14 @@ func (c *checker) assignable(dst, src *types.Type) bool {
 	if dst.Kind == types.Ref && dst.Elem != nil && dst.Elem.Kind == types.Slice &&
 		src.Kind == types.Slice && types.Equal(dst.Elem, src) {
 		return !dst.Mut
+	}
+	// `&Vec<T>` is a `&[T]`: a `Vec` is a `(ptr, len, cap)` header, so borrowing
+	// it is the same view a slice is. Without this, no slice-taking stdlib
+	// function (`sort::i64`, `text::join`) could be handed a `Vec` at all.
+	if dst.Kind == types.Ref && dst.Elem != nil && dst.Elem.Kind == types.Slice &&
+		src.Kind == types.Ref && src.Elem != nil && src.Elem.Kind == types.VecKind &&
+		types.Equal(dst.Elem.Elem, src.Elem.Elem) {
+		return !dst.Mut || src.Mut
 	}
 	return false
 }
@@ -6422,4 +6630,55 @@ func DecodeString(s string) (string, bool) {
 		}
 	}
 	return b.String(), true
+}
+
+// compoundOperandOK reports whether `lhs op= rhs` is well typed. The right
+// operand has to be the left one's type (after the usual integer-literal
+// adoption, which the checker has already applied), except that `s += x` on a
+// `String` accepts any printable scalar because it is rendered as text.
+// compoundKindOK reports whether `lhs` is a type the given `op=` is defined on.
+func (c *checker) compoundKindOK(op token.Kind, lhs *types.Type) bool {
+	if lhs == nil {
+		return false
+	}
+	switch op {
+	case token.KindPlusEq:
+		return lhs.Kind.IsNumeric() || lhs.Kind == types.StringKind
+	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
+		token.KindCaretEq, token.KindPercentEq:
+		return lhs.Kind.IsInt()
+	default:
+		return lhs.Kind.IsNumeric()
+	}
+}
+
+func (c *checker) compoundOperandOK(op token.Kind, lhs, rhs *types.Type) bool {
+	if lhs == nil || rhs == nil {
+		return true
+	}
+	if lhs.Kind == types.StringKind && op == token.KindPlusEq {
+		// Appending renders the value as text, so any scalar will do.
+		return rhs.Kind.IsNumeric() || rhs.Kind == types.Bool || rhs.Kind == types.Char ||
+			isStrLike(rhs)
+	}
+	switch op {
+	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
+		token.KindCaretEq, token.KindPercentEq:
+		return rhs.Kind.IsInt()
+	default:
+		// Mixed integer widths are allowed, as they always have been in
+		// `op=` (codegen widens); a borrow or a non-number is not.
+		return rhs.Kind.IsNumeric()
+	}
+}
+
+// errByValueIter reports a `for x in container` over a non-`Copy` element
+// type. Iterating by value copies each element, which would double-drop an
+// owned type, so the fix is always to borrow the container: `for x in &v`
+// binds `&T` and copies nothing. Saying so turns a dead end into one edit.
+func (c *checker) errByValueIter(iter ast.Expr, what string, elem *types.Type) {
+	d := diag.New("E0507", "cannot iterate %s of non-`Copy` element type `%s` by value", what, elem).
+		WithSpan(iter.Span()).
+		WithHelp("iterate a borrow (`for x in &<container>`) to bind `&%s` and copy nothing", elem)
+	c.errs = append(c.errs, d)
 }

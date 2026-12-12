@@ -216,7 +216,7 @@ and object key order is preserved.
 | `chan_new(cap)` → `Chan` | bounded channel |
 | `Chan::send/recv/try_recv/close/len/closed` | channel operations |
 | `Chan::recv_timeout/send_timeout`, `chan_send_timeout`, `chan_select2` | bounded waits and two-channel select (see [`21-typed-sync.md`](21-typed-sync.md)) |
-| `atomic_new`, `Atomic::add/get/set` | atomics |
+| `atomic_new`, `Atomic::add/get/set`, `Atomic::ok` | atomics (slot-based; `ok()` reports a failed allocation) |
 | `Pool::new(workers)`, `.submit(f, arg)`, `.wait()`, `.result(seq)`, `.map(f, lo, hi)`, `.free()` | fixed-size worker pool |
 | `cpu_count()` | available cores |
 
@@ -382,6 +382,14 @@ input, while `hex_decode_bytes`/`base64_decode_bytes` return
 | `arg_count()` / `arg_at(i)` | command-line arguments (`arg_at` returns `String`) |
 | `project_dir()` | directory of the entry file, baked into the binary |
 | `String::from`, `Vec::new`, `HashMap::new` | container constructors |
+| `String::from_bytes(&bytes)` | copy a `&[u8]` / `&Vec<u8>` into an owned `String`; embedded NULs are kept as bytes |
 | `s.push_str(a, b, ...)` | append one or more `str` arguments in order (a `String` argument is borrowed) |
 | `HashMap::get_str(key: str)`, `HashMap::contains_str(key: str)` | borrowed-key lookups on `HashMap<String, V>` (no key allocation) |
+| `HashMap::keys_vec()`, `HashMap::values_vec()` | snapshot every key or value into a fresh `Vec` (there is no map iterator) |
+| `Vec::get(i)`, `Vec::first()`, `Vec::last()` | `Option<&T>` lookups that borrow the slot instead of panicking like `v[i]` |
+| `Vec::swap(i, j)` | exchange two elements in place (bounds-checked); moves nothing, so it works for `String` elements too |
+| `v.reverse()` | reverse the elements in place (a swap loop, so it works for `String` elements too) |
+| `v.index_of(x) -> i64` | index of the first element equal to `x`, or `-1`; elements compare by value — `String` by content, a struct field by field. For `Vec<String>` a `str` needle is accepted and compared in place |
+| `v.contains(x) -> bool` | whether any element equals `x` (`index_of(x) >= 0`) |
+| `v.fold(init, \|acc, x\| …)` | fold the elements into an owned accumulator; the element parameter may borrow (`\|acc: String, x: &String\| …`), which is how owning elements are folded |
 | closures (`\|x\| …`) | see [§15](15-closures.md) |

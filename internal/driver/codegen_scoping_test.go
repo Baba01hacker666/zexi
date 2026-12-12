@@ -732,3 +732,562 @@ func TestNarrowExpressionWidthInReleaseAndDebug(t *testing.T) {
 // faster than the production default -O2; tests that care about optimization
 // level or overflow behavior pass an explicit Options.
 func testOptions() driver.Options { return driver.Options{OptLevel: "1"} }
+
+// TestInterpolateBorrowedValue is a regression test for a silent wrong answer:
+// `interpStrValue` had no case for a `Ref`, so `f"{w}"` with `w: &String`
+// pushed nothing and printed an empty field, while `println(w)` printed the
+// value correctly. Every scalar form behind a borrow has to interpolate.
+func TestInterpolateBorrowedValue(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `struct P { name: String, age: i64 }
+
+fn show(r: &i64, s: &String, p: &P) {
+    println(f"i64={r} str={s}");
+    println(f"field={p.age} name={p.name}");
+}
+
+fn main() {
+    let n: i64 = 42;
+    let mut s = String::from("zexi");
+    let p = P { name: String::from("Ada"), age: 36 };
+    show(&n, &s, &p);
+    let m = &mut s;
+    m.push('!');
+    println(f"after={s}");
+    let b = true;
+    let f = 1.5;
+    let c = 'Q';
+    println(f"bool={&b} f={&f} char={&c}");
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("alpha"));
+    for w in &words {
+        println(f"word={w}");
+    }
+}
+`
+	want := "i64=42 str=zexi\n" +
+		"field=36 name=Ada\n" +
+		"after=zexi!\n" +
+		"bool=true f=1.5 char=Q\n" +
+		"word=alpha\n"
+	wantOutput(t, "interp_borrow", src, want)
+}
+
+// TestVecBorrowsAsSlice pins the `&Vec<T>` -> `&[T]` coercion. A `Vec` is a
+// `(ptr, len, cap)` header, so borrowing one is the same view a slice is; before
+// this, no slice-taking function could be handed a `Vec` at all, which made
+// `sort::i64`, `sort::by_i64`, and `text::join` unreachable from the container
+// the standard library builds everything else out of.
+func TestVecBorrowsAsSlice(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+
+fn total(xs: &[i64]) -> i64 {
+    let mut t: i64 = 0;
+    for x in xs { t += x; }
+    t
+}
+
+fn bump_all(xs: &mut [i64]) {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        xs[i] += 100;
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(3); v.push(1); v.push(4); v.push(1); v.push(5);
+    println(total(&v));
+    // The mutable borrow reaches the Vec's own storage.
+    bump_all(&mut v);
+    println(v[0], v[4]);
+    // A slice-taking stdlib function now accepts the Vec directly.
+    sort::i64(&mut v);
+    println(v[0], v[1], v[4]);
+    sort::by_i64(&mut v, |a, b| a > b);
+    println(v[0], v[4]);
+}
+`
+	want := "14\n103 105\n101 101 105\n105 101\n"
+	wantOutput(t, "vec_as_slice", src, want)
+}
+
+// TestSortComparatorIsATotalOrder is a regression test for a comparator that
+// broke qsort's contract: with a caller-provided `less`, the old comparator
+// returned only -1/+1, so no pair could ever compare equal and the result
+// depended on libc internals. The predicate is now asked both ways.
+func TestSortComparatorIsATotalOrder(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    // Deliberately full of duplicates: duplicates are exactly the case a
+    // comparator that never reports equality gets wrong.
+    while i < 4000 {
+        v.push(i % 7);
+        i += 1;
+    }
+    sort::by_i64(&mut v, |a, b| a < b);
+    let mut ok = true;
+    let mut k: usize = 1;
+    while k < v.len() {
+        if v[k - 1] > v[k] { ok = false; }
+        k += 1;
+    }
+    println(ok, v[0], v[3999]);
+}
+`
+	wantOutput(t, "sort_total_order", src, "true 0 6\n")
+}
+
+// TestVecSafeAccessors pins `Vec::get`/`first`/`last`. Before these existed the
+// only way to read an element was `v[i]`, which panics out of bounds: there was
+// no way to ask "is there a last element?" without checking `len` first, and a
+// lookup had to move the element out with `pop`.
+func TestVecSafeAccessors(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(10); v.push(20); v.push(30);
+    println(v.get(0).unwrap(), v.get(2).unwrap());
+    println(v.get(3).is_none());
+    println(v.first().unwrap(), v.last().unwrap());
+    // The payload is a borrow, so only reads go through it.
+    if let Some(x) = v.last() { println(*x + 1); }
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("alpha"));
+    println(s.first().unwrap());
+    let e: Vec<i64> = Vec::new();
+    println(e.first().is_none(), e.last().is_none(), e.get(0).is_none());
+}
+`
+	want := "10 30\ntrue\n10 30\n31\nalpha\ntrue true true\n"
+	wantOutput(t, "vec_safe_accessors", src, want)
+}
+
+// TestVecSearchAndReverse pins `reverse`, `index_of` and `contains`, including
+// that elements compare by value rather than by pointer: the String elements
+// are equal by content and the struct holds a String field.
+func TestVecSearchAndReverse(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `struct Inner { tag: String, n: i64 }
+struct Outer { name: String, inner: Inner }
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(3); v.push(1); v.push(2);
+    println(v.index_of(1), v.index_of(9), v.contains(2), v.contains(7));
+    v.reverse();
+    println(v[0], v[1], v[2]);
+
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("a"));
+    s.push(String::from("b"));
+    println(s.index_of(String::from("b")), s.contains(String::from("z")));
+    s.reverse();
+    println(s[0], s[1]);
+
+    let probe = Outer { name: String::from("y"), inner: Inner { tag: String::from("u"), n: 8 } };
+    let mut o: Vec<Outer> = Vec::new();
+    o.push(Outer { name: String::from("x"), inner: Inner { tag: String::from("t"), n: 7 } });
+    o.push(Outer { name: String::from("y"), inner: Inner { tag: String::from("u"), n: 8 } });
+    println(o.index_of(probe), o.contains(probe));
+
+    // A Vec<String> search takes a borrowed str needle, so no key is
+    // allocated to ask the question. The elements are ["b", "a"] here.
+    println(s.contains("b"), s.index_of("a"), s.contains("zz"));
+
+    let mut e: Vec<i64> = Vec::new();
+    e.reverse();
+    println(e.len(), e.index_of(1), e.contains(1));
+}
+`
+	want := "1 -1 true false\n2 1 3\n1 false\nb a\n1 true\ntrue 1 false\n0 -1 false\n"
+	wantOutput(t, "vec_search", src, want)
+}
+
+// TestVecSearchRejectsOwningPayload pins that an element type with no value
+// comparison is a diagnostic, not a pointer comparison that answers -1.
+func TestVecSearchRejectsOwningPayload(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "own.zx")
+	src := `enum Op { Num(i64), Add }
+fn main() {
+    let mut v: Vec<Op> = Vec::new();
+    v.push(Op::Add);
+    println(v.contains(Op::Num(3)));
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, filepath.Join(dir, "own"), testOptions(), em); ok {
+		t.Fatal("build succeeded for a non-comparable element type")
+	}
+	var sb strings.Builder
+	em.Render(&sb, em.FirstFileID())
+	if got := sb.String(); !strings.Contains(got, "E0277") || !strings.Contains(got, "contains") {
+		t.Fatalf("unexpected diagnostic:\n%s", got)
+	}
+}
+
+// TestHashMapKeyWithNUL pins that a String key containing an embedded NUL is
+// distinct from its prefix. The runtime compares length + memcmp, so `"A\0B"`
+// and `"A"` are different keys — a strcmp-based comparison would conflate them.
+func TestHashMapKeyWithNUL(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(65); raw.push(0); raw.push(66);
+    let k = String::from_bytes(&raw);
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("A"), 1);
+    m.insert(k, 2);
+    println(m.len());
+    println(m.contains_str("A"), m.contains_str("AB"));
+}
+`
+	want := "2\ntrue false\n"
+	wantOutput(t, "hashmap_nul_key", src, want)
+}
+
+// TestGenericFnClosureArgument pins a closure passed to a generic function
+// whose parameter is `fn(T, T) -> bool`. The template's type is not yet
+// concrete, so the closure never got a target type and the call was rejected
+// with E0282 even though `T` was pinned by the argument before it. Typing the
+// closure from the partially-substituted signature fixes it.
+func TestGenericFnClosureArgument(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn max_of<T>(a: T, b: T, less: fn(T, T) -> bool) -> T {
+    if less(a, b) { return b; }
+    return a;
+}
+
+fn main() {
+    println(max_of(3, 9, |x, y| x < y));
+    println(max_of(3, 9, |x, y| x > y));
+    println(max_of("apple", "fig", |x, y| x < y));
+}
+`
+	want := "9\n3\nfig\n"
+	wantOutput(t, "generic_fn_closure", src, want)
+}
+
+// TestStringFromBytes pins `String::from_bytes`. A lexer or decoder builds its
+// output in a byte buffer; without this the only way to turn those bytes into an
+// owned String was a NUL-terminated C pointer. Embedded NULs must survive (they
+// are bytes, not terminators), and a `&Vec<u8>` must unsize to `&[u8]`.
+func TestStringFromBytes(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let empty: Vec<u8> = Vec::new();
+    println(String::from_bytes(&empty).len());
+
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(65); raw.push(0); raw.push(66);
+    let b = String::from_bytes(&raw);
+    println(b.len(), b.as_bytes()[1]);
+
+    let s = "hello";
+    println(String::from_bytes(s.as_bytes()).as_str());
+    println(String::from_bytes(s.as_bytes()[1..4]).as_str());
+}
+`
+	want := "0\n3 0\nhello\nell\n"
+	wantOutput(t, "string_from_bytes", src, want)
+}
+
+// TestSortStrings pins `sort::str`. The stdlib could sort i64 and f64 but not
+// strings, so a program with a list of names had to hand-roll a comparison sort.
+// Byte order is also pinned: same order String equality uses, so equal strings
+// end up adjacent and a prefix sorts before its extensions.
+func TestSortStrings(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+fn main() {
+    let input = ["banana", "apple", "app", "apples", "Zebra", "apple"];
+    let mut v: Vec<String> = Vec::new();
+    for w in &input {
+        v.push(String::from(*w));
+    }
+    sort::str(&mut v);
+    let mut i = 0;
+    while i < v.len() {
+        print(v[i].as_str());
+        print(" ");
+        i += 1;
+    }
+    println();
+    // Degenerate inputs must be no-ops rather than faults.
+    let mut one: Vec<String> = Vec::new();
+    one.push(String::from("x"));
+    sort::str(&mut one);
+    let mut empty: Vec<String> = Vec::new();
+    sort::str(&mut empty);
+    println(one.len(), empty.len());
+}
+`
+	want := "Zebra app apple apple apples banana \n1 0\n"
+	wantOutput(t, "sort_strings", src, want)
+}
+
+// TestHashMapBorrowedKeyComputed pins `get_str`/`contains_str` with a *computed*
+// String. The runtime wants a borrowed `const char *`, and the argument used to
+// be passed as a `zx_String` value, so the C step failed to compile with
+// "incompatible type for argument 2". The temporary must also be dropped.
+func TestHashMapBorrowedKeyComputed(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert("n" + 7, 70);
+    let hit = m.get_str("n" + 7);
+    println(hit.is_some(), *hit.unwrap());
+    println(m.get_str("n" + 8).is_none());
+    println(m.contains_str("n" + 7), m.contains_str("n" + 8));
+    let k = "n" + 7;
+    println(m.contains_str(k.as_str()));
+    println(m.contains_str(k));
+    println(m.remove("n" + 7).is_some(), m.len());
+}
+`
+	want := "true 70\ntrue\ntrue false\ntrue\ntrue\ntrue 0\n"
+	wantOutput(t, "hashmap_computed_key", src, want)
+}
+
+// TestDivergingIfBranchValue pins `if c { v } else { return }` used as a value.
+// The diverging branch yields no value, so codegen must not assign its statement
+// expression to the result temp: that emitted `void value not ignored` and the
+// C step failed, and the sema side had reported the inner `if` against the wrong
+// type first.
+func TestDivergingIfBranchValue(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn classify(x: i64) -> i64 {
+    let k: i64 = if x == 1 { 10 } else if x == 2 { return 99 } else { 30 };
+    return k;
+}
+
+fn pick(flag: bool) -> String {
+    let s: String = if flag { String::from("yes") } else { return String::from("early") };
+    return s;
+}
+
+fn main() {
+    println(classify(1), classify(2), classify(3));
+    println(pick(true), pick(false));
+}
+`
+	want := "10 99 30\nyes early\n"
+	wantOutput(t, "diverging_if_value", src, want)
+}
+
+// TestVecSwapAndElementMoves pins two things that go together: `Vec::swap`
+// exchanges elements without moving them, and moving one *element* out of a Vec
+// leaves the others readable. Before, `let a = v[0]; let b = v[1];` was a
+// spurious E0382 because the whole container was marked moved.
+func TestVecSwapAndElementMoves(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("a")); s.push(String::from("b")); s.push(String::from("c"));
+    // Moving distinct elements out must be allowed.
+    let first = s[0];
+    let second = s[1];
+    println(first, second);
+    // swap moves nothing: it must work for move-only elements too.
+    let mut t: Vec<String> = Vec::new();
+    t.push(String::from("x")); t.push(String::from("y")); t.push(String::from("z"));
+    t.swap(0, 2);
+    t.swap(1, 1);
+    println(t[0], t[1], t[2]);
+    let mut n: Vec<i64> = Vec::new();
+    n.push(1); n.push(2);
+    n.swap(0, 1);
+    println(n[0], n[1]);
+}
+`
+	want := "a b\nz y x\n2 1\n"
+	wantOutput(t, "vec_swap_element_moves", src, want)
+}
+
+// TestHashMapSnapshot pins `keys_vec`/`values_vec`. A `HashMap` has no
+// iterator, so before this a program could insert and look up but never visit
+// what it had stored.
+func TestHashMapSnapshot(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("pear"), 3);
+    m.insert(String::from("apple"), 1);
+    m.insert(String::from("fig"), 2);
+    let keys = m.keys_vec();
+    let vals = m.values_vec();
+    println(keys.len(), vals.len());
+    // Summing makes the output independent of the table's slot order.
+    let mut total: i64 = 0;
+    for v in &vals { total += *v; }
+    println(total);
+    // Every stored key is reachable, exactly once.
+    let mut found = 0;
+    for k in &keys {
+        if m.contains_str(k.as_str()) { found += 1; }
+    }
+    println(found);
+}
+`
+	want := "3 3\n6\n3\n"
+	wantOutput(t, "map_snapshot", src, want)
+}
+
+// TestCSVReport exercises the pieces a data-wrangling script reaches for, in
+// one program: parsed numbers with real error paths, `HashMap` grouping and
+// snapshotting, checked `Vec` access, slice borrowing, and padded formatting.
+// It is the shape of program that found the interpolation bug, so it stays as
+// an end-to-end check rather than a unit test of each part.
+func TestCSVReport(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use text;
+use strconv;
+use fmt;
+
+struct Sale { region: String, units: i64, revenue: f64 }
+
+fn parse_line(line: str) -> Result<Sale, String> {
+    let cells = text::split(line, ",");
+    if cells.len() != 3 {
+        return Err(String::from("expected 3 columns"));
+    }
+    let units = match strconv::parse_i64(cells[1].as_str()) {
+        Some(n) => n,
+        None => return Err(String::from("bad units")),
+    };
+    let revenue = match strconv::parse_f64(cells[2].as_str()) {
+        Some(x) => x,
+        None => return Err(String::from("bad revenue")),
+    };
+    return Ok(Sale { region: cells[0].clone(), units: units, revenue: revenue });
+}
+
+fn main() -> i32 {
+    let raw = "region,units,revenue\nnorth,10,120.5\nsouth,4,44.25\nnorth,5,60.0\nbroken,x,1\n";
+    let mut sales: Vec<Sale> = Vec::new();
+    let mut bad: i64 = 0;
+    let lines = text::lines(raw);
+    let mut n: i64 = 0;
+    for line in &lines {
+        n += 1;
+        if n == 1 || text::is_blank(line.as_str()) { continue; }
+        match parse_line(line.as_str()) {
+            Ok(s) => sales.push(s),
+            Err(_) => bad += 1,
+        }
+    }
+    let mut units_by: HashMap<String, i64> = HashMap::new();
+    for s in &sales {
+        let k = s.region.clone();
+        let prev = match units_by.get_str(k.as_str()) { Some(v) => *v, None => 0 };
+        units_by.insert(k, prev + s.units);
+    }
+    let keys = units_by.keys_vec();
+    let mut total: i64 = 0;
+    for k in &keys { total += *units_by.get_str(k.as_str()).unwrap(); }
+    println(fmt::pad_right("done", 8, '.'), sales.len(), bad, total);
+    0
+}
+`
+	wantOutput(t, "csv_report", src, "done.... 3 1 19\n")
+}
+
+// TestVecFoldOwning pins `Vec::fold` with owning elements. The closure's
+// element parameter borrows the live slot (nothing is copied out of the Vec),
+// while the accumulator is moved into the closure and back out each iteration
+// so the value it replaces is dropped. Two folds with the same parameter name
+// also catch closure-local moves leaking into the enclosing move state.
+func TestVecFoldOwning(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    v.push(String::from("bc"));
+    v.push(String::from("def"));
+
+    // Reuse the accumulator in place; the elements stay in the vector.
+    let joined = v.fold(String::from(""), |acc: String, x: &String| {
+        acc.push_str(x.as_str());
+        acc
+    });
+    println(joined);
+    println(v[0], v[1], v[2]);
+
+    // Replace the accumulator with a fresh value, then return the old one on
+    // the next iteration: both paths must drop exactly what they replace.
+    let longest = v.fold(String::from(""), |acc: String, x: &String| {
+        if x.len() > acc.len() { x.clone() } else { acc }
+    });
+    println(longest);
+
+    let e: Vec<String> = Vec::new();
+    let empty = e.fold(String::from("z"), |acc: String, x: &String| acc);
+    println(empty);
+
+    let mut nums: Vec<i64> = Vec::new();
+    nums.push(3); nums.push(9);
+    println(nums.fold(0, |acc, x| acc + x));
+}
+`
+	want := "abcdef\na bc def\ndef\nz\n12\n"
+	wantOutput(t, "vec_fold_owning", src, want)
+}

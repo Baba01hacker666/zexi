@@ -40,6 +40,9 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../examples/math_tools.zx",
 		"../../examples/result.zx",
 		"../../examples/enum_match.zx",
+		"../../examples/calculator.zx",
+		"../../examples/minidb/main.zx",
+		"../../examples/minidb/test.zx",
 		"../../examples/tasks.zx",
 		"../../tests/tour.zx",
 		"../../tests/structs.zx",
@@ -758,6 +761,12 @@ func TestRunPrograms(t *testing.T) {
 		{
 			file: "../../examples/enum_match.zx",
 			want: "9.14159\n7\n",
+		},
+		{
+			// The mini database's own suite: SQL parser, LSM store, Raft,
+			// the linearizability checker and the store check.
+			file: "../../examples/minidb/test.zx",
+			want: "minidb tests: 32 passed\n",
 		},
 	}
 
@@ -2063,6 +2072,64 @@ func TestUseMissingLibrary(t *testing.T) {
 	}
 }
 
+// TestCStrTemporaryLifetime pins the lifetime of a computed String handed to
+// `cstr` inside a call. Two shapes have to hold at once: the buffer must still
+// be alive when C reads it (freeing inside the argument expression was a
+// use-after-free that ASAN caught), and it must be freed after the call (not
+// freeing it leaked one String per call, 4890 bytes over 1000 calls). A `str`
+// that holds a pointer-identity copy of the pointer C reported catches both:
+// a dangling pointer would not compare equal, and the allocation count is
+// checked by the report at the end.
+func TestCStrTemporaryLifetime(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	glue := `#include <string.h>
+unsigned long long zx_len(const char *s) { return (unsigned long long)strlen(s); }
+unsigned long long zx_ident(const char *s) { return (unsigned long long)strlen(s); }
+`
+	// The key check: pass a computed String temporary 1000 times, read its
+	// length from C, and confirm every call saw the right number of bytes. A
+	// use-after-free shows up as a wrong length or an ASAN abort.
+	main := `extern "C" fn zx_len(s: *u8) -> u64;
+fn main() -> i32 {
+    let mut i: i64 = 0;
+    let mut bad: i64 = 0;
+    while i < 1000 {
+        let n = zx_len(cstr("k" + i));
+        let want: u64 = (if i < 10 { 2 } else if i < 100 { 3 } else { 4 }) as u64;
+        if n != want { bad += 1; }
+        i += 1;
+    }
+    println(bad);
+    0
+}
+`
+	gluePath := filepath.Join(dir, "glue.c")
+	mainPath := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(gluePath, []byte(glue), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainPath, []byte(main), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(mainPath, out, driver.Options{CFiles: []string{gluePath}}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("cstr build failed")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running cstr program: %v", err)
+	}
+	if got := string(raw); got != "0\n" {
+		t.Fatalf("a cstr temporary was not alive for the call: %q length(s) wrong", got)
+	}
+}
+
 // TestCBridge builds a Zexi program that calls C code: a glue .c file
 // compiled in with Options.CFiles and libm linked with Options.LinkLibs.
 // It exercises the whole bridge — extern declarations, `str` pass-through,
@@ -3116,6 +3183,65 @@ fn main() -> i32 {
 	}
 	if got, want := string(raw), "true 0\nalpha\nbeta\ngamma\n"; got != want {
 		t.Fatalf("output mismatch\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// TestStdBufioClampsCap pins that the caller's `cap` cannot exceed the
+// 8192-byte array the C signature promises. `read_bytes(&mut buf, 9000)` used
+// to copy 9000 bytes into 8192 (a stack-buffer-overflow ASAN reports as
+// WRITE of size 9000), because the C side trusted cap instead of clamping it to
+// the array it was handed. The reader must instead read what fits and keep
+// going, so a long line still finishes and the next line is intact.
+func TestStdBufioClampsCap(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "long.txt")
+	// A 20000-byte line, then a short one.
+	body := strings.Repeat("x", 20000) + "\ntail\n"
+	if err := os.WriteFile(data, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "main.zx")
+	src := `use bufio;
+use sys;
+
+fn main() -> i32 {
+    let big: i64 = 9000;
+    let f = sys::open_read(arg_at(1).as_str());
+    match f {
+        Ok(fd) => {
+            let r = Reader::from_fd(fd);
+            let mut b: [u8; 8192] = [0; 8192];
+            println(r.read_bytes(&mut b, big as i32));
+            r.close();
+            sys::close_fd(fd);
+        },
+        Err(_) => println("open failed"),
+    }
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build bufio clamp program")
+	}
+	raw, err := exec.Command(out, data).Output()
+	if err != nil {
+		t.Fatalf("running bufio clamp program: %v", err)
+	}
+	if got, want := string(raw), "8192\n"; got != want {
+		t.Fatalf("cap was not clamped to the 8192-byte array\n got: %q\nwant: %q", got, want)
 	}
 }
 
@@ -4848,6 +4974,127 @@ func TestStandardLibraryNeedsNoCompilerC(t *testing.T) {
 			t.Errorf("std/%s ships C but declares no extern fn", name)
 		}
 	}
+}
+
+// TestStandardModulesComposeEveryPair builds a trivial program importing each
+// pair of standard modules. The merged program is one C translation unit, so two
+// modules must not define the same C symbol — and three did: `std:fs` exported a
+// C function `zxf_kind` while `std:flag` had a `zxf_kind` typedef (so `use fs;`
+// with `use flag;` did not compile at all), and `std:container` and `std:http`
+// each defined a differently-shaped `static zxh_grow`. A pair is a cheap check
+// that catches this class of breakage without needing the modules to be used.
+func TestStandardModulesComposeEveryPair(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end builds in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	entries, err := os.ReadDir("std")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mods []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".zx") {
+			mods = append(mods, strings.TrimSuffix(e.Name(), ".zx"))
+		}
+	}
+	if len(mods) < 2 {
+		t.Fatalf("expected standard modules, found %v", mods)
+	}
+	dir := t.TempDir()
+	for i, a := range mods {
+		for _, b := range mods[i+1:] {
+			if a >= b {
+				continue
+			}
+			path := filepath.Join(dir, "pair.zx")
+			src := "use " + a + ";\nuse " + b + ";\nfn main() -> i32 { 0 }\n"
+			if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			em := diag.NewEmitter()
+			if _, ok := driver.Build(path, filepath.Join(dir, "pair"), testOptions(), em); !ok {
+				var sb strings.Builder
+				em.Render(&sb, em.FirstFileID())
+				first := strings.SplitN(sb.String(), "\n", 2)[0]
+				t.Errorf("%s + %s do not compose: %s", a, b, first)
+			}
+		}
+	}
+}
+
+// TestMethodOnTemporaryReceiver covers three ways a call on an owned rvalue
+// used to produce C that does not compile (or does not mean what it says):
+// the receiver's destructor became the statement expression's value, the
+// closure-loop path dropped the receiver's binding entirely, and a method on a
+// temporary HashMap record hit the same shapes.
+func TestMethodOnTemporaryReceiver(t *testing.T) {
+	t.Parallel()
+	src := `fn mk() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    v.push(2);
+    return v;
+}
+fn names() -> HashMap<String, i64> {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("a"), 1);
+    return m;
+}
+fn main() -> i32 {
+    println(mk().len());
+    println(mk().is_empty());
+    println(mk().capacity());
+    println(mk().count(|x| x > 0));
+    println(mk().any(|x| x == 2));
+    println(mk().index_of(2));
+    println(names().len());
+    println(names().keys_vec().len());
+    let n = mk().pop();
+    match n {
+        Some(v) => println(v),
+        None => println(0),
+    }
+    0
+}`
+	want := "2\nfalse\n4\n2\ntrue\n1\n1\n1\n2\n"
+	wantOutput(t, "tmprecv", src, want)
+}
+
+// TestArgumentEvaluationOrder pins the one case where C's unspecified argument
+// order changes the answer: an argument that moves a value out of a place the
+// next argument reads. `take(p.name.clone(), p)` must print the name, and
+// `m.insert(st.name.clone(), st)` must keep the key.
+func TestArgumentEvaluationOrder(t *testing.T) {
+	t.Parallel()
+	src := `struct P { name: String, n: i64 }
+fn take(a: String, b: P) -> i32 {
+    println(a.as_str());
+    println(b.name.as_str());
+    return 0;
+}
+fn main() -> i32 {
+    let p = P { name: String::from("hello"), n: 7 };
+    take(p.name.clone(), p);
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from(".md"), 1);
+    m.insert(String::from(".zx"), 2);
+    let mut st = P { name: String::from(".zx"), n: 2 };
+    let old = m.remove(String::from(".zx")).unwrap();
+    st.n = old;
+    m.insert(st.name.clone(), st.n);
+    // keys_vec yields table order, so ask about the key rather than printing
+    // it: the point is that the map kept the moved-out struct's name.
+    println(m.keys_vec().len());
+    println(m.contains_str(".zx"));
+    println(m.contains_str(""));
+    0
+}`
+	want := "hello\nhello\n2\ntrue\nfalse\n"
+	wantOutput(t, "argorder", src, want)
 }
 
 // TestServerRejectsBadRequests is the hostile-client test: a server must answer

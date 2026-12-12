@@ -3149,6 +3149,17 @@ fn push_int(s: &mut String, n: i64) {
 // generated code, so it can name `zx_Router` and store real Routers instead of
 // an oversized byte buffer. Worker threads receive integers only, so a Router
 // travels into a thread as a slot number.
+// zxh_serve_head_entry is the C-visible entry into Router::serve_one_with_head.
+// The serving engine below is C, so it needs a stable extern symbol rather than
+// the method's mangled name: `#[export]` keeps the Zexi name as the C symbol and
+// makes the function a reachability root, so a program that imports `http`
+// without starting a server still defines what its C block calls (a C23
+// compiler rejects the implicit declaration otherwise).
+#[export]
+fn zxh_serve_head_entry(mux: &Router, c: &Conn, served: i64, started: i64, head: &String) -> i32 {
+    return mux.serve_one_with_head(c, served, started, head);
+}
+
 c """
 #include <stdatomic.h>
 #include <stddef.h>
@@ -3276,7 +3287,7 @@ static zxh_conn **zxh_ready = NULL;
 static size_t zxh_ready_n = 0, zxh_ready_cap = 0;
 static int zxh_wake[2] = {-1, -1};
 
-static int zxh_grow(zxh_conn ***arr, size_t *n, size_t *cap) {
+static int zxhc_grow(zxh_conn ***arr, size_t *n, size_t *cap) {
     if (*n < *cap) return 1;
     size_t nc = *cap ? *cap * 2 : 64;
     zxh_conn **p = realloc(*arr, nc * sizeof *p);
@@ -3473,7 +3484,7 @@ int64_t zxh_poll_run(int32_t listen_fd, int32_t header_ms, int32_t idle_ms, int3
                 rec->started = zxh_now_ms();
                 rec->idle_since = rec->started;
                 zxh_count_conn();
-                if (!zxh_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
+                if (!zxhc_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
                     zxh_conn_free(rec);
                     break;
                 }
@@ -3488,7 +3499,7 @@ int64_t zxh_poll_run(int32_t listen_fd, int32_t header_ms, int32_t idle_ms, int3
             int32_t state = zxh_pending_read(c, header_ms);
             if (state == 0) continue;
             zxh_idle_remove(c);
-            if (state < 0 || !zxh_grow(&zxh_ready, &zxh_ready_n, &zxh_ready_cap)) {
+            if (state < 0 || !zxhc_grow(&zxh_ready, &zxh_ready_n, &zxh_ready_cap)) {
                 zxh_conn_free(c);
                 continue;
             }
@@ -3560,7 +3571,7 @@ void zxh_conn_done(int64_t h, int32_t code) {
     pthread_mutex_lock(&zxh_pool_mu);
     if (code >= 0) c->served++;
     if (code == 1 && !atomic_load(&zxh_stop_flag) &&
-        zxh_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
+        zxhc_grow(&zxh_idle, &zxh_idle_n, &zxh_idle_cap)) {
         c->idle_since = zxh_now_ms();
         c->head_len = 0;
         c->head_deadline = 0;
@@ -3595,7 +3606,7 @@ static void *zxh_engine_worker(void *arg) {
         c->head_len = 0;
         c->head_deadline = 0;
         zx_Conn conn = { c->fd };
-        int32_t r = zx_Router_serve_5fone_5fwith_5fhead(
+        int32_t r = zxh_serve_head_entry(
             mux, &conn, zxh_conn_served(h), zxh_conn_started(h), &head);
         zx_drop_String(&head);
         if (r >= 0) {

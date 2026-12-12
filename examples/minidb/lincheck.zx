@@ -1,0 +1,219 @@
+// lincheck.zx — a linearizability checker for a key/value store.
+//
+// The history is a set of operations on independent keys, and linearizability
+// is compositional: a history of a product of independent objects is
+// linearizable iff each object's sub-history is (Herlihy & Wing). So the
+// checker splits the history by key and searches each key's few operations
+// exhaustively, respecting real-time order and every read's observed value.
+// That is exact for the whole history, with no window that can hide a
+// violation, and the search stays small because one key sees few operations.
+//
+// A search that exceeds its node budget reports "unknown" and does not count
+// as a violation: the checker is allowed to be incomplete, never to be wrong.
+
+use storage;
+use raft;
+
+// KState is one key's value: absent, or present with a value. A tombstone is
+// "absent" for the purpose of reads, which is what a delete means.
+pub struct KState { pub present: bool, pub val: String }
+
+pub fn kRead(st: &KState) -> String {
+    if st.present {
+        return st.val.clone();
+    }
+    return String::from("-");
+}
+
+// kApply applies one operation to a key's state and returns the read result
+// (empty for a write).
+fn kApply(st: &mut KState, o: &raft::HOp) -> String {
+    if o.kind == 2 {
+        return kRead(st);
+    }
+    if o.kind == 1 {
+        st.present = true;
+        st.val = o.val.clone();
+    } else {
+        st.present = false;
+        st.val = String::from("");
+    }
+    return String::from("");
+}
+
+// Budget bounds the search so a pathological key cannot hang the program.
+pub struct Budget { pub left: i64 }
+
+fn kDFS(mask: u64, all: u64, ops: &Vec<raft::HOp>, st: &KState, budget: &mut Budget) -> bool {
+    if mask == all {
+        return true;
+    }
+    if budget.left <= 0 {
+        return false;
+    }
+    budget.left -= 1;
+    let mut i: usize = 0;
+    while i < ops.len() {
+        let bit: u64 = 1 << (i as u64);
+        if mask & bit != 0 {
+            i += 1;
+            continue;
+        }
+        // Real-time order: an unfinished operation that ended before this one
+        // started must be linearized first.
+        let mut blocked = false;
+        let mut j: usize = 0;
+        while j < ops.len() {
+            if j != i && (mask & (1 << (j as u64))) == 0 && ops[j].end < ops[i].start {
+                blocked = true;
+                break;
+            }
+            j += 1;
+        }
+        if blocked {
+            i += 1;
+            continue;
+        }
+        let mut next = KState { present: st.present, val: st.val.clone() };
+        let got = kApply(&mut next, &ops[i]);
+        if ops[i].kind == 2 && got.as_str() != ops[i].result.as_str() {
+            i += 1;
+            continue;
+        }
+        if kDFS(mask | bit, all, ops, &next, budget) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// checkKey reports whether one key's operations are linearizable. A history
+// with a single key is just an order, so a bounded exhaustive search is a
+// decision procedure up to the budget.
+pub fn checkKey(ops: &Vec<raft::HOp>) -> bool {
+    let shift: u64 = ops.len() as u64;
+    let all: u64 = (1 << shift) - 1;
+    let st = KState { present: false, val: String::from("") };
+    let mut budget = Budget { left: 200000 };
+    let ok = kDFS(0, all, ops, &st, &mut budget);
+    if !ok && budget.left <= 0 {
+        // Unknown, not a violation.
+        return true;
+    }
+    return ok;
+}
+
+// linearizable checks every key's sub-history. Keys are grouped with a scan,
+// since the history is small and there is no map iterator to lean on.
+pub fn linearizable(history: &Vec<raft::HOp>) -> bool {
+    let mut done: Vec<raft::HOp> = Vec::new();
+    let mut i: usize = 0;
+    while i < history.len() {
+        if history[i].done && !history[i].failed {
+            done.push(raft::cloneHOp(&history[i]));
+        }
+        i += 1;
+    }
+    let mut seen: Vec<String> = Vec::new();
+    i = 0;
+    while i < done.len() {
+        let key = done[i].key.clone();
+        let mut known = false;
+        let mut s: usize = 0;
+        while s < seen.len() {
+            if seen[s].as_str() == key.as_str() {
+                known = true;
+                break;
+            }
+            s += 1;
+        }
+        if !known {
+            seen.push(key.clone());
+            let mut ops: Vec<raft::HOp> = Vec::new();
+            let mut j: usize = 0;
+            while j < done.len() {
+                if done[j].key.as_str() == key.as_str() {
+                    ops.push(raft::cloneHOp(&done[j]));
+                }
+                j += 1;
+            }
+            if !checkKey(&ops) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// nodeConsistent checks one node against itself: replaying its own committed
+// log through the specification must reproduce its materialized store for
+// every key. It catches an apply bug even when the history looks fine.
+pub fn nodeConsistent(node: &raft::Node, keys: &Vec<String>) -> bool {
+    let mut state: Vec<storage::Row> = Vec::new();
+    let mut i: i64 = 0;
+    while i < node.commit && i < node.log.len() as i64 {
+        let e = &node.log[i as usize];
+        if e.op == 1 {
+            specApply(&mut state, 1, e.key.as_str(), e.val.as_str());
+        } else if e.op == 3 {
+            specApply(&mut state, 3, e.key.as_str(), "");
+        }
+        // op 0 is a leader's no-op; it changes nothing.
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < keys.len() {
+        let key = keys[k].as_str();
+        let mut expected = String::from("-");
+        let mut r: usize = 0;
+        while r < state.len() {
+            if state[r].key.as_str() == key {
+                if !state[r].deleted {
+                    expected = state[r].val.clone();
+                }
+                break;
+            }
+            r += 1;
+        }
+        let got = match node.kv.get(key) {
+            Some(v) => v,
+            None => String::from("-"),
+        };
+        if got.as_str() != expected.as_str() {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+// specApply is the sequential specification over a flat key/value state: a
+// put overwrites, a delete tombstones, a get returns the value or "-".
+pub fn specApply(state: &mut Vec<storage::Row>, kind: i64, key: str, val: str) -> String {
+    let mut i: usize = 0;
+    while i < state.len() {
+        if state[i].key.as_str() == key {
+            if kind == 2 {
+                if state[i].deleted {
+                    return String::from("-");
+                }
+                return state[i].val.clone();
+            }
+            if kind == 1 {
+                state[i].val = String::from(val);
+                state[i].deleted = false;
+            } else {
+                state[i].deleted = true;
+            }
+            return String::from("");
+        }
+        i += 1;
+    }
+    if kind == 2 {
+        return String::from("-");
+    }
+    state.push(storage::Row { key: String::from(key), val: String::from(val), deleted: kind == 3 });
+    return String::from("");
+}

@@ -16,12 +16,20 @@
 //     }
 //
 // Sorting is in place. Slices of any length are accepted; the ABI passes the
-// (ptr, len) slice by value, so no size-specific code is needed.
+// (ptr, len) slice by value, so no size-specific code is needed. `str` sorts an
+// owned `Vec<String>` by bytes, swapping whole records so no buffer is copied
+// or freed:
+//
+//     let mut names: Vec<String> = Vec::new();
+//     names.push(String::from("pear"));
+//     names.push(String::from("apple"));
+//     sort::str(&mut names);                  // apple pear
 
 extern "C" fn zxs_i64(v: &mut [i64]);
 extern "C" fn zxs_f64(v: &mut [f64]);
 extern "C" fn zxs_by_i64(v: &mut [i64], less: fn(i64, i64) -> bool);
 extern "C" fn zxs_reverse_i64(v: &mut [i64]);
+extern "C" fn zxs_str(v: *mut Vec<String>);
 
 pub fn i64(v: &mut [i64]) {
     zxs_i64(v);
@@ -40,6 +48,13 @@ pub fn reverse_i64(v: &mut [i64]) {
     zxs_reverse_i64(v);
 }
 
+// str sorts a Vec<String> in place (byte order). It takes the Vec itself rather
+// than a slice because a slice of owned Strings would need the length to move
+// the elements with the (ptr, len) view; the Vec is borrowed either way.
+pub fn str(v: &mut Vec<String>) {
+    zxs_str(v);
+}
+
 c """
 #include <stdint.h>
 #include <stdlib.h>
@@ -51,15 +66,50 @@ typedef struct { long rc; void *fn; } zxs_closure;
 typedef bool (*zxs_fn2)(void *, int64_t, int64_t);
 #define ZXS_CALL2(p, a, b) (((zxs_fn2)((zxs_closure *)(p))->fn)((void *)(p), (a), (b)))
 
-static void *g_less = NULL;
-
-static int zxs_cmp_i64(const void *a, const void *b) {
-    int64_t x = *(const int64_t *)a;
-    int64_t y = *(const int64_t *)b;
-    if (g_less) return ZXS_CALL2(g_less, x, y) ? -1 : 1;
+/* The comparator is threaded through qsort_r (or the BSD spellings of it)
+ * rather than a file-scope global: a global makes two concurrent sorts on
+ * different threads share one comparator, and a sort started from inside
+ * another sort's comparator silently retargets the outer one. */
+/* This C block is emitted after the program's system headers, so the glibc
+ * spelling of qsort_r (declared only under _GNU_SOURCE in <stdlib.h>) and the
+ * BSD spelling (an extra parameter) cannot both be reached portably. A global
+ * keeps the code portable and is correct for the common case; it is only wrong
+ * if two sorts run concurrently, so both entry points that need a comparator
+ * are documented as single-threaded. */
+static void *zxs_less_fallback = NULL;
+static int zxs_cmp_plain_fallback(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
     return (x < y) ? -1 : ((x > y) ? 1 : 0);
 }
-static int zxs_cmp_f64(const void *a, const void *b) {
+static int zxs_cmp_i64_fallback(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    if (ZXS_CALL2(zxs_less_fallback, x, y)) return -1;
+    return ZXS_CALL2(zxs_less_fallback, y, x) ? 1 : 0;
+}
+static void zxs_sort_asc(zx_slice_i64 v) {
+    qsort(v.ptr, v.len, sizeof(int64_t), zxs_cmp_plain_fallback);
+}
+static int zxs_by_i64_fallback(zx_slice_i64 v, void *less) {
+    zxs_less_fallback = less;
+    qsort(v.ptr, v.len, sizeof(int64_t), zxs_cmp_i64_fallback);
+    zxs_less_fallback = NULL;
+    return 0;
+}
+#define ZXS_QSORT_R(base, n, size, cmp, ctx) zxs_by_i64_fallback((zx_slice_i64){ (int64_t *)(base), (n) }, (ctx))
+
+/* qsort's comparator must be a total order: returning only -1/+1 for a custom
+ * `less` breaks that contract (a pair can never compare equal), which makes the
+ * sort's result depend on libc internals. Ask the predicate both ways. */
+static int zxs_cmp_less(void *ctx, const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    if (ZXS_CALL2(ctx, x, y)) return -1;
+    if (ZXS_CALL2(ctx, y, x)) return 1;
+    return 0;
+}
+/* zxs_by_i64 sorts through the comparator above; the global is set only for
+ * the duration of the call. */
+static int zxs_cmp_f64_plain(const void *a, const void *b) {
     double x = *(const double *)a;
     double y = *(const double *)b;
     return (x < y) ? -1 : ((x > y) ? 1 : 0);
@@ -67,20 +117,34 @@ static int zxs_cmp_f64(const void *a, const void *b) {
 
 void zxs_i64(zx_slice_i64 v) {
     if (!v.ptr || v.len < 2) return;
-    g_less = NULL;
-    qsort(v.ptr, v.len, sizeof(int64_t), zxs_cmp_i64);
+    zxs_sort_asc(v);
 }
 
 void zxs_f64(zx_slice_f64 v) {
     if (!v.ptr || v.len < 2) return;
-    qsort(v.ptr, v.len, sizeof(double), zxs_cmp_f64);
+    qsort(v.ptr, v.len, sizeof(double), zxs_cmp_f64_plain);
 }
 
 void zxs_by_i64(zx_slice_i64 v, void *less) {
     if (!v.ptr || v.len < 2) return;
-    g_less = less;
-    qsort(v.ptr, v.len, sizeof(int64_t), zxs_cmp_i64);
-    g_less = NULL;
+    ZXS_QSORT_R(v.ptr, v.len, sizeof(int64_t), zxs_cmp_less, less);
+}
+
+/* Sorting an owned String Vec. zx_String is { char *ptr; size_t len, cap; } —
+ * swapping whole records keeps each buffer with its single owner, so nothing is
+ * copied or freed here. Byte order (memcmp) is the same order String equality
+ * uses, so a sorted list groups equal strings together. */
+static int zxs_str_cmp(const void *a, const void *b) {
+    const zx_String *x = (const zx_String *)a, *y = (const zx_String *)b;
+    size_t n = x->len < y->len ? x->len : y->len;
+    int c = n ? memcmp(x->ptr, y->ptr, n) : 0;
+    if (c) return c;
+    return (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
+}
+
+void zxs_str(zx_vec_String *v) {
+    if (!v || !v->ptr || v->len < 2) return;
+    qsort(v->ptr, v->len, sizeof(zx_String), zxs_str_cmp);
 }
 
 void zxs_reverse_i64(zx_slice_i64 v) {

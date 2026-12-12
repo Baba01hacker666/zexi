@@ -352,7 +352,31 @@ let greeting = "hi, " + s + "!";   // `+` concatenates any mix of `str`/`String`
 let report = "lines: " + 12 + " (" + true + ")";  // numbers/bool/char are rendered
 s += 3;                // `+=` appends; a number is rendered as text
 let t = s.clone();     // deep copy
+let fromb = String::from_bytes("abc".as_bytes());  // bytes -> owned String
 let u = s;             // move: `s` is unusable afterwards (E0382)
+```
+
+Moves are tracked **per field**, so a struct can be taken apart piece by piece —
+which is what the swap every `impl` needs, and every `into_parts` idiom:
+
+```zexi
+struct Pair { first: i64, second: String }
+struct Swapped { first: String, second: i64 }
+
+impl Pair {
+    fn swap(self) -> Swapped {
+        // Legal: two distinct fields of `self` are moved, not `self` itself.
+        return Swapped { first: self.second, second: self.first };
+    }
+}
+
+fn main() {
+    let p = Pair { first: 1, second: String::from("x") };
+    let q = p.swap();
+    println(q.first, q.second);
+    // Naming `self.second` twice, or moving `self` whole afterwards, is E0382:
+    // the value is *partially* moved.
+}
 ```
 
 A reference to a fixed array indexes like the array itself, which is the shape a C
@@ -386,13 +410,23 @@ v.insert(1, 15);                      // shift-insert at an index
 println(v.len(), v.is_empty());       // 3 false
 println(v[0], v[1], v[2]);            // 10 15 20
 
+// Checked reads are borrows: None instead of the panic `v[i]` would raise.
+println(v.get(0).unwrap());           // 10
+println(v.get(99).is_none());         // true
+println(v.first().unwrap(), v.last().unwrap());
+
 let last: Option<i64> = v.pop();      // Some(20), or None when empty
+v.swap(0, 2);                         // exchange two elements in place
 let mid: i64 = v.remove(0);           // shift-remove, returns the element
 v.swap_remove(0);                     // O(1) remove, order not preserved
 v.truncate(1);                        // drop everything past index 1
 v.reserve(64);                        // grow the capacity up front
 v.clear();
 ```
+
+`&v` / `&mut v` borrow a `Vec` as a `&[T]` / `&mut [T]` slice, so any
+slice-taking function (`sort::i64(&mut v)`, a `&[T]` parameter) accepts one
+directly. `get`/`first`/`last` yield `Option<&T>` and never move an element out.
 
 `Vec<T>` owns its buffer and is move-only, like `String`: elements are dropped
 when the `Vec` goes out of scope, is reassigned, or is truncated. Indexing is
@@ -422,8 +456,9 @@ nums.count(|n: &i64| n > 7);                // 0  — so is a borrow
 
 A borrow reads like the value it points at: a method call goes through it
 (`w.len()`), a comparison reads through it (`w == "b"`, `n > 7`), and `println`
-prints it. It is still a borrow — assigning to it is an error, and a `fold`
-accumulates by value, so its elements must be `Copy`.
+prints it. It is still a borrow — assigning to it is an error. A `fold`
+accumulates by value, but its element parameter can borrow (`|acc: String,
+x: &String| …`), so owning elements fold without being copied.
 
 `for x in v` copies each element, so iterating a `Vec<String>` that way is
 `E0507`. Prefix the vector with `&` to borrow each element instead (a fixed
@@ -791,7 +826,9 @@ filesystem, OS, and regex patterns.
 Command-line arguments are builtins: `arg_count()` counts them (index 0
 is the program name) and `arg_at(i)` returns argument `i` as a `String`
 (`""` when out of range) — see `examples/args.zx`. For a complete small
-program that ties it all together, see `examples/guess.zx`.
+program that ties it all together, see `examples/guess.zx`; for a worked
+lexer + recursive-descent parser with `&mut self` methods, see
+`examples/calculator.zx`.
 
 ## 7.16 Adding native code from a library
 

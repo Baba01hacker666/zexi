@@ -56,6 +56,249 @@ fn main() -> i32 {
 	}
 }
 
+func TestUserFunctionShadowsBuiltin(t *testing.T) {
+	// A helper named after a builtin must win: `fn len(buf: &[u8])` is how one
+	// measures a C-style buffer, and the builtin would reject its argument.
+	ok, codes := check(t, `fn len(buf: &[u8]) -> i64 { return buf[0] as i64; }
+fn main() -> i32 {
+    let a: [u8; 4] = [1, 2, 3, 0];
+    println(len(&a));
+    0
+}`)
+	if !ok {
+		t.Fatalf("a user function must shadow a builtin of the same name, got %v", codes)
+	}
+
+	// The builtin is still there when nothing shadows it.
+	ok, codes = check(t, `fn main() -> i32 {
+    let s = "hello";
+    println(len(s));
+    0
+}`)
+	if !ok {
+		t.Fatalf("the builtin `len` must keep working, got %v", codes)
+	}
+
+	// And a shadowing function is checked against its own signature, so a
+	// mismatched argument is still caught rather than silently reaching the
+	// builtin.
+	ok, codes = check(t, `fn len(buf: &[u8]) -> i64 { return 0; }
+fn main() -> i32 {
+    println(len(1));
+    0
+}`)
+	if ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 against the user signature, got ok=%v codes=%v", ok, codes)
+	}
+}
+
+func TestFieldLevelMoves(t *testing.T) {
+	// Moving two different fields of one struct is legal: this is the swap
+	// pattern, and rejecting it made a whole class of ordinary code unwritable.
+	ok, codes := check(t, `struct Pair { first: i64, second: String }
+impl Pair {
+    fn swap(self) -> Pair2 {
+        return Pair2 { first: self.second, second: self.first };
+    }
+}
+struct Pair2 { first: String, second: i64 }
+fn main() -> i32 {
+    let p = Pair { first: 1, second: String::from("x") };
+    let q = p.swap();
+    println(q.first, q.second);
+    0
+}`)
+	if !ok {
+		t.Fatalf("a struct dismantled field by field must be accepted, got %v", codes)
+	}
+
+	// Reading one field after another was moved is fine, and abandoning the
+	// binding afterwards is fine too: nothing is used again.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    let b = p.b;
+    println(a, b);
+    0
+}`)
+	if !ok {
+		t.Fatalf("moving every field exactly once must be accepted, got %v", codes)
+	}
+
+	// But moving the same field twice still has to be caught.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    let b = p.a;
+    println(a, b);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving one field twice, got ok=%v codes=%v", ok, codes)
+	}
+
+	// So does using the whole value once a field of it is gone: the remaining
+	// move would duplicate ownership of that field.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn take(p: P) {}
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    take(p);
+    println(a);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving a partially moved value, got ok=%v codes=%v", ok, codes)
+	}
+
+	// Writing the field back repairs it: a partial move is not permanent.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let mut p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    p.a = String::from("z");
+    println(a, p.a);
+    0
+}`)
+	if !ok {
+		t.Fatalf("reinitializing a moved field must clear the move, got %v", codes)
+	}
+
+	// Nested paths are tracked to the same depth: taking `o.inner.s` and then
+	// handing away `o.inner` would put `s` in two places.
+	ok, codes = check(t, `struct Inner { s: String }
+struct Outer { inner: Inner, n: i64 }
+fn take(i: Inner) {}
+fn main() -> i32 {
+    let o = Outer { inner: Inner { s: String::from("deep") }, n: 1 };
+    let s = o.inner.s;
+    take(o.inner);
+    println(s);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving a parent of a moved field, got ok=%v codes=%v", ok, codes)
+	}
+
+	// Elements are places too: constant indices name distinct slots.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    v.push(String::from("b"));
+    let x = v[0];
+    let y = v[1];
+    println(x, y);
+    0
+}`)
+	if !ok {
+		t.Fatalf("moving distinct elements must be accepted, got %v", codes)
+	}
+
+	// ... but the same index twice, or the container afterwards, is still an
+	// error: the element's owner would be duplicated.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let x = v[0];
+    let y = v[0];
+    println(x, y);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for the same element twice, got ok=%v codes=%v", ok, codes)
+	}
+	ok, codes = check(t, `fn take(v: Vec<String>) {}
+fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let x = v[0];
+    take(v);
+    println(x);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a container with a moved element, got ok=%v codes=%v", ok, codes)
+	}
+
+	// A move in one arm of an `if` still counts after the join.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    if 1 > 0 { let a = p.a; println(a); }
+    println(p.a);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 after a conditional field move, got ok=%v codes=%v", ok, codes)
+	}
+}
+
+// TestBuiltinMethodMoves checks the ownership the compiler's own methods imply.
+// These never resolve to a declaration, so the mover cannot read their
+// signatures; before it knew them, `v.push(s); println(s)` typechecked and then
+// read a String that codegen had already moved out of.
+func TestBuiltinMethodMoves(t *testing.T) {
+	// `push` takes the element by value, so the push is a move even though it
+	// resolves to no declaration — this is the shape that let
+	// `v.push(N { path: child }); walk(child)` through.
+	ok, codes := check(t, `struct N { path: String }
+fn main() -> i32 {
+    let mut v: Vec<N> = Vec::new();
+    let child = String::from("x");
+    v.push(N { path: child });
+    println(child);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a value moved by Vec::push, got ok=%v codes=%v", ok, codes)
+	}
+
+	// Reading through the container is not a move: `len`, `index_of` and the
+	// other lookups borrow, so the container stays usable afterwards.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("x"));
+    let n = v.len();
+    let found = v.index_of("x");
+    println(n, found);
+    0
+}`)
+	if !ok {
+		t.Fatalf("pushing, then reading through the Vec, must be accepted; got %v", codes)
+	}
+
+	// HashMap::insert takes both the key and the value, so using either one
+	// afterwards is a use-after-move.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut m: HashMap<String, String> = HashMap::new();
+    let k = String::from("k");
+    let val = String::from("v");
+    m.insert(k, val);
+    println(m.len());
+    println(k);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a key moved into HashMap::insert, got ok=%v codes=%v", ok, codes)
+	}
+
+	// A lookup borrows the key instead.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut m: HashMap<String, String> = HashMap::new();
+    let k = String::from("k");
+    m.insert(String::from("k"), String::from("v"));
+    let hit = m.contains_key(k);
+    println(hit);
+    0
+}`)
+	if !ok {
+		t.Fatalf("a HashMap lookup must borrow its key, got %v", codes)
+	}
+}
+
 func TestMoveReinitAndBorrow(t *testing.T) {
 	// Reassignment reinitializes; `&self` methods borrow rather than move.
 	src := `struct S { x: i64 }
@@ -665,6 +908,63 @@ func TestAssociatedFunctions(t *testing.T) {
 				t.Fatalf("expected %s, got %v", tc.code, codes)
 			}
 		})
+	}
+}
+
+// TestInferTypeParamInsideVec pins that a type parameter nested in a builtin
+// container is inferred from the argument. `unify` had no case for `Vec<T>` or
+// `HashMap<K,V>` (they are VecKind/MapKind carrying Elem, not StructKind), so
+// every `fn len_of<T>(v: &Vec<T>)` call reported E0282 even though the argument
+// is a `Vec<i64>` that states what T is. Identical code with an explicit
+// `len_of::<i64>(&v)` compiled, which is how the hole went unnoticed.
+func TestInferTypeParamInsideVec(t *testing.T) {
+	accepted := []struct{ name, src string }{
+		{"ref-vec-param",
+			"fn len_of<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<i64> = Vec::new(); v.push(1); println(len_of(&v)); 0 }"},
+		{"vec-param-by-value",
+			"fn count<T>(v: Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<i64> = Vec::new(); v.push(1); println(count(v)); 0 }"},
+		{"vec-of-strings",
+			"fn first_len<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<String> = Vec::new(); v.push(String::from(\"a\")); println(first_len(&v)); 0 }"},
+		{"vec-of-struct",
+			"struct P { x: i64 }\nfn n<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<P> = Vec::new(); v.push(P { x: 1 }); println(n(&v)); 0 }"},
+		{"closure-still-inferred",
+			"fn max_of<T>(a: T, b: T, less: fn(T, T) -> bool) -> T { if less(a, b) { return b; } return a; }\nfn main() -> i32 { println(max_of(3, 9, |x, y| x < y)); 0 }"},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected clean, got %v", codes)
+			}
+		})
+	}
+	// A parameter that really cannot be inferred must still be an error.
+	if ok, codes := check(t, "fn f<T>(v: Vec<T>) -> i64 { 0 }\nfn main() -> i32 { let v: Vec<_> = Vec::new(); 0 }"); ok && !has(codes, "E0282") {
+		t.Fatalf("expected E0282 for an uninferable parameter, got %v", codes)
+	}
+}
+
+// TestUnresolvedReturnTypeDoesNotCascade pins that an unknown return type
+// produces exactly the E0412 that names it, and no phantom mismatch on every
+// `return value` in the body. Without this, one missing `use` produced one real
+// error plus one "this function returns `()`" per return statement, which buried
+// the cause (found in examples/http_server.zx: 36 phantom errors).
+func TestUnresolvedReturnTypeDoesNotCascade(t *testing.T) {
+	src := "fn f() -> Answer {\n    return Answer::text(403, \"no\");\n}\nfn main() -> i32 { 0 }\n"
+	ok, codes := check(t, src)
+	if ok {
+		t.Fatal("expected the unresolved type to be reported")
+	}
+	if !has(codes, "E0412") {
+		t.Fatalf("expected E0412, got %v", codes)
+	}
+	for _, c := range codes {
+		if c == "E0308" {
+			t.Fatalf("phantom E0308 on top of the unresolved return type (got %v)", codes)
+		}
+	}
+	// The real diagnostic must survive: a `()` function returning a value.
+	if ok, codes := check(t, "fn g() { return 5; }\nfn main() -> i32 { g(); 0 }"); ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 for a value returned from `()`, got %v", codes)
 	}
 }
 
@@ -1953,5 +2253,72 @@ func TestClosuresCaptureAndMove(t *testing.T) {
 }`)
 	if ok || !has(codes, "E0057") {
 		t.Fatalf("expected E0057 for a closure with the wrong arity, got %v", codes)
+	}
+}
+
+// TestCompoundAssignmentRejectsBorrow is a regression test for a soundness
+// hole: `n += &m` type-checked, and C then added a *pointer* to the integer.
+// The C compiler emitted only a warning, so the program ran and printed a
+// pointer value. The binary operators always rejected this; `op=` did not.
+func TestCompoundAssignmentRejectsBorrow(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"let mut n: i64 = 0; let m: i64 = 5; let r = &m; n += r;",
+		"let mut n: i64 = 0; let m: i64 = 5; let r = &m; n -= r;",
+		"let mut n: i32 = 0; let m: i64 = 5; let r = &m; n += r;",
+		"let mut n: i64 = 0; let m: i64 = 5; let mut r: &i64 = &m; r += 1;",
+	}
+	for _, body := range cases {
+		ok, codes := check(t, "fn f() { "+body+" }")
+		if ok {
+			t.Errorf("%q type-checked clean, want E0308", body)
+		} else if !has(codes, "E0308") {
+			t.Errorf("%q produced %v, want E0308", body, codes)
+		}
+	}
+}
+
+// TestCompoundAssignmentAcceptsScalars keeps the legitimate forms working:
+// every numeric operator, and `String` append of any printable scalar.
+func TestCompoundAssignmentAcceptsScalars(t *testing.T) {
+	t.Parallel()
+	src := `fn main() {
+    let mut n: i64 = 10;
+    n += 5; n -= 3; n *= 2; n /= 4; n %= 4; n <<= 1; n >>= 1; n &= 7; n |= 1; n ^= 2;
+    let mut x: f64 = 1.5;
+    x += 2.0; x *= 3.0;
+    let mut s = String::from("a");
+    s += "b"; s += 42; s += 'c'; s += 1.5; s += true;
+}`
+	if ok, codes := check(t, src); !ok {
+		t.Fatalf("legitimate compound assignments rejected: %v", codes)
+	}
+}
+
+// TestVecFoldElementMustBeBorrowed pins the remaining restriction: an owning
+// element can still be folded, but only through a borrowed element parameter.
+// Taking it by value would shallow-copy the String and double-free it.
+func TestVecFoldElementMustBeBorrowed(t *testing.T) {
+	t.Parallel()
+	byValue := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let s = v.fold(String::from(""), |acc: String, x: String| acc);
+    println(s);
+}`
+	if ok, codes := check(t, byValue); ok || !has(codes, "E0277") {
+		t.Fatalf("by-value owning fold: ok=%v codes=%v, want E0277", ok, codes)
+	}
+	byRef := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let s = v.fold(String::from(""), |acc: String, x: &String| {
+        acc.push_str(x.as_str());
+        acc
+    });
+    println(s);
+}`
+	if ok, codes := check(t, byRef); !ok {
+		t.Fatalf("borrowed owning fold rejected: %v", codes)
 	}
 }

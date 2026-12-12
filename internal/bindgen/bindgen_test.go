@@ -54,6 +54,26 @@ typedef int myint;
 	}
 }
 
+// TestGenerateDeduplicatesRedeclarations pins that a library header which
+// declares the same function twice is translated once. glibc does this for
+// every function with more than one feature-macro guard: stdlib.h declares
+// reallocarray under both __USE_MISC and __USE_GNU, and emitting both produced
+// a bindings file that failed to compile with E0428 "the function
+// `reallocarray` is defined multiple times".
+func TestGenerateDeduplicatesRedeclarations(t *testing.T) {
+	src := `extern void *reallocarray (void *__ptr, size_t __nmemb, size_t __size)
+     __attribute__ ((__warn_unused_result__));
+extern void *reallocarray (void *__ptr, size_t __nmemb, size_t __size)
+     __attribute__ ((__warn_unused_result__)) __attribute__ ((__alloc_size__ (2, 3)));`
+	res := bindgen.Generate([]byte(src), "stdlib.h")
+	if got := strings.Count(res.Source, "fn reallocarray("); got != 1 {
+		t.Fatalf("expected 1 declaration of reallocarray, got %d:\n%s", got, res.Source)
+	}
+	if len(res.Bound) != 1 {
+		t.Fatalf("expected 1 bound name, got %v", res.Bound)
+	}
+}
+
 func TestGenerateArrayAndPointerParams(t *testing.T) {
 	src := "void fill(char buf[64], int n);\nint sum(const int *xs, size_t n);\n"
 	res := bindgen.Generate([]byte(src), "arr.h")

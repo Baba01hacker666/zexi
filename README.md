@@ -374,6 +374,7 @@ for why, its real costs, and the plan to replace it with a native backend.
 - [`docs/22-traits.md`](docs/22-traits.md) — trait declarations, impls, bounds, and static dispatch.
 - [`docs/23-async.md`](docs/23-async.md) — stackful tasks, `await`, and the readiness scheduler.
 - [`docs/24-c-backed-stdlib.md`](docs/24-c-backed-stdlib.md) — Go-style `bufio`, `process`, `path` and `time`, implemented in C.
+- [`docs/26-writing-zexi.md`](docs/26-writing-zexi.md) — a guided path for writing Zexi programs: from one file to multi-file projects with tests.
 - [`examples/`](examples/) — ready-to-run Zexi programs plus focused feature examples.
 - [`tests/tour.zx`](tests/tour.zx) — the end-to-end program the test suite compiles and runs.
 - [`tests/syntax.zx`](tests/syntax.zx) — a runnable syntax tour; [`tests/pi.zx`](tests/pi.zx) — 30 digits of π.

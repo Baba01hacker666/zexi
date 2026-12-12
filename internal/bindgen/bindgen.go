@@ -77,6 +77,13 @@ func Generate(src []byte, headerName string) Result {
 
 	var r Result
 	var decls []string
+	// A libc header declares the same function more than once, once per feature
+	// macro (`reallocarray` appears twice in stdlib.h, under __USE_MISC and
+	// __USE_GNU). Emitting both produced a file that did not compile: E0428
+	// "the function `reallocarray` is defined multiple times". Keep the first
+	// declaration of each name and ignore later ones; the first is the widest,
+	// since the guarded repeats are compatible redeclarations.
+	seen := map[string]bool{}
 	for _, stmt := range strings.Split(text, ";") {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" {
@@ -98,6 +105,10 @@ func Generate(src []byte, headerName string) Result {
 		decl, name, reason := translate(stmt)
 		switch {
 		case decl != "":
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
 			decls = append(decls, decl)
 			r.Bound = append(r.Bound, name)
 		case reason != "":
