@@ -881,6 +881,32 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestHashMapBorrowedKeyComputed pins `get_str`/`contains_str` with a *computed*
+// String. The runtime wants a borrowed `const char *`, and the argument used to
+// be passed as a `zx_String` value, so the C step failed to compile with
+// "incompatible type for argument 2". The temporary must also be dropped.
+func TestHashMapBorrowedKeyComputed(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert("n" + 7, 70);
+    let hit = m.get_str("n" + 7);
+    println(hit.is_some(), *hit.unwrap());
+    println(m.get_str("n" + 8).is_none());
+    println(m.contains_str("n" + 7), m.contains_str("n" + 8));
+    let k = "n" + 7;
+    println(m.contains_str(k.as_str()));
+    println(m.contains_str(k));
+    println(m.remove("n" + 7).is_some(), m.len());
+}
+`
+	want := "true 70\ntrue\ntrue false\ntrue\ntrue\ntrue 0\n"
+	wantOutput(t, "hashmap_computed_key", src, want)
+}
+
 // TestDivergingIfBranchValue pins `if c { v } else { return }` used as a value.
 // The diverging branch yields no value, so codegen must not assign its statement
 // expression to the result temp: that emitted `void value not ignored` and the

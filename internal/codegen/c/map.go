@@ -277,8 +277,8 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("    } else if (m->len * 10 >= m->cap * 7) {")
 	g.w.line("        zx_hashmap_reserve_%s(m, m->cap * 2);", mn)
 	g.w.line("    }")
-	g.w.line("    size_t idx = %s(key) %% m->cap;", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) %% m->cap;", eq)
+	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
+	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
 	g.w.line("    if (m->entries[idx].used) {")
 	g.w.indent++
 	g.w.line("%s zx_old = m->entries[idx].value;", vt)
@@ -311,8 +311,8 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 
 	g.w.line("static int zx_hashmap_get_%s(%s *m, %s key, %s **out) {", mn, mn, kt, vt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) %% m->cap;", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) %% m->cap;", eq)
+	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
+	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
 	g.w.line("    if (!m->entries[idx].used) return 0;")
 	g.w.line("    *out = &m->entries[idx].value;")
 	g.w.line("    return 1;")
@@ -320,8 +320,8 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 
 	g.w.line("static int zx_hashmap_remove_%s(%s *m, %s key, %s *out) {", mn, mn, kt, vt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) %% m->cap;", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) %% m->cap;", eq)
+	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
+	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
 	g.w.line("    if (!m->entries[idx].used) return 0;")
 	g.w.line("    *out = m->entries[idx].value;")
 	if t.Key.NeedsDrop() {
@@ -331,23 +331,23 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("    memset(&m->entries[idx].key, 0, sizeof(%s));", kt)
 	g.w.line("    m->entries[idx].used = 0;")
 	g.w.line("    m->len--;")
-	g.w.line("    size_t hole = idx, j = (idx + 1) %% m->cap;")
+	g.w.line("    size_t hole = idx, j = (idx + 1) & (m->cap - 1);")
 	g.w.line("    while (m->entries[j].used) {")
-	g.w.line("        size_t home = %s(m->entries[j].key) %% m->cap;", hk)
+	g.w.line("        size_t home = %s(m->entries[j].key) & (m->cap - 1);", hk)
 	g.w.line("        if ((j > hole && (home <= hole || home > j)) || (j < hole && home <= hole && home > j)) {")
 	g.w.line("            m->entries[hole] = m->entries[j];")
 	g.w.line("            memset(&m->entries[j], 0, sizeof(m->entries[j]));")
 	g.w.line("            hole = j;")
 	g.w.line("        }")
-	g.w.line("        j = (j + 1) %% m->cap;")
+	g.w.line("        j = (j + 1) & (m->cap - 1);")
 	g.w.line("    }")
 	g.w.line("    return 1;")
 	g.w.line("}")
 
 	g.w.line("static int zx_hashmap_contains_%s(%s *m, %s key) {", mn, mn, kt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) %% m->cap;", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) %% m->cap;", eq)
+	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
+	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
 	g.w.line("    return m->entries[idx].used;")
 	g.w.line("}")
 
@@ -421,16 +421,16 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		g.w.line(" * the bytes of the borrowed `str`, with no key allocation. */")
 		g.w.line("static int zx_hashmap_get_strkey_%s(%s *m, const char *key, %s **out) {", mn, mn, vt)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) %% m->cap;")
-		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) %% m->cap;")
+		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) & (m->cap - 1);")
+		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) & (m->cap - 1);")
 		g.w.line("    if (!m->entries[idx].used) return 0;")
 		g.w.line("    *out = &m->entries[idx].value;")
 		g.w.line("    return 1;")
 		g.w.line("}")
 		g.w.line("static int zx_hashmap_contains_strkey_%s(%s *m, const char *key) {", mn, mn)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) %% m->cap;")
-		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) %% m->cap;")
+		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, strlen(key)) & (m->cap - 1);")
+		g.w.line("    while (m->entries[idx].used && strcmp(zx_string_as_str(&m->entries[idx].key), key) != 0) idx = (idx + 1) & (m->cap - 1);")
 		g.w.line("    return m->entries[idx].used;")
 		g.w.line("}")
 	}
@@ -489,6 +489,24 @@ func (g *gen) mapKeyArg(e ast.Expr, key *types.Type) (prelude, expr, postlude st
 	return "", g.value(e), ""
 }
 
+// strKeyArg lowers an argument for a `str` parameter, which is a borrowed
+// `const char *` at the C boundary. An owning `String` argument is bound to a
+// local (so its buffer outlives the call) and freed afterwards; a `str` or a
+// place passes straight through.
+func (g *gen) strKeyArg(e ast.Expr) (prelude, expr, postlude string) {
+	t := g.info.TypeOf(e)
+	if t == nil || t.Kind != types.StringKind {
+		return "", g.value(e), ""
+	}
+	if ast.IsPlace(e) {
+		return "", "zx_string_as_str(&" + g.value(e) + ")", ""
+	}
+	tm := g.tmpName()
+	return "zx_String " + tm + " = " + g.value(e) + "; ",
+		"zx_string_as_str(&" + tm + ")",
+		" zx_drop_String(&" + tm + ");"
+}
+
 // mapMethodCall lowers a builtin method call on a `HashMap<K, V>`.
 func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 	t := types.Deref(g.info.TypeOf(x.Recv))
@@ -530,13 +548,16 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 			" " + optionExpr(rt, types.RefTo(t.Val, false), "zx__hit", "zx__p") + "; })"
 		return expr
 	case "get_str":
+		// The runtime takes a borrowed `const char *`, so a `String` argument
+		// must be viewed as `str` here (temporary bound and freed), exactly as
+		// the builtin `get`/`insert` paths do through withArgs/mapKeyArg.
 		rt := g.info.TypeOf(x)
 		res := g.tmpName()
-		expr := "({ " + prologue + ctype(rt) + " " + res + "; " + ctype(t.Val) + " *zx__p;" +
+		keyPre, keyExpr, keyPost := g.strKeyArg(x.Args[0])
+		return "({ " + prologue + keyPre + ctype(rt) + " " + res + "; " + ctype(t.Val) + " *zx__p;" +
 			" int zx__hit = zx_hashmap_get_strkey_" + mn + "(&" + recv + ", " +
-			g.value(x.Args[0]) + ", &zx__p);" + epilogue +
+			keyExpr + ", &zx__p);" + keyPost + epilogue +
 			" " + optionExpr(rt, types.RefTo(t.Val, false), "zx__hit", "zx__p") + "; })"
-		return expr
 	case "remove":
 		rt := g.info.TypeOf(x)
 		res := g.tmpName()
@@ -559,8 +580,9 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 		return "({ " + prologue + "zx_hashmap_" + suffix + "_" + mn + "(&" + recv + ");" + epilogue + " })"
 	case "contains_str":
 		res := g.tmpName()
-		return "({ " + prologue + "bool " + res + " = (bool)zx_hashmap_contains_strkey_" + mn + "(&" + recv + ", " +
-			g.value(x.Args[0]) + ");" + epilogue + " " + res + "; })"
+		keyPre, keyExpr, keyPost := g.strKeyArg(x.Args[0])
+		return "({ " + prologue + keyPre + "bool " + res + " = (bool)zx_hashmap_contains_strkey_" + mn + "(&" + recv + ", " +
+			keyExpr + ");" + keyPost + epilogue + " " + res + "; })"
 	}
 	return "0 /* unhandled HashMap method */"
 }
