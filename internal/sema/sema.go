@@ -2376,6 +2376,24 @@ func (c *checker) inferAssign(x *ast.AssignExpr) *types.Type {
 			c.errAt(x.Rhs, "E0308", "mismatched types: expected `%s`, found `%s`", lt, rt)
 		}
 	} else {
+		// A compound assignment reads the left side as a number (or a String
+		// to append to). An auto-deref would read a `&T` as its referent and
+		// then add a *pointer* to it in C, so a borrow is rejected here. The
+		// binary operators already reject one; `+=` used to accept it.
+		if lt.Kind == types.Ref {
+			c.errAt(x.Rhs, "E0308", "compound assignment requires a numeric type, found `%s`", lt)
+			return types.UnitT
+		}
+		// The right operand must itself match the left one. Without this,
+		// `n += &m` type-checked and emitted `n += ptr` in C, which the C
+		// compiler only flagged as a warning: the program then printed a
+		// pointer as an integer. A `String` target accepts any scalar text.
+		// Only report the operand mismatch when the left side itself is a
+		// type that `op=` supports; otherwise the message below already
+		// explains why the statement cannot work.
+		if rt != nil && c.compoundKindOK(x.Op, lt) && !c.compoundOperandOK(x.Op, lt, rt) {
+			c.errAt(x.Rhs, "E0308", "compound assignment cannot combine `%s` and `%s`", lt, rt)
+		}
 		switch {
 		case lt.Kind == types.StringKind && x.Op == token.KindPlusEq:
 			// `s += t` appends to an owning `String`; a scalar `t` is formatted
@@ -3543,6 +3561,12 @@ var stringMethods = map[string]stringMethodSig{
 	"push":        {params: []*types.Type{types.CharT}, ret: types.UnitT, mut: true},
 	"push_str":    {params: []*types.Type{types.StrT}, ret: types.UnitT, mut: true, variadic: true},
 	"push_byte":   {params: []*types.Type{types.U8T}, ret: types.UnitT, mut: true},
+	// In-place numeric appends. `f"{n}"` allocates a whole String to add a
+	// single number; these write the digits straight into the receiver and
+	// reuse its buffer, which is what a log line or a serializer wants.
+	"push_int":    {params: []*types.Type{types.I64T}, ret: types.UnitT, mut: true},
+	"push_uint":   {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"push_float":  {params: []*types.Type{types.F64T}, ret: types.UnitT, mut: true},
 	"push_bytes":  {params: []*types.Type{{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}}, ret: types.UnitT, mut: true},
 	"as_bytes":    {params: nil, ret: &types.Type{Kind: types.Ref, Elem: &types.Type{Kind: types.Slice, Elem: types.U8T}}},
 	"byte_at":     {params: []*types.Type{types.UsizeT}, ret: types.I64T},
@@ -5460,7 +5484,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 		}
 		if it != nil && it.Kind == types.Array {
 			if !it.Elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate an array of non-`Copy` element type `%s` by value", it.Elem)
+				c.errByValueIter(x.Iter, "an array", it.Elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, it.Elem)
@@ -5473,7 +5497,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 		if elem := types.SliceElem(it); elem != nil {
 			// A slice yields `Copy` elements by value, like an array.
 			if !elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate a slice of non-`Copy` element type `%s` by value", elem)
+				c.errByValueIter(x.Iter, "a slice", elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, elem)
@@ -5487,7 +5511,7 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 			// As with arrays, elements must be `Copy`: the binding is a copy
 			// of each element, and an owned element would be dropped twice.
 			if !base.Elem.IsCopy() {
-				c.errAt(x.Iter, "E0507", "cannot iterate a `Vec` of non-`Copy` element type `%s` by value", base.Elem)
+				c.errByValueIter(x.Iter, "a `Vec`", base.Elem)
 			}
 			c.pushScope()
 			c.bindPattern(x.Pat, base.Elem)
@@ -6422,4 +6446,55 @@ func DecodeString(s string) (string, bool) {
 		}
 	}
 	return b.String(), true
+}
+
+// compoundOperandOK reports whether `lhs op= rhs` is well typed. The right
+// operand has to be the left one's type (after the usual integer-literal
+// adoption, which the checker has already applied), except that `s += x` on a
+// `String` accepts any printable scalar because it is rendered as text.
+// compoundKindOK reports whether `lhs` is a type the given `op=` is defined on.
+func (c *checker) compoundKindOK(op token.Kind, lhs *types.Type) bool {
+	if lhs == nil {
+		return false
+	}
+	switch op {
+	case token.KindPlusEq:
+		return lhs.Kind.IsNumeric() || lhs.Kind == types.StringKind
+	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
+		token.KindCaretEq, token.KindPercentEq:
+		return lhs.Kind.IsInt()
+	default:
+		return lhs.Kind.IsNumeric()
+	}
+}
+
+func (c *checker) compoundOperandOK(op token.Kind, lhs, rhs *types.Type) bool {
+	if lhs == nil || rhs == nil {
+		return true
+	}
+	if lhs.Kind == types.StringKind && op == token.KindPlusEq {
+		// Appending renders the value as text, so any scalar will do.
+		return rhs.Kind.IsNumeric() || rhs.Kind == types.Bool || rhs.Kind == types.Char ||
+			isStrLike(rhs)
+	}
+	switch op {
+	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
+		token.KindCaretEq, token.KindPercentEq:
+		return rhs.Kind.IsInt()
+	default:
+		// Mixed integer widths are allowed, as they always have been in
+		// `op=` (codegen widens); a borrow or a non-number is not.
+		return rhs.Kind.IsNumeric()
+	}
+}
+
+// errByValueIter reports a `for x in container` over a non-`Copy` element
+// type. Iterating by value copies each element, which would double-drop an
+// owned type, so the fix is always to borrow the container: `for x in &v`
+// binds `&T` and copies nothing. Saying so turns a dead end into one edit.
+func (c *checker) errByValueIter(iter ast.Expr, what string, elem *types.Type) {
+	d := diag.New("E0507", "cannot iterate %s of non-`Copy` element type `%s` by value", what, elem).
+		WithSpan(iter.Span()).
+		WithHelp("iterate a borrow (`for x in &<container>`) to bind `&%s` and copy nothing", elem)
+	c.errs = append(c.errs, d)
 }

@@ -76,8 +76,14 @@ pub fn replace_first(pattern: str, text: str, replacement: str) -> String {
 // The POSIX ERE bridge travels with the module: `regex` is a thin Zexi wrapper
 // around the system matcher, and the C it needs is right here.
 c """
+/* Guarded: the compiler prelude already requests this when a module
+ * needs it, and an unguarded second define warns on every build. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 /* zxregex.c — small POSIX ERE bridge for Zexi's opt-in regex module.
  *
  * This deliberately uses the system POSIX regex implementation instead of

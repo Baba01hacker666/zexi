@@ -649,8 +649,14 @@ impl Pool {
 // file, so `use thread;` links it (and `-pthread`) with no driver-side list.
 #[link("pthread")]
 c """
+/* Guarded: the compiler prelude already requests this when a module
+ * needs it, and an unguarded second define warns on every build. */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
 #include <pthread.h>
 #include <stdint.h>
 #include <stdatomic.h>

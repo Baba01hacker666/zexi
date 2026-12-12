@@ -1955,3 +1955,42 @@ func TestClosuresCaptureAndMove(t *testing.T) {
 		t.Fatalf("expected E0057 for a closure with the wrong arity, got %v", codes)
 	}
 }
+
+// TestCompoundAssignmentRejectsBorrow is a regression test for a soundness
+// hole: `n += &m` type-checked, and C then added a *pointer* to the integer.
+// The C compiler emitted only a warning, so the program ran and printed a
+// pointer value. The binary operators always rejected this; `op=` did not.
+func TestCompoundAssignmentRejectsBorrow(t *testing.T) {
+	t.Parallel()
+	cases := []string{
+		"let mut n: i64 = 0; let m: i64 = 5; let r = &m; n += r;",
+		"let mut n: i64 = 0; let m: i64 = 5; let r = &m; n -= r;",
+		"let mut n: i32 = 0; let m: i64 = 5; let r = &m; n += r;",
+		"let mut n: i64 = 0; let m: i64 = 5; let mut r: &i64 = &m; r += 1;",
+	}
+	for _, body := range cases {
+		ok, codes := check(t, "fn f() { "+body+" }")
+		if ok {
+			t.Errorf("%q type-checked clean, want E0308", body)
+		} else if !has(codes, "E0308") {
+			t.Errorf("%q produced %v, want E0308", body, codes)
+		}
+	}
+}
+
+// TestCompoundAssignmentAcceptsScalars keeps the legitimate forms working:
+// every numeric operator, and `String` append of any printable scalar.
+func TestCompoundAssignmentAcceptsScalars(t *testing.T) {
+	t.Parallel()
+	src := `fn main() {
+    let mut n: i64 = 10;
+    n += 5; n -= 3; n *= 2; n /= 4; n %= 4; n <<= 1; n >>= 1; n &= 7; n |= 1; n ^= 2;
+    let mut x: f64 = 1.5;
+    x += 2.0; x *= 3.0;
+    let mut s = String::from("a");
+    s += "b"; s += 42; s += 'c'; s += 1.5; s += true;
+}`
+	if ok, codes := check(t, src); !ok {
+		t.Fatalf("legitimate compound assignments rejected: %v", codes)
+	}
+}

@@ -732,3 +732,46 @@ func TestNarrowExpressionWidthInReleaseAndDebug(t *testing.T) {
 // faster than the production default -O2; tests that care about optimization
 // level or overflow behavior pass an explicit Options.
 func testOptions() driver.Options { return driver.Options{OptLevel: "1"} }
+
+// TestInterpolateBorrowedValue is a regression test for a silent wrong answer:
+// `interpStrValue` had no case for a `Ref`, so `f"{w}"` with `w: &String`
+// pushed nothing and printed an empty field, while `println(w)` printed the
+// value correctly. Every scalar form behind a borrow has to interpolate.
+func TestInterpolateBorrowedValue(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `struct P { name: String, age: i64 }
+
+fn show(r: &i64, s: &String, p: &P) {
+    println(f"i64={r} str={s}");
+    println(f"field={p.age} name={p.name}");
+}
+
+fn main() {
+    let n: i64 = 42;
+    let mut s = String::from("zexi");
+    let p = P { name: String::from("Ada"), age: 36 };
+    show(&n, &s, &p);
+    let m = &mut s;
+    m.push('!');
+    println(f"after={s}");
+    let b = true;
+    let f = 1.5;
+    let c = 'Q';
+    println(f"bool={&b} f={&f} char={&c}");
+    let mut words: Vec<String> = Vec::new();
+    words.push(String::from("alpha"));
+    for w in &words {
+        println(f"word={w}");
+    }
+}
+`
+	want := "i64=42 str=zexi\n" +
+		"field=36 name=Ada\n" +
+		"after=zexi!\n" +
+		"bool=true f=1.5 char=Q\n" +
+		"word=alpha\n"
+	wantOutput(t, "interp_borrow", src, want)
+}

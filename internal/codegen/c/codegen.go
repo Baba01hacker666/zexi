@@ -106,11 +106,13 @@ type gen struct {
 	// registered on the enclosing frame, so receivers that must outlive a
 	// borrow stay bound inside the expression instead of being hoisted.
 	subExpr int
-	// borrowOutlives counts the contexts where a produced borrow may escape
-	// its statement (a return value, a let binding, an assignment). A
-	// temporary receiver of `as_str`/`as_bytes` must not be dropped at scope
-	// exit there: the borrow would dangle, so it stays bound inside the
-	// expression (leaking, as before lifetimes are tracked).
+	// borrowOutlives counts the contexts where a produced borrow escapes the
+	// function (a return value). A temporary receiver of `as_str`/`as_bytes`
+	// must not be dropped at scope exit there: the borrow would dangle, so it
+	// stays bound inside the expression (leaking, as before lifetimes are
+	// tracked). A `let` binding or an assignment to a local keeps the borrow
+	// in the same scope, so the temporary is materialized and dropped at
+	// scope exit instead.
 	borrowOutlives int
 	// lambdas maps each closure to its emission index, in source order.
 	lambdas map[*ast.LambdaExpr]int
@@ -1492,7 +1494,10 @@ func (g *gen) letStmt(st *ast.LetStmt) {
 	}
 	ct := ctype(ty)
 	if st.Val != nil {
-		g.w.line("%s %s = %s;", ct, name, g.escaping(st.Val, ty))
+		// A `let` binding keeps any borrow it produces in this scope, so a
+		// temporary behind `as_str`/`as_bytes` is materialized and dropped at
+		// scope exit rather than leaked (see borrowOutlives).
+		g.w.line("%s %s = %s;", ct, name, g.coerce(st.Val, ty))
 	} else {
 		// Zero-initialize so the end-of-scope destructor is safe.
 		g.w.line("%s %s = %s;", ct, name, zeroValue(ty))
@@ -1595,7 +1600,16 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 		g.openLoop(res)
 		g.w.line("while (%s) {", cond)
 		g.w.indent++
+		// A `while i < s.len()` condition proves `s[i]` in range at the top
+		// of the body; `until` negates it, so it proves nothing.
+		pushed := false
+		if x.Kind == token.KindWhile {
+			pushed = g.pushWhileBoundsFact(x.Cond)
+		}
 		g.blockStmts(x.Body, nil)
+		if pushed {
+			g.popBoundsFact()
+		}
 		l := g.closeLoop()
 		g.endLoopBody(l)
 		g.w.indent--
@@ -3413,8 +3427,20 @@ func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 // stringMethodCall emits a builtin `String` method. Borrowing a place passes its
 // address (so `&mut self` methods observe the original); a temporary receiver is
 // materialized inside a statement expression.
+// stringMethodCName maps a builtin `String` method to its C helper. Only
+// `push_int`/`push_uint`/`push_float` differ from the obvious name: they take
+// an `i64`/`usize`/`f64` and append its decimal text in place.
+var stringMethodCName = map[string]string{
+	"push_int":   "zx_string_push_i64",
+	"push_uint":  "zx_string_push_u64",
+	"push_float": "zx_string_push_f64",
+}
+
 func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 	fn := "zx_string_" + x.Name
+	if cname, ok := stringMethodCName[x.Name]; ok {
+		fn = cname
+	}
 
 	// Coerce `String` arguments passed to `str` parameters, binding temporaries
 	// so their buffers outlive the call.
@@ -3863,6 +3889,61 @@ func (g *gen) popBoundsFact() {
 	if n := len(g.boundsFacts); n > 0 {
 		g.boundsFacts = g.boundsFacts[:n-1]
 	}
+}
+
+// pushWhileBoundsFact records the range proven by a `while i < s.len()`
+// condition: at the top of the body `i` is below the length of `s`, so `s[i]`
+// needs no check. It reports whether a fact was pushed, so the caller pops
+// only then. The fact dies on the first assignment to `i` or `s`
+// (killBoundsFact), which is exactly where the condition stops guaranteeing
+// it until the next iteration re-checks it. `s` may be a shared slice (the
+// bound is its runtime length) or a fixed array (the bound is its size).
+func (g *gen) pushWhileBoundsFact(cond ast.Expr) bool {
+	bin, ok := cond.(*ast.BinExpr)
+	if !ok || bin.Op != token.KindLt {
+		return false
+	}
+	id, ok := bin.L.(*ast.IdentExpr)
+	if !ok {
+		return false
+	}
+	recv, ok := sliceLenArg(bin.R)
+	if !ok {
+		return false
+	}
+	rid, ok := recv.(*ast.IdentExpr)
+	if !ok {
+		return false
+	}
+	t := g.info.TypeOf(recv)
+	if t == nil {
+		return false
+	}
+	cvar, ok := g.lookupLocal(id.Name)
+	if !ok {
+		return false
+	}
+	switch {
+	case t.Kind == types.Slice ||
+		(t.Kind == types.Ref && !t.Mut && t.Elem != nil && t.Elem.Kind == types.Slice):
+		// A shared slice: the bound is its runtime length, so only the same
+		// local place can use the fact (sliceC), and only while it is not
+		// reassigned (killBoundsFact).
+		c, ok := g.lookupLocal(rid.Name)
+		if !ok {
+			return false
+		}
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, sliceC: c})
+		return true
+	case t.Kind == types.Array:
+		// A fixed array: the bound is its compile-time size.
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Len})
+		return true
+	case t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.Array:
+		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Elem.Len})
+		return true
+	}
+	return false
 }
 
 // killBoundsFact invalidates any fact that mentions `lhs` after it is assigned
@@ -4653,6 +4734,39 @@ func (g *gen) interpStrValue(x *ast.InterpStrExpr) string {
 		}
 		t := g.info.TypeOf(part)
 		v := g.value(part)
+		// A borrow is printed through the value behind it, exactly as
+		// `println(r)` does: `&String` reads its `str` view, `&T` is
+		// dereferenced. Interpolation never moves, so this is sound.
+		nrefs := 0
+		for t != nil && t.Kind == types.Ref && t.Elem != nil {
+			t = t.Elem
+			nrefs++
+		}
+		if nrefs > 0 {
+			// `*` n times is the value; for `&String` the pointer itself is
+			// already what `zx_string_as_str` wants.
+			deref := strings.Repeat("*", nrefs)
+			inner := strings.Repeat("*", nrefs-1) + v
+			switch {
+			case t == nil || t.Kind == types.Invalid:
+				// Already diagnosed by the checker.
+			case t.Kind == types.StringKind:
+				b.WriteString(" zx_string_push_str(&" + s + ", zx_string_as_str(" + inner + "));")
+			case t.Kind == types.Str:
+				b.WriteString(" zx_string_push_str(&" + s + ", " + deref + v + ");")
+			case t.Kind.IsInt() && t.Kind.IsSigned():
+				b.WriteString(" zx_string_push_i64(&" + s + ", (int64_t)(" + deref + v + "));")
+			case t.Kind.IsInt():
+				b.WriteString(" zx_string_push_u64(&" + s + ", (uint64_t)(" + deref + v + "));")
+			case t.Kind.IsFloat():
+				b.WriteString(" zx_string_push_f64(&" + s + ", (double)(" + deref + v + "));")
+			case t.Kind == types.Bool:
+				b.WriteString(" zx_string_push_str(&" + s + ", (" + deref + v + ") ? \"true\" : \"false\");")
+			case t.Kind == types.Char:
+				b.WriteString(" zx_string_push(&" + s + ", (uint32_t)(" + deref + v + "));")
+			}
+			continue
+		}
 		switch {
 		case t == nil || t.Kind == types.Invalid:
 			// Already diagnosed by the checker.
@@ -5025,10 +5139,10 @@ func (g *gen) emitReturn(val ast.Expr) {
 	g.w.line("return %s;", tmp)
 }
 
-// escaping lowers e in a context where a borrow it produces may outlive the
-// enclosing statement (a return value, a binding, an assignment). Temporaries
-// borrowed by `as_str`/`as_bytes` are kept alive inside the expression there
-// rather than dropped at scope exit.
+// escaping lowers e in a context where a borrow it produces escapes the
+// function (a return value). Temporaries borrowed by `as_str`/`as_bytes` are
+// kept alive inside the expression there rather than dropped at scope exit,
+// which would leave the returned borrow dangling.
 func (g *gen) escaping(e ast.Expr, want *types.Type) string {
 	g.borrowOutlives++
 	v := g.coerce(e, want)
@@ -5091,7 +5205,17 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 		return "(" + g.value(x.Lhs) + " " + x.Op.String() + " " + g.value(x.Rhs) + ")"
 	}
 	lt := g.info.TypeOf(x.Lhs)
-	rhs := g.escaping(x.Rhs, lt)
+	// An assignment to a plain local keeps any borrow the RHS produces in
+	// this scope, so a temporary behind `as_str`/`as_bytes` is materialized
+	// and dropped at scope exit. A field, element, or dereferenced target
+	// may outlive the scope, so there the temporary is kept alive inside the
+	// expression (leaking) rather than dropped and left dangling.
+	var rhs string
+	if _, local := x.Lhs.(*ast.IdentExpr); local {
+		rhs = g.coerce(x.Rhs, lt)
+	} else {
+		rhs = g.escaping(x.Rhs, lt)
+	}
 	if lt != nil && lt.NeedsDrop() && ast.IsPlace(x.Lhs) {
 		lhs := g.value(x.Lhs)
 		// Materialize the RHS first: it may read the value being overwritten
