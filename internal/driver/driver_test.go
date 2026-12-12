@@ -5018,6 +5018,77 @@ func TestStandardModulesComposeEveryPair(t *testing.T) {
 	}
 }
 
+// TestMethodOnTemporaryReceiver covers three ways a call on an owned rvalue
+// used to produce C that does not compile (or does not mean what it says):
+// the receiver's destructor became the statement expression's value, the
+// closure-loop path dropped the receiver's binding entirely, and a method on a
+// temporary HashMap record hit the same shapes.
+func TestMethodOnTemporaryReceiver(t *testing.T) {
+	t.Parallel()
+	src := `fn mk() -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    v.push(2);
+    return v;
+}
+fn names() -> HashMap<String, i64> {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("a"), 1);
+    return m;
+}
+fn main() -> i32 {
+    println(mk().len());
+    println(mk().is_empty());
+    println(mk().capacity());
+    println(mk().count(|x| x > 0));
+    println(mk().any(|x| x == 2));
+    println(mk().index_of(2));
+    println(names().len());
+    println(names().keys_vec().len());
+    let n = mk().pop();
+    match n {
+        Some(v) => println(v),
+        None => println(0),
+    }
+    0
+}`
+	want := "2\nfalse\n4\n2\ntrue\n1\n1\n1\n2\n"
+	wantOutput(t, "tmprecv", src, want)
+}
+
+// TestArgumentEvaluationOrder pins the one case where C's unspecified argument
+// order changes the answer: an argument that moves a value out of a place the
+// next argument reads. `take(p.name.clone(), p)` must print the name, and
+// `m.insert(st.name.clone(), st)` must keep the key.
+func TestArgumentEvaluationOrder(t *testing.T) {
+	t.Parallel()
+	src := `struct P { name: String, n: i64 }
+fn take(a: String, b: P) -> i32 {
+    println(a.as_str());
+    println(b.name.as_str());
+    return 0;
+}
+fn main() -> i32 {
+    let p = P { name: String::from("hello"), n: 7 };
+    take(p.name.clone(), p);
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from(".md"), 1);
+    m.insert(String::from(".zx"), 2);
+    let mut st = P { name: String::from(".zx"), n: 2 };
+    let old = m.remove(String::from(".zx")).unwrap();
+    st.n = old;
+    m.insert(st.name.clone(), st.n);
+    // keys_vec yields table order, so ask about the key rather than printing
+    // it: the point is that the map kept the moved-out struct's name.
+    println(m.keys_vec().len());
+    println(m.contains_str(".zx"));
+    println(m.contains_str(""));
+    0
+}`
+	want := "hello\nhello\n2\ntrue\nfalse\n"
+	wantOutput(t, "argorder", src, want)
+}
+
 // TestServerRejectsBadRequests is the hostile-client test: a server must answer
 // a malformed, slow, or oversized request with a status line instead of holding
 // a worker forever, and it must keep serving normal traffic throughout.

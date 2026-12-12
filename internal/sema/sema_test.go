@@ -236,6 +236,69 @@ fn main() -> i32 {
 	}
 }
 
+// TestBuiltinMethodMoves checks the ownership the compiler's own methods imply.
+// These never resolve to a declaration, so the mover cannot read their
+// signatures; before it knew them, `v.push(s); println(s)` typechecked and then
+// read a String that codegen had already moved out of.
+func TestBuiltinMethodMoves(t *testing.T) {
+	// `push` takes the element by value, so the push is a move even though it
+	// resolves to no declaration — this is the shape that let
+	// `v.push(N { path: child }); walk(child)` through.
+	ok, codes := check(t, `struct N { path: String }
+fn main() -> i32 {
+    let mut v: Vec<N> = Vec::new();
+    let child = String::from("x");
+    v.push(N { path: child });
+    println(child);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a value moved by Vec::push, got ok=%v codes=%v", ok, codes)
+	}
+
+	// Reading through the container is not a move: `len`, `index_of` and the
+	// other lookups borrow, so the container stays usable afterwards.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("x"));
+    let n = v.len();
+    let found = v.index_of("x");
+    println(n, found);
+    0
+}`)
+	if !ok {
+		t.Fatalf("pushing, then reading through the Vec, must be accepted; got %v", codes)
+	}
+
+	// HashMap::insert takes both the key and the value, so using either one
+	// afterwards is a use-after-move.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut m: HashMap<String, String> = HashMap::new();
+    let k = String::from("k");
+    let val = String::from("v");
+    m.insert(k, val);
+    println(m.len());
+    println(k);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a key moved into HashMap::insert, got ok=%v codes=%v", ok, codes)
+	}
+
+	// A lookup borrows the key instead.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut m: HashMap<String, String> = HashMap::new();
+    let k = String::from("k");
+    m.insert(String::from("k"), String::from("v"));
+    let hit = m.contains_key(k);
+    println(hit);
+    0
+}`)
+	if !ok {
+		t.Fatalf("a HashMap lookup must borrow its key, got %v", codes)
+	}
+}
+
 func TestMoveReinitAndBorrow(t *testing.T) {
 	// Reassignment reinitializes; `&self` methods borrow rather than move.
 	src := `struct S { x: i64 }
