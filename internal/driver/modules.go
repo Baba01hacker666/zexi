@@ -945,7 +945,7 @@ func (r *rewriter) typ(t ast.Type) {
 		return
 	case *ast.PathType:
 		if len(x.Segments) > 0 && !r.isTypeParam(x.Segments[0]) {
-			if nx := r.scope.resolvePath(x.Segments, x); nx != nil {
+			if nx := r.scope.resolvePathInType(x.Segments, x); nx != nil {
 				x.Segments = nx
 			}
 		}

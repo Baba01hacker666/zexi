@@ -4968,6 +4968,56 @@ func TestStandardLibraryNeedsNoCompilerC(t *testing.T) {
 	}
 }
 
+// TestStandardModulesComposeEveryPair builds a trivial program importing each
+// pair of standard modules. The merged program is one C translation unit, so two
+// modules must not define the same C symbol — and three did: `std:fs` exported a
+// C function `zxf_kind` while `std:flag` had a `zxf_kind` typedef (so `use fs;`
+// with `use flag;` did not compile at all), and `std:container` and `std:http`
+// each defined a differently-shaped `static zxh_grow`. A pair is a cheap check
+// that catches this class of breakage without needing the modules to be used.
+func TestStandardModulesComposeEveryPair(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end builds in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	entries, err := os.ReadDir("std")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mods []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".zx") {
+			mods = append(mods, strings.TrimSuffix(e.Name(), ".zx"))
+		}
+	}
+	if len(mods) < 2 {
+		t.Fatalf("expected standard modules, found %v", mods)
+	}
+	dir := t.TempDir()
+	for i, a := range mods {
+		for _, b := range mods[i+1:] {
+			if a >= b {
+				continue
+			}
+			path := filepath.Join(dir, "pair.zx")
+			src := "use " + a + ";\nuse " + b + ";\nfn main() -> i32 { 0 }\n"
+			if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			em := diag.NewEmitter()
+			if _, ok := driver.Build(path, filepath.Join(dir, "pair"), testOptions(), em); !ok {
+				var sb strings.Builder
+				em.Render(&sb, em.FirstFileID())
+				first := strings.SplitN(sb.String(), "\n", 2)[0]
+				t.Errorf("%s + %s do not compose: %s", a, b, first)
+			}
+		}
+	}
+}
+
 // TestServerRejectsBadRequests is the hostile-client test: a server must answer
 // a malformed, slow, or oversized request with a status line instead of holding
 // a worker forever, and it must keep serving normal traffic throughout.

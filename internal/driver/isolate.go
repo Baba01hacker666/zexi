@@ -17,6 +17,7 @@ import (
 	"zexi/internal/ast"
 	"zexi/internal/diag"
 	"zexi/internal/suggest"
+	"zexi/internal/types"
 )
 
 // itemsOf returns the top-level items owned by m. Inline modules carry their
@@ -303,6 +304,18 @@ type moduleScope struct {
 	m *module
 }
 
+// itemInType is item() for a *type* position. A function, constant or alias
+// imported under a builtin type name must not rewrite that type: with
+// `std:flag` (which has a `str` function) and `std:sort` (which has one too)
+// imported, every `str` annotation in the program was rewritten to a mangled
+// function name and sema reported `cannot find type __zx$2$str`.
+func (s moduleScope) itemInType(name string) *symbol {
+	if types.Builtins[name] != nil || types.ReservedTypeNames[name] {
+		return nil
+	}
+	return s.item(name)
+}
+
 func (s moduleScope) item(name string) *symbol {
 	if s.m != nil {
 		if sym, ok := s.m.symbols[name]; ok {
@@ -362,6 +375,15 @@ func moduleItemNames(m *module) []string {
 // resolvePath rewrites a path to the internal name of the symbol it names.
 // It returns nil when the path names no module symbol (a builtin, a local, or
 // an enum variant segment), in which case the caller leaves it untouched.
+// resolvePathInType is resolvePath for a type position: an unqualified name that
+// is a builtin type is never an imported item.
+func (s moduleScope) resolvePathInType(segs []string, sp ast.Node) []string {
+	if len(segs) == 1 && (types.Builtins[segs[0]] != nil || types.ReservedTypeNames[segs[0]]) {
+		return nil
+	}
+	return s.resolvePath(segs, sp)
+}
+
 func (s moduleScope) resolvePath(segs []string, sp ast.Node) []string {
 	if len(segs) == 0 {
 		return nil
