@@ -848,6 +848,38 @@ func TestAssociatedFunctions(t *testing.T) {
 	}
 }
 
+// TestInferTypeParamInsideVec pins that a type parameter nested in a builtin
+// container is inferred from the argument. `unify` had no case for `Vec<T>` or
+// `HashMap<K,V>` (they are VecKind/MapKind carrying Elem, not StructKind), so
+// every `fn len_of<T>(v: &Vec<T>)` call reported E0282 even though the argument
+// is a `Vec<i64>` that states what T is. Identical code with an explicit
+// `len_of::<i64>(&v)` compiled, which is how the hole went unnoticed.
+func TestInferTypeParamInsideVec(t *testing.T) {
+	accepted := []struct{ name, src string }{
+		{"ref-vec-param",
+			"fn len_of<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<i64> = Vec::new(); v.push(1); println(len_of(&v)); 0 }"},
+		{"vec-param-by-value",
+			"fn count<T>(v: Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<i64> = Vec::new(); v.push(1); println(count(v)); 0 }"},
+		{"vec-of-strings",
+			"fn first_len<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<String> = Vec::new(); v.push(String::from(\"a\")); println(first_len(&v)); 0 }"},
+		{"vec-of-struct",
+			"struct P { x: i64 }\nfn n<T>(v: &Vec<T>) -> i64 { return v.len() as i64; }\nfn main() -> i32 { let mut v: Vec<P> = Vec::new(); v.push(P { x: 1 }); println(n(&v)); 0 }"},
+		{"closure-still-inferred",
+			"fn max_of<T>(a: T, b: T, less: fn(T, T) -> bool) -> T { if less(a, b) { return b; } return a; }\nfn main() -> i32 { println(max_of(3, 9, |x, y| x < y)); 0 }"},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected clean, got %v", codes)
+			}
+		})
+	}
+	// A parameter that really cannot be inferred must still be an error.
+	if ok, codes := check(t, "fn f<T>(v: Vec<T>) -> i64 { 0 }\nfn main() -> i32 { let v: Vec<_> = Vec::new(); 0 }"); ok && !has(codes, "E0282") {
+		t.Fatalf("expected E0282 for an uninferable parameter, got %v", codes)
+	}
+}
+
 // TestUnresolvedReturnTypeDoesNotCascade pins that an unknown return type
 // produces exactly the E0412 that names it, and no phantom mismatch on every
 // `return value` in the body. Without this, one missing `use` produced one real

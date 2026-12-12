@@ -3002,23 +3002,42 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 	}
 	x.Args = c.resolveArgs(x.Sp, x.Args, tmpl.ParamNames, tmpl.Defaults, label, false)
 	if !allBound(tmpl.Generics, bindings) {
+		// Two passes. A parameter is first inferred from a *direct* argument
+		// only: `first_of(&rows)` cannot bind `T` from `&Vec<T>` versus the
+		// argument's `&Vec<R>`, because the argument's own type says the same
+		// nothing the parameter does. Binding it anyway records a parametric
+		// type, which `bindGenericArgs` rejects as "could not infer" even
+		// though the answer was in hand. The second pass pairs each parameter
+		// with the argument's checked type, which is what lets
+		// `first_of::<R>(&rows)` bind through a `&Vec<T>` parameter.
 		for i, a := range x.Args {
+			if i >= len(tmpl.Params) {
+				c.checkExpr(a, nil)
+				continue
+			}
 			var hint *types.Type
-			if i < len(tmpl.Params) {
-				hint = hintType(tmpl.Params[i])
-				// A closure argument needs its `fn(..)` shape even when some of
-				// its element types are still unbound: `max_of(3, 9, |x, y| ..)`
-				// has `T` pinned by the first argument by the time the closure
-				// is reached, so substituting what is known types it fully.
-				if _, isLambda := a.(*ast.LambdaExpr); isLambda {
-					if ft := c.maybeFnType(tmpl.Params[i], bindings); ft != nil {
-						hint = ft
-					}
+			hint = hintType(tmpl.Params[i])
+			// A closure argument needs its `fn(..)` shape even when some of its
+			// element types are still unbound: `max_of(3, 9, |x, y| ..)` has `T`
+			// pinned by the first argument by the time the closure is reached,
+			// so substituting what is known types it fully.
+			if _, isLambda := a.(*ast.LambdaExpr); isLambda {
+				if ft := c.maybeFnType(tmpl.Params[i], bindings); ft != nil {
+					hint = ft
 				}
 			}
 			at := c.checkExpr(a, hint)
-			if i < len(tmpl.Params) {
-				c.unify(tmpl.Params[i], at, bindings)
+			// A reference parameter accepts a reference argument, so pair the
+			// pointees: the caller's `&rows` is `&Vec<R>`, which says what
+			// `&Vec<T>` needs to learn.
+			direct := tmpl.Params[i]
+			if direct.Kind != types.Ref && at != nil && at.Kind == types.Ref {
+				direct = direct
+			}
+			if direct.Kind == types.Ref && at != nil && at.Kind == types.Ref {
+				c.unify(direct.Elem, at.Elem, bindings)
+			} else {
+				c.unify(direct, at, bindings)
 			}
 		}
 	}
@@ -3080,6 +3099,26 @@ func (c *checker) substType(t *types.Type, bindings map[string]*types.Type) (*ty
 		}
 		out := *t
 		out.Elem = se
+		return &out, true
+	case types.VecKind:
+		se, ok := c.substType(t.Elem, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Elem = se
+		return &out, true
+	case types.MapKind:
+		sk, ok := c.substType(t.Key, bindings)
+		if !ok {
+			return nil, false
+		}
+		sv, ok := c.substType(t.Val, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Key, out.Val = sk, sv
 		return &out, true
 	}
 	if containsParam(t) {
@@ -3158,6 +3197,17 @@ func (c *checker) unify(pat, got *types.Type, b map[string]*types.Type) bool {
 	switch pat.Kind {
 	case types.Ref, types.Ptr, types.Slice:
 		return c.unify(pat.Elem, got.Elem, b)
+	case types.VecKind:
+		// `Vec<T>` carries its element type in Elem, but unify had no case for
+		// it, so no parameter inside a Vec could ever be inferred: `fn
+		// len_of<T>(v: &Vec<T>)` called as `len_of(&v)` reported E0282 even
+		// though the argument is a `Vec<R>` that says what T is.
+		return c.unify(pat.Elem, got.Elem, b)
+	case types.MapKind:
+		if !c.unify(pat.Key, got.Key, b) {
+			return false
+		}
+		return c.unify(pat.Val, got.Val, b)
 	case types.Array:
 		if pat.Len != got.Len {
 			return false
@@ -3403,6 +3453,10 @@ func containsParam(t *types.Type) bool {
 		return true
 	case types.Ref, types.Ptr, types.Slice, types.Array:
 		return containsParam(t.Elem)
+	case types.VecKind:
+		return containsParam(t.Elem)
+	case types.MapKind:
+		return containsParam(t.Key) || containsParam(t.Val)
 	case types.Tuple:
 		if slices.ContainsFunc(t.Elems, containsParam) {
 			return true

@@ -216,7 +216,7 @@ and object key order is preserved.
 | `chan_new(cap)` → `Chan` | bounded channel |
 | `Chan::send/recv/try_recv/close/len/closed` | channel operations |
 | `Chan::recv_timeout/send_timeout`, `chan_send_timeout`, `chan_select2` | bounded waits and two-channel select (see [`21-typed-sync.md`](21-typed-sync.md)) |
-| `atomic_new`, `Atomic::add/get/set` | atomics |
+| `atomic_new`, `Atomic::add/get/set`, `Atomic::ok` | atomics (slot-based; `ok()` reports a failed allocation) |
 | `Pool::new(workers)`, `.submit(f, arg)`, `.wait()`, `.result(seq)`, `.map(f, lo, hi)`, `.free()` | fixed-size worker pool |
 | `cpu_count()` | available cores |
 

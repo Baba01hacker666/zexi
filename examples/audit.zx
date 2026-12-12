@@ -1,0 +1,497 @@
+// audit.zx — a directory auditor, in the shape the language supports today.
+//
+// Build and run:
+//
+//     zexic run examples/audit.zx -- <dir> [flags]
+//
+//     --top=N     how many extensions to list (default 8)
+//     --json      emit a JSON report instead of the text report
+//
+// It walks a tree, then reports: file and directory counts, total size, a
+// per-extension histogram, the ten largest files, the deepest nesting, a size
+// distribution built by worker threads, and an order-independent content digest
+// (crc32 per file, xored together).
+//
+// This is a tool, not a snippet, and every line of it is Zexi:
+//
+//   * `#[copy]` records read out of a Vec by value, owning records borrowed
+//   * an enum with struct payloads and exhaustive `match` on `&self`
+//   * generics: a `Table<T>` container and `top_by<T>`, a generic function that
+//     takes a projection closure and a comparison closure
+//   * a producer/consumer pipeline: a bounded `Chan<i64>` of file sizes drained
+//     by N threads, with `Atomic` counters and join handles
+//   * `fmt` for aligned human output (`thousands`, `byte_size`, `align_right`)
+//   * `Result<T, IoError>` handled at each boundary instead of panicking
+//
+// Files themselves cannot cross a thread boundary — only i64 values can — so
+// the reads happen on the walking thread and the workers get the sizes. That is
+// a deliberate design point, not a workaround: see docs/11-concurrency.md.
+
+use fs;
+use path;
+use fmt;
+use codec;
+use flag;
+use log;
+use thread;
+
+// FileRec is `#[copy]`: scalars only, so the report can sort and re-read the
+// same records without moving them.
+#[copy]
+struct FileRec {
+    size: i64,
+    depth: i32,
+}
+
+// ExtStat owns its name, so it is always borrowed (`&ExtStat`), never copied.
+struct ExtStat {
+    name: String,
+    files: i64,
+    bytes: i64,
+}
+
+// Node is one entry produced by the walk. It owns a String, so it is not
+// `Copy` and cannot be silently duplicated.
+struct Node {
+    path: String,
+    is_dir: bool,
+    size: i64,
+}
+
+// Finding is the report's first-class result: an enum, matched exhaustively
+// against `&self` below. Its payloads are scalars that index the file list
+// rather than owned Strings: an owning field of a *struct* variant cannot be
+// read out through a borrow yet (`ref` is accepted in tuple patterns, not in
+// struct patterns, so `Oversized { path, .. }` through `&self` is E0507), and an
+// index sidesteps that without cloning a path into every finding.
+enum Finding {
+    Oversized { idx: i32, size: i64 },
+    Deep { idx: i32, depth: i32 },
+    Note,
+}
+
+impl Finding {
+    // severity returns `str`, not `&str`: `str` already is the borrowed text
+    // type, and `&str` is a reference to it (which a literal does not satisfy).
+    fn severity(&self) -> str {
+        match self {
+            Finding::Oversized { size, .. } => {
+                if size > 2_000_000 { return "high"; }
+                return "medium";
+            }
+            Finding::Deep { depth, .. } => {
+                if depth > 8 { return "medium"; }
+                return "low";
+            }
+            Finding::Note => return "low",
+        }
+    }
+
+    // describe matches on `&self`; the payload scalars bind by value (they are
+    // `Copy`) and the path comes from the file list by index.
+    fn describe(&self, files: &Vec<String>) -> String {
+        match self {
+            Finding::Oversized { idx, size } => {
+                return fmt::pad_right("oversized", 12) + files[idx as usize].as_str() + "  " + fmt::byte_size(size);
+            }
+            Finding::Deep { idx, depth } => {
+                return fmt::pad_right("deep", 12) + files[idx as usize].as_str() + "  depth " + fmt::thousands(depth as i64);
+            }
+            Finding::Note => return fmt::pad_right("note", 12) + "nothing oversized or deeply nested",
+        }
+    }
+}
+
+// Table<T> is a generic owning container: `push_take` consumes its argument
+// (T may own memory), `at` borrows it.
+struct Table<T> {
+    rows: Vec<T>,
+}
+
+impl<T> Table<T> {
+    fn new() -> Table<T> {
+        return Table { rows: Vec::new() };
+    }
+
+    fn push_take(&mut self, row: T) {
+        self.rows.push(row);
+    }
+
+    fn at(&self, i: usize) -> &T {
+        return &self.rows[i];
+    }
+
+    fn len(&self) -> i64 {
+        return self.rows.len() as i64;
+    }
+}
+
+// top_by is generics + closures together: the projection says what to compare,
+// the comparison says which direction, and neither is known here.
+fn top_by<T>(rows: &Vec<T>, key: fn(&T) -> i64, less: fn(i64, i64) -> bool) -> i64 {
+    if rows.len() == 0 { return -1; }
+    let mut best: i64 = 0;
+    let mut i: usize = 1;
+    while i < rows.len() {
+        if less(key(&rows[best]), key(&rows[i])) {
+            best = i as i64;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// --- walking ---------------------------------------------------------------
+
+fn walk(root: str, nodes: &mut Vec<Node>) {
+    let entries = fs::list_dir(root);
+    match entries {
+        Ok(names) => {
+            let mut i: usize = 0;
+            while i < names.len() {
+                let child = path::join(root, names[i].as_str());
+                match fs::metadata(child) {
+                    Ok(m) => {
+                        // FileKind is an enum: compare it by matching, not `==`.
+                        let is_dir = match m.kind {
+                            fs::FileKind::Dir => true,
+                            _ => false,
+                        };
+                        nodes.push(Node { path: child, is_dir: is_dir, size: m.size as i64 });
+                        if is_dir {
+                            walk(child, nodes);
+                        }
+                    }
+                    Err(_) => { /* vanished mid-walk: skip, do not abort */ }
+                }
+                i += 1;
+            }
+        }
+        Err(_) => { /* unreadable directory: skip the subtree */ }
+    }
+}
+
+// depth_of counts path separators over the borrowed byte view.
+fn depth_of(p: str) -> i32 {
+    let bytes = p.as_bytes();
+    let mut d: i32 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 47 { d += 1; }
+        i += 1;
+    }
+    return d;
+}
+
+// ext_of borrows the extension; "(none)" covers dotfiles and bare names.
+fn ext_of(p: str) -> String {
+    let e = path::ext(p);
+    if e.len() == 0 {
+        return String::from("(none)");
+    }
+    return e;
+}
+
+// --- the worker pipeline ---------------------------------------------------
+
+// bucket_of maps a byte count to one of six size classes.
+fn bucket_of(size: i64) -> i64 {
+    if size < 4_096 { return 0; }
+    if size < 65_536 { return 1; }
+    if size < 1_048_576 { return 2; }
+    if size < 16_777_216 { return 3; }
+    if size < 268_435_456 { return 4; }
+    return 5;
+}
+
+fn bucket_name(b: i64) -> str {
+    if b == 0 { return "< 4 KiB"; }
+    if b == 1 { return "< 64 KiB"; }
+    if b == 2 { return "< 1 MiB"; }
+    if b == 3 { return "< 16 MiB"; }
+    if b == 4 { return "< 256 MiB"; }
+    return ">= 256 MiB";
+}
+
+// A consumer runs on its own thread. It may capture only i64 handles (a `fn`
+// value is `Copy`, so a captured reference would be shared by two threads and
+// is rejected with E0700), which is why the two channels arrive as handles and
+// the item counter arrives as an atomic handle. Each size is classified and the
+// class is sent back; the counter records how many items went through, so the
+// main thread can cross-check its own tally.
+fn classify_worker(inbox: i64, outbox: i64, seen: i64) {
+    let mut size: i64 = 0;
+    loop {
+        if !chan_recv(inbox, &mut size) { break; }
+        atomic_add(seen, 1);
+        if !chan_send(outbox, bucket_of(size)) { break; }
+    }
+}
+
+// --- main ------------------------------------------------------------------
+
+fn main() -> i32 {
+    flag::str("dir", ".", "directory to audit");
+    flag::int("top", 8, "how many extensions to list");
+    flag::bool("json", false, "emit JSON");
+    flag::parse();
+
+    let mut root = flag::get_str("dir");
+    if arg_count() > 1 {
+        root = arg_at(1);
+    }
+    let top_n = flag::get_i64("top");
+    let want_json = flag::get_bool("json");
+    log::set_level(if want_json { log::ERROR } else { log::INFO });
+
+    let mut nodes: Vec<Node> = Vec::new();
+    walk(root.as_str(), &mut nodes);
+    if nodes.len() == 0 {
+        log::error("nothing to audit under " + root + " (does it exist?)");
+        return 2;
+    }
+
+    // One pass to split files from directories and total the bytes.
+    let mut files: Vec<String> = Vec::new();
+    let mut dir_count: i64 = 0;
+    let mut total_bytes: i64 = 0;
+    let mut max_depth: i32 = 0;
+    let mut i: usize = 0;
+    while i < nodes.len() {
+        let n = &nodes[i];
+        if n.is_dir {
+            dir_count += 1;
+        } else {
+            files.push(n.path.clone());
+            total_bytes += n.size;
+        }
+        let d = depth_of(n.path.as_str());
+        if d > max_depth { max_depth = d; }
+        i += 1;
+    }
+    if files.len() == 0 {
+        log::warn("no files found");
+        return 0;
+    }
+
+    // Per-extension totals in a HashMap keyed by an owning String, looked up by
+    // a borrowed `str` so a miss allocates nothing.
+    let mut by_ext: HashMap<String, ExtStat> = HashMap::new();
+    let mut i = 0;
+    while i < files.len() {
+        let e = ext_of(files[i].as_str());
+        if by_ext.contains_str(e.as_str()) {
+            let mut st = by_ext.remove(e).unwrap();
+            st.files += 1;
+            st.bytes += fs::metadata(files[i]).unwrap().size as i64;
+            by_ext.insert(st.name.clone(), st);
+        } else {
+            let size = fs::metadata(files[i]).unwrap().size as i64;
+            by_ext.insert(e.clone(), ExtStat { name: e, files: 1, bytes: size });
+        }
+        i += 1;
+    }
+
+    // The pipeline. Sizes flow through a bounded channel to N workers, which
+    // classify each one and send the class back on a second channel. The main
+    // thread interleaves sends with drains, so neither channel can fill up and
+    // block: this is backpressure, not a fire-and-forget queue.
+    let mut class_counts: Vec<i64> = Vec::new();
+    let mut b: i64 = 0;
+    while b < 6 {
+        class_counts.push(0);
+        b += 1;
+    }
+    let inbox = Chan::new(256);
+    let outbox = Chan::new(65_536);
+    let seen = Atomic::new(0);
+    let nworkers = Pool::new(0).workers();
+    let mut handles: Vec<i64> = Vec::new();
+    let mut w: i32 = 0;
+    while w < nworkers {
+        let in_id = inbox.id();
+        let out_id = outbox.id();
+        let seen_id = seen.id();
+        handles.push(thread::spawn_void(|| classify_worker(in_id, out_id, seen_id)));
+        w += 1;
+    }
+    let mut sent: i64 = 0;
+    let mut i = 0;
+    while i < files.len() {
+        let size = fs::metadata(files[i]).unwrap().size as i64;
+        if !inbox.send(size) { break; }
+        sent += 1;
+        // Drain whatever the workers have produced so far, so outbox cannot
+        // grow without bound behind a producer that never reads it.
+        let mut class: i64 = 0;
+        while outbox.try_recv(&mut class) {
+            class_counts[class as usize] += 1;
+        }
+        i += 1;
+    }
+    inbox.close();
+    let mut h: usize = 0;
+    while h < handles.len() {
+        thread::join(handles[h]);
+        h += 1;
+    }
+    // Everything the workers produced after the last drain, then the check.
+    let mut class: i64 = 0;
+    while outbox.try_recv(&mut class) {
+        class_counts[class as usize] += 1;
+    }
+    let mut tallied: i64 = 0;
+    let mut c: usize = 0;
+    while c < class_counts.len() {
+        tallied += class_counts[c];
+        c += 1;
+    }
+    if tallied != sent || seen.get() != sent {
+        // Two independent counts of the same work must agree; if they do not,
+        // say so instead of printing a plausible-looking report.
+        log::error("pipeline lost items: sent " + fmt::thousands(sent) +
+            ", tallied " + fmt::thousands(tallied) + ", counted " + fmt::thousands(seen.get()));
+        return 3;
+    }
+
+    // Content digest on the walking thread: order-independent by construction.
+    let mut tree_crc: u32 = 0;
+    let mut unreadable: i64 = 0;
+    let mut i = 0;
+    while i < files.len() {
+        match fs::read(files[i].as_str()) {
+            Ok(text) => { tree_crc = tree_crc ^ codec::crc32_bytes(text.as_bytes()) as u32; }
+            Err(_) => unreadable += 1,
+        }
+        i += 1;
+    }
+
+    // Records for the generic helpers: `#[copy]` means these can be read by
+    // value and sorted without touching the owning path list.
+    let mut recs: Vec<FileRec> = Vec::new();
+    let mut i = 0;
+    while i < files.len() {
+        recs.push(FileRec { size: fs::metadata(files[i]).unwrap().size as i64, depth: depth_of(files[i].as_str()) });
+        i += 1;
+    }
+    let biggest = top_by(&recs, |r| r.size, |a, b| a < b);
+    let deepest = top_by(&recs, |r| r.depth as i64, |a, b| a < b);
+
+    if want_json {
+        let mut out = String::from("{\"root\":\"");
+        out.push_str(root.as_str(), "\"");
+        out.push_str(",", "\"files\":");
+        out.push_str(fmt::thousands(files.len() as i64).as_str(), "");
+        out.push_str(",\"dirs\":", fmt::thousands(dir_count).as_str());
+        out.push_str(",\"bytes\":", fmt::thousands(total_bytes).as_str());
+        out.push_str(",\"max_depth\":", fmt::thousands(max_depth as i64).as_str());
+        out.push_str(",\"crc32\":", fmt::thousands(tree_crc as i64).as_str());
+        out.push_str(",\"unreadable\":", fmt::thousands(unreadable).as_str());
+        out.push_str(",\"by_ext\":[", "");
+        let mut keys: Vec<String> = by_ext.keys_vec();
+        sort::str(&mut keys);
+        let mut k: usize = 0;
+        while k < keys.len() {
+            let st = by_ext.get_str(keys[k].as_str()).unwrap();
+            if k > 0 { out.push_str(",", ""); }
+            out.push_str("{\"ext\":\"", st.name.as_str());
+            out.push_str("\",\"files\":", fmt::thousands(st.files).as_str());
+            out.push_str(",\"bytes\":", fmt::thousands(st.bytes).as_str());
+            out.push_str("}", "");
+            k += 1;
+        }
+        out.push_str("]}", "");
+        println(out);
+        return 0;
+    }
+
+    println("audit of " + root);
+    println("");
+    println(fmt::pad_right("files", 14) + fmt::align_right(fmt::thousands(files.len() as i64), 10));
+    println(fmt::pad_right("directories", 14) + fmt::align_right(fmt::thousands(dir_count), 10));
+    println(fmt::pad_right("bytes", 14) + fmt::align_right(fmt::byte_size(total_bytes), 10));
+    println(fmt::pad_right("max depth", 14) + fmt::align_right(fmt::thousands(max_depth as i64), 10));
+    println(fmt::pad_right("tree crc32", 14) + fmt::align_right(fmt::hex(tree_crc as i64), 10));
+    if unreadable > 0 {
+        println(fmt::pad_right("unreadable", 14) + fmt::align_right(fmt::thousands(unreadable), 10));
+    }
+
+    println("");
+    println("size distribution (worker threads)");
+    let mut b: usize = 0;
+    while b < class_counts.len() {
+        println("  " + fmt::pad_right(bucket_name(b as i64), 12) +
+            fmt::align_right(fmt::thousands(class_counts[b]), 8));
+        b += 1;
+    }
+
+    println("");
+    println("by extension");
+    let mut stats: Vec<ExtStat> = by_ext.values_vec();
+    // Biggest first: sort the byte totals, then pull the matching record out.
+    let mut order: Vec<i64> = Vec::new();
+    let mut k: usize = 0;
+    while k < stats.len() {
+        order.push(stats[k].bytes);
+        k += 1;
+    }
+    sort::reverse_i64(&mut order);
+    let mut shown: i64 = 0;
+    let mut k = 0;
+    while k < order.len() && shown < top_n {
+        let want = order[k];
+        let mut j: usize = 0;
+        while j < stats.len() {
+            if stats[j].bytes == want {
+                let st = &stats[j];
+                let share = if total_bytes > 0 { (st.bytes as f64) / (total_bytes as f64) } else { 0.0 };
+                println("  " + fmt::pad_right(st.name.as_str(), 10) +
+                    fmt::align_right(fmt::thousands(st.files), 8) +
+                    fmt::align_right(fmt::byte_size(st.bytes), 12) +
+                    fmt::align_right(fmt::percent(share, 1), 10));
+                stats.remove(j);
+                break;
+            }
+            j += 1;
+        }
+        shown += 1;
+        k += 1;
+    }
+
+    // Findings: push each into the generic table, then read them back through
+    // `at()`, which borrows.
+    let mut findings: Table<Finding> = Table::<Finding>::new();
+    let mut i = 0;
+    while i < files.len() {
+        let size = fs::metadata(files[i]).unwrap().size as i64;
+        let d = depth_of(files[i].as_str());
+        if size > 2_000_000 {
+            findings.push_take(Finding::Oversized { idx: i as i32, size: size });
+        }
+        if d > 6 {
+            findings.push_take(Finding::Deep { idx: i as i32, depth: d });
+        }
+        i += 1;
+    }
+    if findings.len() == 0 {
+        findings.push_take(Finding::Note);
+    }
+
+    println("");
+    println("findings (" + fmt::thousands(findings.len()) + ")");
+    let mut f: usize = 0;
+    while f < findings.len() as usize {
+        let fd = findings.at(f);
+        println("  " + fmt::pad_right(fd.severity(), 8) + fd.describe(&files));
+        f += 1;
+    }
+
+    println("");
+    if biggest >= 0 {
+        println("largest file: " + files[biggest as usize].as_str() + "  " + fmt::byte_size(recs[biggest as usize].size));
+    }
+    if deepest >= 0 {
+        println("deepest path: " + files[deepest as usize].as_str() + "  depth " + fmt::thousands(recs[deepest as usize].depth as i64));
+    }
+    return 0;
+}

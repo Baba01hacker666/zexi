@@ -43,6 +43,17 @@ captures, so write the closure at the call or pass a function name:
 result. Joining an unknown or already-joined handle returns `0` rather than
 misbehaving, so a double join is harmless.
 
+**Handles come from fixed tables.** Threads, channels, typed channels, atomics
+and sync objects each live in a 256-slot table, and a slot is only reused after
+the object is joined, closed, or freed. Starting the 257th *live* thread, or
+opening a channel when all 256 slots are held, fails: the constructor returns
+handle `0` and every operation on it is a quiet no-op. That is why
+`Chan::new(...)`, `Thread::spawn(...)` and `Atomic::new(...)` all expose `ok()` —
+check it before handing the handle to worker threads, otherwise a leaked
+channel turns each worker's `send` into a silent `false`. A pool of 64 workers
+streaming through a channel is fine; a program that opens one channel per task
+and never closes them is not.
+
 ```zx
 import thread;
 
