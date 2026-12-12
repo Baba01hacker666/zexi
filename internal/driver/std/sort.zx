@@ -16,12 +16,20 @@
 //     }
 //
 // Sorting is in place. Slices of any length are accepted; the ABI passes the
-// (ptr, len) slice by value, so no size-specific code is needed.
+// (ptr, len) slice by value, so no size-specific code is needed. `str` sorts an
+// owned `Vec<String>` by bytes, swapping whole records so no buffer is copied
+// or freed:
+//
+//     let mut names: Vec<String> = Vec::new();
+//     names.push(String::from("pear"));
+//     names.push(String::from("apple"));
+//     sort::str(&mut names);                  // apple pear
 
 extern "C" fn zxs_i64(v: &mut [i64]);
 extern "C" fn zxs_f64(v: &mut [f64]);
 extern "C" fn zxs_by_i64(v: &mut [i64], less: fn(i64, i64) -> bool);
 extern "C" fn zxs_reverse_i64(v: &mut [i64]);
+extern "C" fn zxs_str(v: *mut Vec<String>);
 
 pub fn i64(v: &mut [i64]) {
     zxs_i64(v);
@@ -38,6 +46,13 @@ pub fn by_i64(v: &mut [i64], less: fn(i64, i64) -> bool) {
 
 pub fn reverse_i64(v: &mut [i64]) {
     zxs_reverse_i64(v);
+}
+
+// str sorts a Vec<String> in place (byte order). It takes the Vec itself rather
+// than a slice because a slice of owned Strings would need the length to move
+// the elements with the (ptr, len) view; the Vec is borrowed either way.
+pub fn str(v: &mut Vec<String>) {
+    zxs_str(v);
 }
 
 c """
@@ -113,6 +128,23 @@ void zxs_f64(zx_slice_f64 v) {
 void zxs_by_i64(zx_slice_i64 v, void *less) {
     if (!v.ptr || v.len < 2) return;
     ZXS_QSORT_R(v.ptr, v.len, sizeof(int64_t), zxs_cmp_less, less);
+}
+
+/* Sorting an owned String Vec. zx_String is { char *ptr; size_t len, cap; } —
+ * swapping whole records keeps each buffer with its single owner, so nothing is
+ * copied or freed here. Byte order (memcmp) is the same order String equality
+ * uses, so a sorted list groups equal strings together. */
+static int zxs_str_cmp(const void *a, const void *b) {
+    const zx_String *x = (const zx_String *)a, *y = (const zx_String *)b;
+    size_t n = x->len < y->len ? x->len : y->len;
+    int c = n ? memcmp(x->ptr, y->ptr, n) : 0;
+    if (c) return c;
+    return (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
+}
+
+void zxs_str(zx_vec_String *v) {
+    if (!v || !v->ptr || v->len < 2) return;
+    qsort(v->ptr, v->len, sizeof(zx_String), zxs_str_cmp);
 }
 
 void zxs_reverse_i64(zx_slice_i64 v) {

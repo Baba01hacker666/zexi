@@ -881,6 +881,43 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestSortStrings pins `sort::str`. The stdlib could sort i64 and f64 but not
+// strings, so a program with a list of names had to hand-roll a comparison sort.
+// Byte order is also pinned: same order String equality uses, so equal strings
+// end up adjacent and a prefix sorts before its extensions.
+func TestSortStrings(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+fn main() {
+    let input = ["banana", "apple", "app", "apples", "Zebra", "apple"];
+    let mut v: Vec<String> = Vec::new();
+    for w in &input {
+        v.push(String::from(*w));
+    }
+    sort::str(&mut v);
+    let mut i = 0;
+    while i < v.len() {
+        print(v[i].as_str());
+        print(" ");
+        i += 1;
+    }
+    println();
+    // Degenerate inputs must be no-ops rather than faults.
+    let mut one: Vec<String> = Vec::new();
+    one.push(String::from("x"));
+    sort::str(&mut one);
+    let mut empty: Vec<String> = Vec::new();
+    sort::str(&mut empty);
+    println(one.len(), empty.len());
+}
+`
+	want := "Zebra app apple apple apples banana \n1 0\n"
+	wantOutput(t, "sort_strings", src, want)
+}
+
 // TestHashMapBorrowedKeyComputed pins `get_str`/`contains_str` with a *computed*
 // String. The runtime wants a borrowed `const char *`, and the argument used to
 // be passed as a `zx_String` value, so the C step failed to compile with

@@ -114,6 +114,9 @@ fn main() -> i32 {
 length. `sort::i64` / `sort::f64` need no callback; `sort::by_i64` passes a Zexi
 closure to C and calls it back through a trampoline (the closure returns C
 `bool`, which the trampoline respects). `reverse_i64` is a plain C loop.
+`sort::str` sorts an owned `Vec<String>` in place by bytes — the same order
+string equality uses, so equal strings end up adjacent. It swaps whole
+`String` records, so no buffer is copied or dropped.
 
 ```zx
 use sort;
@@ -122,6 +125,20 @@ fn main() -> i32 {
     let mut v: [i64; 5] = [3, 1, 4, 1, 5];
     sort::i64(&mut v[0..5]);              // 1 1 3 4 5
     sort::by_i64(&mut v[0..5], |a, b| a > b);
+    0
+}
+```
+
+```zx
+use sort;
+
+fn main() -> i32 {
+    let mut names: Vec<String> = Vec::new();
+    names.push(String::from("pear"));
+    names.push(String::from("apple"));
+    names.push(String::from("fig"));
+    sort::str(&mut names);               // apple fig pear
+    println(names[0], names[1], names[2]);
     0
 }
 ```

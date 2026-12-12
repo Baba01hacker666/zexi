@@ -36,6 +36,13 @@ func (g *gen) collectVecTypes() {
 		}
 		switch t.Kind {
 		case types.VecKind:
+			// A Vec of Strings needs the zx_String typedef even when the program
+			// never names a String itself: the element type appears in the
+			// generated struct and helpers (this is how `sort::str` reaches a
+			// program whose only String use is behind the stdlib's signature).
+			if t.Elem != nil && (t.Elem.Kind == types.StringKind || t.Elem.NeedsDrop()) {
+				g.hasString = true
+			}
 			name := vecTypeName(t)
 			if g.vecSeen[name] {
 				return
