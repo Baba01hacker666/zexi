@@ -2997,6 +2997,15 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 			var hint *types.Type
 			if i < len(tmpl.Params) {
 				hint = hintType(tmpl.Params[i])
+				// A closure argument needs its `fn(..)` shape even when some of
+				// its element types are still unbound: `max_of(3, 9, |x, y| ..)`
+				// has `T` pinned by the first argument by the time the closure
+				// is reached, so substituting what is known types it fully.
+				if _, isLambda := a.(*ast.LambdaExpr); isLambda {
+					if ft := c.maybeFnType(tmpl.Params[i], bindings); ft != nil {
+						hint = ft
+					}
+				}
 			}
 			at := c.checkExpr(a, hint)
 			if i < len(tmpl.Params) {
@@ -3012,6 +3021,62 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 	// Re-check the arguments against the concrete signature so that integer
 	// literals adopt the instantiated type (e.g. `id::<i64>(1)`).
 	return c.checkCallArgs(x, inst, label)
+}
+
+// maybeFnType substitutes already-bound parameters into a template type and
+// reports it when the result is a concrete `fn` type. It is how a closure
+// argument to a generic function gets a target type: the shape comes from the
+// template, the element types from whatever has been inferred so far.
+func (c *checker) maybeFnType(t *types.Type, bindings map[string]*types.Type) *types.Type {
+	sub, ok := c.substType(t, bindings)
+	if !ok || sub == nil || sub.Kind != types.Fn {
+		return nil
+	}
+	return sub
+}
+
+// substType copies t with every bound type parameter replaced. It reports false
+// when a parameter is still unbound, so callers can tell "not yet".
+func (c *checker) substType(t *types.Type, bindings map[string]*types.Type) (*types.Type, bool) {
+	if t == nil {
+		return nil, false
+	}
+	switch t.Kind {
+	case types.ParamKind:
+		b, ok := bindings[t.ParamName]
+		if !ok || b == nil || b.Kind == types.Invalid || containsParam(b) {
+			return nil, false
+		}
+		return b, true
+	case types.Fn:
+		out := *t
+		out.Params = make([]*types.Type, len(t.Params))
+		for i, p := range t.Params {
+			sp, ok := c.substType(p, bindings)
+			if !ok {
+				return nil, false
+			}
+			out.Params[i] = sp
+		}
+		sr, ok := c.substType(t.Ret, bindings)
+		if !ok {
+			return nil, false
+		}
+		out.Ret = sr
+		return &out, true
+	case types.Ref, types.Ptr, types.Slice, types.Array:
+		se, ok := c.substType(t.Elem, bindings)
+		if !ok {
+			return nil, false
+		}
+		out := *t
+		out.Elem = se
+		return &out, true
+	}
+	if containsParam(t) {
+		return nil, false
+	}
+	return t, true
 }
 
 // bindGenericArgs materializes the concrete arguments for a generic item,
@@ -3106,12 +3171,22 @@ func (c *checker) unify(pat, got *types.Type, b map[string]*types.Type) bool {
 		}
 		ok := true
 		for i := range pat.Params {
+			// Unify both ways here. A parameter type is contravariant, so when
+			// the template says `fn(T, T) -> bool` and the argument supplies
+			// `fn(i64, i64) -> bool`, the binding has to happen from the
+			// argument's parameter — the first direction alone leaves `T`
+			// unbound and the call dies with E0282 even though the answer is
+			// right there in the argument.
 			if !c.unify(pat.Params[i], got.Params[i], b) {
-				ok = false
+				if !c.unify(got.Params[i], pat.Params[i], b) {
+					ok = false
+				}
 			}
 		}
 		if !c.unify(pat.Ret, got.Ret, b) {
-			ok = false
+			if !c.unify(got.Ret, pat.Ret, b) {
+				ok = false
+			}
 		}
 		return ok
 	case types.StructKind:

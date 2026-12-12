@@ -881,6 +881,31 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestGenericFnClosureArgument pins a closure passed to a generic function
+// whose parameter is `fn(T, T) -> bool`. The template's type is not yet
+// concrete, so the closure never got a target type and the call was rejected
+// with E0282 even though `T` was pinned by the argument before it. Typing the
+// closure from the partially-substituted signature fixes it.
+func TestGenericFnClosureArgument(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn max_of<T>(a: T, b: T, less: fn(T, T) -> bool) -> T {
+    if less(a, b) { return b; }
+    return a;
+}
+
+fn main() {
+    println(max_of(3, 9, |x, y| x < y));
+    println(max_of(3, 9, |x, y| x > y));
+    println(max_of("apple", "fig", |x, y| x < y));
+}
+`
+	want := "9\n3\nfig\n"
+	wantOutput(t, "generic_fn_closure", src, want)
+}
+
 // TestStringFromBytes pins `String::from_bytes`. A lexer or decoder builds its
 // output in a byte buffer; without this the only way to turn those bytes into an
 // owned String was a NUL-terminated C pointer. Embedded NULs must survive (they

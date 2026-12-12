@@ -229,8 +229,26 @@ argument types:
   `E0282` ("type annotations needed").
 
 Unification is structural over the parameter type: `Param` binds; `&`, `*`,
-`[]`, `[T; N]`, tuple, struct, and enum instantiations recurse. A parameter that
+`[]`, `[T; N]`, tuple, struct, enum, and `fn` instantiations recurse. A parameter
 appears only in the return type cannot be inferred without turbofish (`E0282`).
+
+A `fn` parameter unifies in both directions, which is what makes a closure
+argument usable with a generic callee:
+
+```zx
+fn max_of<T>(a: T, b: T, less: fn(T, T) -> bool) -> T {
+    if less(a, b) { return b; }
+    return a;
+}
+
+max_of(3, 9, |x, y| x < y)      // 9
+max_of("apple", "fig", |x, y| x < y)   // fig
+```
+
+By the time the closure is checked, `T` is already pinned by the first argument;
+the closure's target type comes from substituting what is bound into the
+template's `fn(T, T) -> bool`. A closure still cannot *introduce* a type — if
+nothing pins `T`, inference can only default it from the literals.
 
 ### 12.5.2 Turbofish
 
