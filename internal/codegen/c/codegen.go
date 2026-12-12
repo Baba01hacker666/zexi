@@ -268,6 +268,9 @@ func (g *gen) emitPrefix() {
 	g.collectArrayTypes()
 	g.collectVecTypes()
 	g.collectMapTypes()
+	// `keys_vec`/`values_vec` materialize a Vec of the map's key or value type,
+	// which no source type mentions; collect them once the maps are known.
+	g.collectMapVecTypes()
 	g.collectDropTypes()
 	g.runtime()
 	g.typeDefs()

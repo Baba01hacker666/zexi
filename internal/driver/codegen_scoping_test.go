@@ -852,3 +852,63 @@ fn main() {
 `
 	wantOutput(t, "sort_total_order", src, "true 0 6\n")
 }
+
+// TestVecSafeAccessors pins `Vec::get`/`first`/`last`. Before these existed the
+// only way to read an element was `v[i]`, which panics out of bounds: there was
+// no way to ask "is there a last element?" without checking `len` first, and a
+// lookup had to move the element out with `pop`.
+func TestVecSafeAccessors(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(10); v.push(20); v.push(30);
+    println(v.get(0).unwrap(), v.get(2).unwrap());
+    println(v.get(3).is_none());
+    println(v.first().unwrap(), v.last().unwrap());
+    // The payload is a borrow, so only reads go through it.
+    if let Some(x) = v.last() { println(*x + 1); }
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("alpha"));
+    println(s.first().unwrap());
+    let e: Vec<i64> = Vec::new();
+    println(e.first().is_none(), e.last().is_none(), e.get(0).is_none());
+}
+`
+	want := "10 30\ntrue\n10 30\n31\nalpha\ntrue true true\n"
+	wantOutput(t, "vec_safe_accessors", src, want)
+}
+
+// TestHashMapSnapshot pins `keys_vec`/`values_vec`. A `HashMap` has no
+// iterator, so before this a program could insert and look up but never visit
+// what it had stored.
+func TestHashMapSnapshot(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("pear"), 3);
+    m.insert(String::from("apple"), 1);
+    m.insert(String::from("fig"), 2);
+    let keys = m.keys_vec();
+    let vals = m.values_vec();
+    println(keys.len(), vals.len());
+    // Summing makes the output independent of the table's slot order.
+    let mut total: i64 = 0;
+    for v in &vals { total += *v; }
+    println(total);
+    // Every stored key is reachable, exactly once.
+    let mut found = 0;
+    for k in &keys {
+        if m.contains_str(k.as_str()) { found += 1; }
+    }
+    println(found);
+}
+`
+	want := "3 3\n6\n3\n"
+	wantOutput(t, "map_snapshot", src, want)
+}

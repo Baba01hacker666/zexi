@@ -386,6 +386,11 @@ v.insert(1, 15);                      // shift-insert at an index
 println(v.len(), v.is_empty());       // 3 false
 println(v[0], v[1], v[2]);            // 10 15 20
 
+// Checked reads are borrows: None instead of the panic `v[i]` would raise.
+println(v.get(0).unwrap());           // 10
+println(v.get(99).is_none());         // true
+println(v.first().unwrap(), v.last().unwrap());
+
 let last: Option<i64> = v.pop();      // Some(20), or None when empty
 let mid: i64 = v.remove(0);           // shift-remove, returns the element
 v.swap_remove(0);                     // O(1) remove, order not preserved
@@ -393,6 +398,10 @@ v.truncate(1);                        // drop everything past index 1
 v.reserve(64);                        // grow the capacity up front
 v.clear();
 ```
+
+`&v` / `&mut v` borrow a `Vec` as a `&[T]` / `&mut [T]` slice, so any
+slice-taking function (`sort::i64(&mut v)`, a `&[T]` parameter) accepts one
+directly. `get`/`first`/`last` yield `Option<&T>` and never move an element out.
 
 `Vec<T>` owns its buffer and is move-only, like `String`: elements are dropped
 when the `Vec` goes out of scope, is reassigned, or is truncated. Indexing is

@@ -100,6 +100,32 @@ func (g *gen) collectVecTypes() {
 	}
 }
 
+// collectMapVecTypes seeds the `Vec` types that `HashMap::keys_vec` and
+// `values_vec` return. Those never appear in the source, so without this the
+// generated map helpers would name a Vec type whose struct and push/reserve
+// helpers were never emitted. It must run after collectMapTypes has filled
+// mapOrder, and before typeDefs freezes the ordering.
+func (g *gen) collectMapVecTypes() {
+	for _, name := range g.mapOrder {
+		m := g.maps[name]
+		for _, elem := range []*types.Type{m.Key, m.Val} {
+			if elem == nil || elem.Kind == types.Invalid {
+				continue
+			}
+			t := &types.Type{Kind: types.VecKind, Elem: elem}
+			vn := vecTypeName(t)
+			if g.vecSeen[vn] {
+				continue
+			}
+			g.vecSeen[vn] = true
+			g.vecs[vn] = t
+			g.vecOrder = append(g.vecOrder, vn)
+			// The element type may itself own a Vec or a map.
+			g.hasPanic = true
+		}
+	}
+}
+
 // vecForwardDecls emits the incomplete typedefs. They must precede every struct
 // definition, because a struct may hold a Vec by value.
 func (g *gen) vecForwardDecls() {
@@ -344,6 +370,12 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 		// `pop` yields `Option<T>`, so the empty case builds `None` instead of
 		// faulting. The runtime helper's own empty check stays as a backstop.
 		return "({ " + prologue + popOption(recv, vn, g.info.TypeOf(x), t.Elem) + epilogue + " })"
+	case "get", "first", "last":
+		idx := ""
+		if x.Name == "get" {
+			idx = "(size_t)(" + g.value(x.Args[0]) + ")"
+		}
+		return "({ " + prologue + lookupOption(recv, idx, g.info.TypeOf(x), t.Elem, x.Name == "last") + epilogue + " })"
 	case "each", "count", "any", "all", "fold":
 		return g.vecClosureLoop(x, recv, t)
 
@@ -477,6 +509,55 @@ func popOption(recv, vn string, opt, elem *types.Type) string {
 	fmt.Fprintf(&b, "else { %s %s = zx_vec_pop_%s(&%s); ", ot, el, vn, recv)
 	fmt.Fprintf(&b, "%s = ((%s){ .tag = %d, .u.v%d = { .%s = %s } }); } ",
 		res, rt, someTag, someTag, someField, el)
+	fmt.Fprintf(&b, "%s; ", res)
+	return b.String()
+}
+
+// lookupOption lowers `v.get(i)` / `v.first()` / `v.last()` to an `Option<&T>`:
+// the Some arm points at the live slot, so no element is copied or moved, and
+// the None arm is taken for an empty Vec or an out-of-range index. `idx` is a C
+// expression for the index, or empty for the ends.
+func lookupOption(recv, idx string, opt, elem *types.Type, wantLast bool) string {
+	res, p := "zx__o", "zx__p"
+	someTag, someField, noneTag := 0, "f0", 1
+	if opt != nil && opt.Kind == types.EnumKind && opt.En != nil {
+		for _, v := range opt.En.Variants {
+			switch v.Name {
+			case "Some":
+				someTag = v.Index
+				if len(v.Fields) > 0 {
+					someField = fieldName(v.Fields[0].Name)
+				}
+			case "None":
+				noneTag = v.Index
+			}
+		}
+	}
+	rt, et := ctype(opt), ctype(elem)
+	var cond string
+	switch {
+	case idx != "":
+		cond = "(size_t)(" + idx + ") < (" + recv + ").len"
+	case wantLast:
+		cond = "(" + recv + ").len != 0"
+	default:
+		cond = "(" + recv + ").len != 0"
+	}
+	var slot string
+	switch {
+	case idx != "":
+		slot = "&(" + recv + ").ptr[" + idx + "]"
+	case wantLast:
+		slot = "&(" + recv + ").ptr[(" + recv + ").len - 1]"
+	default:
+		slot = "&(" + recv + ").ptr[0]"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s; ", rt, res)
+	fmt.Fprintf(&b, "if (!(%s)) { %s = ((%s){ .tag = %d }); } ", cond, res, rt, noneTag)
+	fmt.Fprintf(&b, "else { %s *%s = %s; ", et, p, slot)
+	fmt.Fprintf(&b, "%s = ((%s){ .tag = %d, .u.v%d = { .%s = %s } }); } ",
+		res, rt, someTag, someTag, someField, p)
 	fmt.Fprintf(&b, "%s; ", res)
 	return b.String()
 }

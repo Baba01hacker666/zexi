@@ -377,6 +377,44 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("    m->len = 0;")
 	g.w.line("    m->cap = 0;")
 	g.w.line("}")
+
+	// Snapshot the keys (or values) into a fresh Vec. The table's slot order is
+	// an implementation detail and there is no iterator, so this is how a map's
+	// contents get visited at all. Keys/values are cloned, never moved, so the
+	// map keeps ownership.
+	for _, part := range []struct {
+		suffix string
+		t      *types.Type
+		field  string
+	}{
+		{"keys", t.Key, "key"},
+		{"values", t.Val, "value"},
+	} {
+		vn := vecTypeName(&types.Type{Kind: types.VecKind, Elem: part.t})
+		ct := ctype(part.t)
+		g.w.line("")
+		g.w.line("static %s zx_hashmap_%s_%s(%s *m) {", vn, part.suffix, mn, mn)
+		g.w.line("    %s out = { 0 };", vn)
+		g.w.line(`    if (m->cap == 0 || m->entries == NULL) return out;`)
+		g.w.line("    zx_vec_reserve_%s(&out, m->len);", vn)
+		g.w.line("    for (size_t i = 0; i < m->cap; i++) {")
+		g.w.line("        if (m->entries[i].used) {")
+		switch {
+		case part.t.IsCopy():
+			g.w.line("            %s v = m->entries[i].%s;", ct, part.field)
+		case part.t.Kind == types.StringKind:
+			g.w.line("            %s v = zx_string_clone(&m->entries[i].%s);", ct, part.field)
+		default:
+			// A non-Copy type with no clone helper is not supported yet; the
+			// checker rejects the call before reaching here.
+			g.w.line("            %s v = m->entries[i].%s;", ct, part.field)
+		}
+		g.w.line("            zx_vec_push_%s(&out, v);", vn)
+		g.w.line("        }")
+		g.w.line("    }")
+		g.w.line("    return out;")
+		g.w.line("}")
+	}
 	if t.Key.Kind == types.StringKind {
 		g.w.line("")
 		g.w.line("/* Borrowed-key lookups for maps keyed by String: hash and compare over")
@@ -513,6 +551,12 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 		res := g.tmpName()
 		return "({ " + prologue + keyPre + "bool " + res + " = (bool)zx_hashmap_contains_" + mn + "(&" + recv + ", " +
 			keyExpr + ");" + keyPost + epilogue + " " + res + "; })"
+	case "keys_vec", "values_vec":
+		suffix := "keys"
+		if x.Name == "values_vec" {
+			suffix = "values"
+		}
+		return "({ " + prologue + "zx_hashmap_" + suffix + "_" + mn + "(&" + recv + ");" + epilogue + " })"
 	case "contains_str":
 		res := g.tmpName()
 		return "({ " + prologue + "bool " + res + " = (bool)zx_hashmap_contains_strkey_" + mn + "(&" + recv + ", " +

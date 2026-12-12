@@ -30,6 +30,9 @@ type vecMethodSig struct {
 	retElem bool
 	// retOptionElem means the result type is `Option<T>`.
 	retOptionElem bool
+	// retOptionRef means the result type is `Option<&T>`: a lookup that reads
+	// the slot instead of moving out of it.
+	retOptionRef bool
 	// mut marks a `&mut self` receiver.
 	mut bool
 	// closure marks a trailing closure parameter whose type is built from the
@@ -47,6 +50,12 @@ var vecMethods = map[string]vecMethodSig{
 	"clear":       {ret: types.UnitT, mut: true},
 	"truncate":    {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
 	"pop":         {retOptionElem: true, mut: true},
+	// Safe accessors: `v[i]` panics out of bounds, `v.get(i)` yields `None`.
+	// `pop`/`remove` move their element out, so they need `mut`; a lookup only
+	// reads, and yields a shared borrow of the slot.
+	"get":     {params: []*types.Type{types.UsizeT}, retOptionRef: true},
+	"first":   {retOptionRef: true},
+	"last":    {retOptionRef: true},
 	"remove":      {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"swap_remove": {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"insert":      {params: []*types.Type{types.UsizeT, nil}, elem: []bool{false, true}, ret: types.UnitT, mut: true},
@@ -87,11 +96,16 @@ func (c *checker) resolveVecType(sp token.Span, args []ast.Type) *types.Type {
 // vecResultType fills in the signatures whose result depends on `T`.
 func (c *checker) vecResultType(sp token.Span, sig vecMethodSig, elem *types.Type) *types.Type {
 	switch {
-	case sig.retOptionElem:
-		// `pop` yields `Option<T>`, instantiated through the ordinary generic
+	case sig.retOptionElem, sig.retOptionRef:
+		// `pop` yields `Option<T>` and `get`/`first`/`last` yield
+		// `Option<&T>`, both instantiated through the ordinary generic
 		// machinery so codegen sees an ordinary enum.
+		payload := elem
+		if sig.retOptionRef {
+			payload = types.RefTo(elem, false)
+		}
 		if tmpl, ok := c.info.Enums["Option"]; ok {
-			return c.instantiateEnum(sp, tmpl, []*types.Type{elem})
+			return c.instantiateEnum(sp, tmpl, []*types.Type{payload})
 		}
 		return &types.Type{Kind: types.Invalid}
 	case sig.retElem:
