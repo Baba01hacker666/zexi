@@ -56,6 +56,110 @@ fn main() -> i32 {
 	}
 }
 
+func TestFieldLevelMoves(t *testing.T) {
+	// Moving two different fields of one struct is legal: this is the swap
+	// pattern, and rejecting it made a whole class of ordinary code unwritable.
+	ok, codes := check(t, `struct Pair { first: i64, second: String }
+impl Pair {
+    fn swap(self) -> Pair2 {
+        return Pair2 { first: self.second, second: self.first };
+    }
+}
+struct Pair2 { first: String, second: i64 }
+fn main() -> i32 {
+    let p = Pair { first: 1, second: String::from("x") };
+    let q = p.swap();
+    println(q.first, q.second);
+    0
+}`)
+	if !ok {
+		t.Fatalf("a struct dismantled field by field must be accepted, got %v", codes)
+	}
+
+	// Reading one field after another was moved is fine, and abandoning the
+	// binding afterwards is fine too: nothing is used again.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    let b = p.b;
+    println(a, b);
+    0
+}`)
+	if !ok {
+		t.Fatalf("moving every field exactly once must be accepted, got %v", codes)
+	}
+
+	// But moving the same field twice still has to be caught.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    let b = p.a;
+    println(a, b);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving one field twice, got ok=%v codes=%v", ok, codes)
+	}
+
+	// So does using the whole value once a field of it is gone: the remaining
+	// move would duplicate ownership of that field.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn take(p: P) {}
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    take(p);
+    println(a);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving a partially moved value, got ok=%v codes=%v", ok, codes)
+	}
+
+	// Writing the field back repairs it: a partial move is not permanent.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let mut p = P { a: String::from("x"), b: String::from("y") };
+    let a = p.a;
+    p.a = String::from("z");
+    println(a, p.a);
+    0
+}`)
+	if !ok {
+		t.Fatalf("reinitializing a moved field must clear the move, got %v", codes)
+	}
+
+	// Nested paths are tracked to the same depth: taking `o.inner.s` and then
+	// handing away `o.inner` would put `s` in two places.
+	ok, codes = check(t, `struct Inner { s: String }
+struct Outer { inner: Inner, n: i64 }
+fn take(i: Inner) {}
+fn main() -> i32 {
+    let o = Outer { inner: Inner { s: String::from("deep") }, n: 1 };
+    let s = o.inner.s;
+    take(o.inner);
+    println(s);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for moving a parent of a moved field, got ok=%v codes=%v", ok, codes)
+	}
+
+	// A move in one arm of an `if` still counts after the join.
+	ok, codes = check(t, `struct P { a: String, b: String }
+fn main() -> i32 {
+    let p = P { a: String::from("x"), b: String::from("y") };
+    if 1 > 0 { let a = p.a; println(a); }
+    println(p.a);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 after a conditional field move, got ok=%v codes=%v", ok, codes)
+	}
+}
+
 func TestMoveReinitAndBorrow(t *testing.T) {
 	// Reassignment reinitializes; `&self` methods borrow rather than move.
 	src := `struct S { x: i64 }

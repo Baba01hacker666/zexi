@@ -355,6 +355,29 @@ let t = s.clone();     // deep copy
 let u = s;             // move: `s` is unusable afterwards (E0382)
 ```
 
+Moves are tracked **per field**, so a struct can be taken apart piece by piece —
+which is what the swap every `impl` needs, and every `into_parts` idiom:
+
+```zexi
+struct Pair { first: i64, second: String }
+struct Swapped { first: String, second: i64 }
+
+impl Pair {
+    fn swap(self) -> Swapped {
+        // Legal: two distinct fields of `self` are moved, not `self` itself.
+        return Swapped { first: self.second, second: self.first };
+    }
+}
+
+fn main() {
+    let p = Pair { first: 1, second: String::from("x") };
+    let q = p.swap();
+    println(q.first, q.second);
+    // Naming `self.second` twice, or moving `self` whole afterwards, is E0382:
+    // the value is *partially* moved.
+}
+```
+
 A reference to a fixed array indexes like the array itself, which is the shape a C
 out-parameter arrives in: for `fn f(buf: &mut [u8; 64])`, `buf[i] = v` writes and
 `buf[i]` reads, both bounds-checked. A shared `&[T; N]` is read-only.

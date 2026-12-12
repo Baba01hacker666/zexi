@@ -1,6 +1,8 @@
 package sema
 
 import (
+	"strings"
+
 	"zexi/internal/ast"
 	"zexi/internal/token"
 )
@@ -9,6 +11,13 @@ import (
 // use-after-move for non-Copy values. It is deliberately conservative at
 // control-flow joins (a value moved on *any* path is considered moved
 // afterwards), which can over-report but never accepts a real use-after-move.
+//
+// Moves are tracked by *path*, not by variable: "p" and "p.inner.name" are
+// separate entries in movedFields, so a struct can be dismantled field by field
+// (`Pair { first: self.second, second: self.first }`) while taking the same
+// field twice, or reading/moving a whole value whose field is gone, stays an
+// error. A path is dead when it, a prefix of it, or a whole binding above it has
+// been moved.
 
 type moveState struct {
 	val bool // moved?
@@ -16,9 +25,16 @@ type moveState struct {
 }
 
 type mover struct {
-	c      *checker
-	moved  map[string]bool
-	frames []map[string]moveState
+	c     *checker
+	moved map[string]bool
+	// movedFields holds the *paths* that were moved out of a still-live
+	// binding: "p.a", "p.inner.b". Rust needs this because a struct can be
+	// dismantled field by field — `Pair { first: self.second, second: self.first }`
+	// is the canonical swap — and marking the whole binding on the first field
+	// read would reject it. Reading a path is an error when the path itself, or
+	// any prefix of it (`p` for `p.a`), has been moved.
+	movedFields map[string]bool
+	frames      []map[string]moveState
 	// diverged reports that the path being walked cannot reach the next
 	// statement (it ended in return/break/continue). Such a path contributes
 	// no state to a control-flow join: a value moved only on a path that
@@ -32,7 +48,7 @@ func (c *checker) checkOwnership() {
 		if fn.Decl.Body == nil {
 			continue
 		}
-		m := &mover{c: c, moved: map[string]bool{}}
+		m := &mover{c: c, moved: map[string]bool{}, movedFields: map[string]bool{}}
 		m.enter()
 		for _, p := range fn.Decl.Params {
 			if p.Name != "" {
@@ -72,30 +88,62 @@ func (m *mover) declare(name string) {
 	m.moved[name] = false
 }
 
-func (m *mover) snapshot() map[string]bool {
-	cp := make(map[string]bool, len(m.moved))
-	for k, v := range m.moved {
-		cp[k] = v
-	}
-	return cp
+// moveSnapshot is the whole move state at one point: which bindings are gone,
+// and which field paths were taken out of bindings that are still live. Both
+// halves have to travel together through branch joins — a field moved only in
+// one arm of an `if` must stay moved after the join.
+type moveSnapshot struct {
+	moved map[string]bool
+	paths map[string]bool
 }
 
-func (m *mover) restore(s map[string]bool) { m.moved = s }
+func (m *mover) snapshot() moveSnapshot {
+	return moveSnapshot{moved: cloneMap(m.moved), paths: cloneMap(m.movedFields)}
+}
 
-// union joins two paths: a value is moved if it was moved on either path.
-func unionMoves(a, b map[string]bool) map[string]bool {
-	out := map[string]bool{}
-	for k, v := range a {
+func (s moveSnapshot) clone() moveSnapshot {
+	return moveSnapshot{moved: cloneMap(s.moved), paths: cloneMap(s.paths)}
+}
+
+func (m *mover) restore(s moveSnapshot) {
+	m.moved = s.moved
+	m.movedFields = s.paths
+}
+
+// union joins two paths: a value (or field) is moved if it was moved on either.
+func unionMoves(a, b moveSnapshot) moveSnapshot {
+	out := moveSnapshot{moved: map[string]bool{}, paths: map[string]bool{}}
+	for k, v := range a.moved {
 		if v {
-			out[k] = true
+			out.moved[k] = true
 		}
 	}
-	for k, v := range b {
+	for k, v := range b.moved {
 		if v {
-			out[k] = true
+			out.moved[k] = true
+		}
+	}
+	for k, v := range a.paths {
+		if v {
+			out.paths[k] = true
+		}
+	}
+	for k, v := range b.paths {
+		if v {
+			out.paths[k] = true
 		}
 	}
 	return out
+}
+
+// clearPaths forgets every field record below a binding, for when the binding
+// itself is moved or re-initialized: `p` being gone makes `p.a` irrelevant.
+func (m *mover) clearPaths(base string) {
+	for k := range m.movedFields {
+		if k == base || strings.HasPrefix(k, base+".") {
+			delete(m.movedFields, k)
+		}
+	}
 }
 
 // --- patterns -------------------------------------------------------------
@@ -170,6 +218,14 @@ func (m *mover) use(e ast.Expr) {
 		if m.moved[x.Name] {
 			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", x.Name)
 			m.moved[x.Name] = false // suppress cascading errors
+			m.clearPaths(x.Name)
+			return
+		}
+		// Using the value as a whole while a field of it is gone would copy the
+		// dangling field, so it is the same error spelled differently.
+		if m.partlyMoved(x.Name) {
+			m.c.errf(x.Sp, "E0382", "use of partially moved value `%s`", x.Name)
+			m.clearPaths(x.Name)
 		}
 	case *ast.PathExpr, *ast.LiteralExpr:
 	case *ast.BinExpr:
@@ -180,7 +236,22 @@ func (m *mover) use(e ast.Expr) {
 	case *ast.CastExpr:
 		m.use(x.X)
 	case *ast.FieldExpr:
-		m.use(x.Recv)
+		// Reading `p.a` after `p.a` was moved is an error; reading `p.b` after
+		// `p.a` was moved is fine. When the receiver is a borrow or an index the
+		// path lookup simply fails and the read stays unchecked.
+		if path, ok := placePath(x); ok {
+			if m.pathMoved(path) {
+				m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
+			if m.partlyMoved(path) {
+				m.c.errf(x.Sp, "E0382", "use of partially moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
+		}
+		m.useRecv(x.Recv)
 	case *ast.IndexExpr:
 		m.use(x.Recv)
 		m.use(x.Index)
@@ -264,6 +335,92 @@ func (m *mover) use(e ast.Expr) {
 	}
 }
 
+// useRecv reads the receiver of a field selection. It differs from use() in one
+// way that matters: selecting `p.b` out of a binding whose `p.a` has been moved
+// is legal, so a partly moved binding is not an error here. A binding that is
+// entirely gone, or the very field being selected, still is.
+func (m *mover) useRecv(e ast.Expr) {
+	switch x := e.(type) {
+	case *ast.IdentExpr:
+		if m.moved[x.Name] {
+			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", x.Name)
+			m.moved[x.Name] = false
+			m.clearPaths(x.Name)
+		}
+	case *ast.FieldExpr:
+		if path, ok := placePath(x); ok && m.pathMoved(path) {
+			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
+			m.clearPaths(path)
+			return
+		}
+		m.useRecv(x.Recv)
+	default:
+		m.use(e)
+	}
+}
+
+// partlyMoved reports whether some — but not all — of a binding's fields have
+// been taken. Moving or reading the binding afterwards would duplicate what was
+// already moved, which is exactly the double free the checker exists to stop.
+func (m *mover) partlyMoved(base string) bool {
+	for k := range m.movedFields {
+		if strings.HasPrefix(k, base+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// placePath flattens a place expression — a chain of field selections rooted at
+// a local binding — into one dotted path ("p.inner.name"). Anything else (an
+// index, a call result, a dereference) has no stable name, so it reports false
+// and the move is simply not tracked; the checker stays permissive rather than
+// inventing an error for a place it cannot name.
+func placePath(e ast.Expr) (string, bool) {
+	switch x := e.(type) {
+	case *ast.IdentExpr:
+		return x.Name, true
+	case *ast.FieldExpr:
+		inner, ok := placePath(x.Recv)
+		if !ok {
+			return "", false
+		}
+		return inner + "." + x.Field, true
+	}
+	return "", false
+}
+
+// pathMoved reports whether some prefix of path (including path itself) has
+// been moved. Moving `p` invalidates `p.a`; moving `p.a` invalidates `p.a` but
+// leaves `p.b` readable.
+func (m *mover) pathMoved(path string) bool {
+	if m.movedFields[path] {
+		return true
+	}
+	for i := 0; i < len(path); i++ {
+		// Only check at separator positions, so `pa` is never treated as a
+		// prefix of `p.a.b`.
+		if path[i] == '.' && m.movedFields[path[:i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// movePath records that path was moved out, and drops every record below it:
+// once `p` is gone, whether `p.a` was taken earlier no longer matters.
+func (m *mover) movePath(path string) {
+	if m.movedFields == nil {
+		m.movedFields = map[string]bool{}
+	}
+	for k := range m.movedFields {
+		if k == path || strings.HasPrefix(k, path+".") {
+			delete(m.movedFields, k)
+		}
+	}
+	m.movedFields[path] = true
+}
+
 // consume evaluates e and moves out of it if it names a non-Copy place.
 func (m *mover) consume(e ast.Expr) {
 	switch x := e.(type) {
@@ -274,16 +431,33 @@ func (m *mover) consume(e ast.Expr) {
 				m.c.errf(x.Sp, "E0382", "use of moved value `%s`", x.Name)
 				return
 			}
+			if m.partlyMoved(x.Name) {
+				m.c.errf(x.Sp, "E0382", "use of partially moved value `%s`", x.Name)
+				m.clearPaths(x.Name)
+				return
+			}
 			m.moved[x.Name] = true
+			m.clearPaths(x.Name)
 			return
 		}
 		m.use(e)
 	case *ast.FieldExpr:
-		m.use(x.Recv)
-		if t := m.c.info.TypeOf(x); t != nil && !t.IsCopy() {
-			if base, ok := x.Recv.(*ast.IdentExpr); ok {
-				m.moved[base.Name] = true
-			}
+		path, named := placePath(x)
+		if named && m.pathMoved(path) {
+			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
+			m.clearPaths(path)
+			return
+		}
+		// Taking a whole field after one of its own fields was taken would put
+		// that field's owner in two places at once.
+		if named && m.partlyMoved(path) {
+			m.c.errf(x.Sp, "E0382", "use of partially moved value `%s`", path)
+			m.clearPaths(path)
+			return
+		}
+		m.useRecv(x.Recv)
+		if t := m.c.info.TypeOf(x); t != nil && !t.IsCopy() && named {
+			m.movePath(path)
 		}
 	case *ast.IndexExpr:
 		m.use(x.Recv)
@@ -399,8 +573,17 @@ func (m *mover) assign(x *ast.AssignExpr) {
 	switch l := x.Lhs.(type) {
 	case *ast.IdentExpr:
 		m.moved[l.Name] = false // reinitialized
+		m.clearPaths(l.Name)    // and so are its fields
 	case *ast.FieldExpr:
-		m.use(l.Recv)
+		// The receiver must still be readable, but the field being written can
+		// itself have been moved out: `p.a = v` reinitializes `p.a`, so it is a
+		// legal repair, not a use of the moved field.
+		if path, ok := placePath(l); ok {
+			// Writing the field replaces whatever was inside it, so records for
+			// fields below it no longer describe the value.
+			m.clearPaths(path)
+		}
+		m.useRecv(l.Recv)
 	case *ast.IndexExpr:
 		m.use(l.Recv)
 		m.use(l.Index)
@@ -421,7 +604,7 @@ func (m *mover) ifExpr(x *ast.IfExpr) {
 	m.use(x.Cond)
 	before := m.snapshot()
 
-	m.restore(cloneMap(before))
+	m.restore(before.clone())
 	m.diverged = false
 	m.block(x.Then)
 	thenDiverged := m.diverged
@@ -430,7 +613,7 @@ func (m *mover) ifExpr(x *ast.IfExpr) {
 	elseState := before
 	elseDiverged := false
 	if x.Else != nil {
-		m.restore(cloneMap(before))
+		m.restore(before.clone())
 		m.diverged = false
 		m.use(x.Else)
 		elseDiverged = m.diverged
@@ -439,10 +622,10 @@ func (m *mover) ifExpr(x *ast.IfExpr) {
 	// A branch that returns/breaks leaves the enclosing path, so its moves
 	// are not part of the join: only paths that continue can carry them on.
 	if thenDiverged {
-		thenState = cloneMap(before)
+		thenState = before.clone()
 	}
 	if elseDiverged {
-		elseState = cloneMap(before)
+		elseState = before.clone()
 	}
 	m.restore(unionMoves(thenState, elseState))
 	m.diverged = thenDiverged && x.Else != nil && elseDiverged
@@ -460,7 +643,7 @@ func (m *mover) matchExpr(x *ast.MatchExpr) {
 	before := m.snapshot()
 	result := before
 	for _, arm := range x.Arms {
-		m.restore(cloneMap(before))
+		m.restore(before.clone())
 		m.diverged = false
 		m.enter()
 		m.declarePat(arm.Pat)

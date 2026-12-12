@@ -497,6 +497,11 @@ fn main() {
     consume(s);                      // move; s is now unusable
     // println(s) would be a compile error: use of moved value
 
+    let p = Pair { first: 1, second: String::from("x") };
+    let q = Pair { first: p.second, second: p.first };  // field-by-field move: legal
+    println(q.first, q.second);
+    // println(p.first) would be a compile error: that field was moved out
+
     let mut v = Vec::new();          // (M1; today the owning type is String)
     v.push(1);
     let r = &v[0];                   // shared borrow
@@ -508,7 +513,12 @@ fn main() {
 Rules:
 
 - Values have a single owner. Assignment/parameter-passing **moves** non-`Copy`
-  values.
+  values. Moves are tracked **per field**, not per variable, so a struct can be
+  dismantled piece by piece — `Pair { first: self.second, second: self.first }`
+  is the swap every `impl` needs, and `Buffer { data: self.data, .. }` is how
+  `into_parts` is written. Reading a field whose sibling was moved stays legal;
+  reading the moved field, moving it twice, or reading/moving the whole value
+  once any field is gone is `E0382`.
 - `Copy` types are copied, not moved. Primitives, references, pointers, and
   function values are `Copy`; arrays/tuples are `Copy` when their components
   are. A `fn` value is the one `Copy` type that also needs `Drop`: its closure
@@ -531,7 +541,7 @@ Rules:
 
 | Aspect | Implemented (M0) | Target (M1/M2) |
 | --- | --- | --- |
-| Moves | yes; use-after-move = `E0382` | + conditional/partial moves tracked precisely |
+| Moves | yes; use-after-move = `E0382`; conditional and per-field (partial) moves tracked | full flow-sensitive reinitialization analysis |
 | Drop | yes for `String`, and for `struct`/array values that contain one | user-defined `Drop`, drop flags, drop elision |
 | Heap types | `String`, `Vec<T>`, `HashMap<K, V>` | `Box<T>`, user-defined collections |
 | Enum payloads | owning payloads work: a match through a borrow binds in place (`ref`), and by-value matching moves the payload with generated drop glue | user-defined `Drop`, drop flags |
