@@ -775,3 +775,80 @@ fn main() {
 		"word=alpha\n"
 	wantOutput(t, "interp_borrow", src, want)
 }
+
+// TestVecBorrowsAsSlice pins the `&Vec<T>` -> `&[T]` coercion. A `Vec` is a
+// `(ptr, len, cap)` header, so borrowing one is the same view a slice is; before
+// this, no slice-taking function could be handed a `Vec` at all, which made
+// `sort::i64`, `sort::by_i64`, and `text::join` unreachable from the container
+// the standard library builds everything else out of.
+func TestVecBorrowsAsSlice(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+
+fn total(xs: &[i64]) -> i64 {
+    let mut t: i64 = 0;
+    for x in xs { t += x; }
+    t
+}
+
+fn bump_all(xs: &mut [i64]) {
+    let mut i: usize = 0;
+    while i < xs.len() {
+        xs[i] += 100;
+        i += 1;
+    }
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(3); v.push(1); v.push(4); v.push(1); v.push(5);
+    println(total(&v));
+    // The mutable borrow reaches the Vec's own storage.
+    bump_all(&mut v);
+    println(v[0], v[4]);
+    // A slice-taking stdlib function now accepts the Vec directly.
+    sort::i64(&mut v);
+    println(v[0], v[1], v[4]);
+    sort::by_i64(&mut v, |a, b| a > b);
+    println(v[0], v[4]);
+}
+`
+	want := "14\n103 105\n101 101 105\n105 101\n"
+	wantOutput(t, "vec_as_slice", src, want)
+}
+
+// TestSortComparatorIsATotalOrder is a regression test for a comparator that
+// broke qsort's contract: with a caller-provided `less`, the old comparator
+// returned only -1/+1, so no pair could ever compare equal and the result
+// depended on libc internals. The predicate is now asked both ways.
+func TestSortComparatorIsATotalOrder(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use sort;
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    let mut i: i64 = 0;
+    // Deliberately full of duplicates: duplicates are exactly the case a
+    // comparator that never reports equality gets wrong.
+    while i < 4000 {
+        v.push(i % 7);
+        i += 1;
+    }
+    sort::by_i64(&mut v, |a, b| a < b);
+    let mut ok = true;
+    let mut k: usize = 1;
+    while k < v.len() {
+        if v[k - 1] > v[k] { ok = false; }
+        k += 1;
+    }
+    println(ok, v[0], v[3999]);
+}
+`
+	wantOutput(t, "sort_total_order", src, "true 0 6\n")
+}

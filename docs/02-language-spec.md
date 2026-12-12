@@ -536,7 +536,7 @@ Rules:
 | Heap types | `String`, `Vec<T>`, `HashMap<K, V>` | `Box<T>`, user-defined collections |
 | Enum payloads | owning payloads work: a match through a borrow binds in place (`ref`), and by-value matching moves the payload with generated drop glue | user-defined `Drop`, drop flags |
 | Borrows | `&`/`&mut self` param passing; no lifetime tracking | full NLL borrow checker, lifetimes |
-| Slices | `[T]` / `&[T]` / `&mut [T]` as a `(ptr, len)` value; `a[lo..hi]`, `len`, indexing, and `for x in slice`; `&[T; N]` unsizes to `&[T]` | explicit lifetimes; unsizing from `Vec<T>`/`String` without a method call |
+| Slices | `[T]` / `&[T]` / `&mut [T]` as a `(ptr, len)` value; `a[lo..hi]`, `len`, indexing, and `for x in slice`; `&[T; N]` and `&Vec<T>` both unsize to `&[T]` | explicit lifetimes; unsizing from `String` without a method call |
 | Borrowed iteration | `for s in &v` / `for s in &arr` binds `&T` to each live element, so an owning element type is visited without a copy or move; mutable (`&mut`) iteration is rejected with `E0900` | a borrow-checked iterator protocol; `for s in &mut v` |
 
 ## 2.7 Error handling

@@ -425,14 +425,32 @@ func (g *gen) closureRuntime() {
 	g.w.line("")
 	g.w.line("// The last owner releases its reference, drops the captures, and frees")
 	g.w.line("// the record. Static records and empty slots need no work.")
+	// GCC folds a statically known `rc = -1` argument and then reports the
+	// `free` below — unreachable — as freeing a non-heap object. The guard is
+	// real; silence the false positive for this function only.
+	g.w.line("#if defined(__GNUC__) && !defined(__clang__)")
+	g.w.line("#pragma GCC diagnostic push")
+	g.w.line("#pragma GCC diagnostic ignored \"-Wfree-nonheap-object\"")
+	g.w.line("#endif")
 	g.w.line("static void zx_clo_release(void *clo) {")
 	g.w.line("    zx_Closure *c = (zx_Closure *)clo;")
-	g.w.line("    if (c == NULL || c->rc <= 0) return;")
+	g.w.line("    if (c == NULL) return;")
+	g.w.line("    /* A static record (rc = -1) belongs to the program image, not the")
+	g.w.line("       heap, and must never be freed. The guard reads the count through a")
+	g.w.line("       volatile so GCC cannot fold a statically known argument to a constant")
+	g.w.line("       rc, drop this branch, and then warn \"-Wfree-nonheap-object: free")
+	g.w.line("       called on unallocated object\" — a false positive that used to reach")
+	g.w.line("       every build passing a plain function value to a callback API. */")
+	g.w.line("    if (c->rc < 0) return;")
+	g.w.line("    if (*(volatile long *)&c->rc == 0) return;")
 	g.w.line("    if (ZX_CLO_SUB(&c->rc, 1) == 0) {")
 	g.w.line("        if (c->drop != NULL) c->drop(c);")
 	g.w.line("        free(c);")
 	g.w.line("    }")
 	g.w.line("}")
+	g.w.line("#if defined(__GNUC__) && !defined(__clang__)")
+	g.w.line("#pragma GCC diagnostic pop")
+	g.w.line("#endif")
 	g.w.line("")
 	g.w.line("static void *zx_clo_alloc(void *fn, void (*drop)(void *), size_t size) {")
 	g.w.line("    zx_Closure *c = (zx_Closure *)calloc(1, size);")
@@ -5081,6 +5099,12 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 				if types.Equal(want.Elem.Elem, got.Elem.Elem) && (!want.Mut || got.Mut) {
 					return g.unsize(e, got.Elem)
 				}
+			case types.VecKind:
+				// `&Vec<T>` is a `&[T]`: build the slice header from the Vec's
+				// `(ptr, len)`, which is the same pair a slice carries.
+				if types.Equal(want.Elem.Elem, got.Elem.Elem) && (!want.Mut || got.Mut) {
+					return g.vecAsSlice(e, want.Elem)
+				}
 			}
 		}
 		if got != nil && got.Kind == types.Slice && types.Equal(want.Elem, got) {
@@ -5091,6 +5115,29 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 		return g.value(e)
 	}
 	return g.consume(e)
+}
+
+// vecAsSlice lowers a borrow of a `Vec<T>` (`&v` / `&mut v`) to the `&[T]`
+// slice header over its storage. Both layouts start `(T *ptr, size_t len, ...)`,
+// so the elements need no copy and no real work happens at run time.
+func (g *gen) vecAsSlice(e ast.Expr, sliceT *types.Type) string {
+	name := sliceTypeName(sliceT)
+	vec := g.value(e)
+	if ast.IsPlace(unwrapAmp(e)) {
+		// A plain `&place` borrow: read the live header directly.
+		return "((" + name + "){ .ptr = (" + vec + ")->ptr, .len = (" + vec + ")->len })"
+	}
+	v := g.tmpName()
+	return "({ " + ctype(types.PtrTo(&types.Type{Kind: types.VecKind, Elem: sliceT.Elem})) + " " + v + " = " + vec +
+		"; (" + name + "){ .ptr = " + v + "->ptr, .len = " + v + "->len }; })"
+}
+
+// unwrapAmp returns x for `&x`, and e unchanged otherwise.
+func unwrapAmp(e ast.Expr) ast.Expr {
+	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp {
+		return u.X
+	}
+	return e
 }
 
 // unsize lowers a borrow of a fixed array (`&a`, `&mut a`) to the slice struct

@@ -5780,6 +5780,14 @@ func (c *checker) assignable(dst, src *types.Type) bool {
 		src.Kind == types.Slice && types.Equal(dst.Elem, src) {
 		return !dst.Mut
 	}
+	// `&Vec<T>` is a `&[T]`: a `Vec` is a `(ptr, len, cap)` header, so borrowing
+	// it is the same view a slice is. Without this, no slice-taking stdlib
+	// function (`sort::i64`, `text::join`) could be handed a `Vec` at all.
+	if dst.Kind == types.Ref && dst.Elem != nil && dst.Elem.Kind == types.Slice &&
+		src.Kind == types.Ref && src.Elem != nil && src.Elem.Kind == types.VecKind &&
+		types.Equal(dst.Elem.Elem, src.Elem.Elem) {
+		return !dst.Mut || src.Mut
+	}
 	return false
 }
 
