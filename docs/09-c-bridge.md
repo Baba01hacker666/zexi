@@ -34,7 +34,19 @@ $ zexic bindgen /usr/include/math.h -o math_bindings.zx
 (`...`, emitted as a trailing `...` parameter) — and lists anything
 it cannot map (function pointers, by-value structs)
 as comments at the top of the output, so you can finish those by hand.
+A function that a header declares more than once (glibc guards a declaration
+per feature macro, so `reallocarray` appears under both `__USE_MISC` and
+`__USE_GNU`) is translated once.
 Use the result like any library file: `use "math_bindings.zx";`.
+
+**A whole system header is not a binding.** `bindgen /usr/include/stdlib.h`
+succeeds, but the generated file re-declares names the generated C already
+gets from glibc, with the same `char *` / pointer signatures spelled
+differently (`char *` maps to `*mut u8`, i.e. `uint8_t *`), and the C compiler
+then rejects the duplicate with *conflicting types*. Point `bindgen` at the
+header of the library you are bridging, and bridge one library at a time; for
+libc, declare the handful of functions you call by hand, as `examples/cbridge.zx`
+does.
 
 ## 2. Marshalling
 
