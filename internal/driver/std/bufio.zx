@@ -120,6 +120,10 @@ static int zxbr_fill(zxbr_t *r) {
 int64_t zxbr_line(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
     zxbr_t *r = (zxbr_t *)(uintptr_t)h;
     if (!r || !out || cap <= 0) return -2;
+    /* `out` is a fixed 8192-byte array whatever the caller asks for; a larger
+     * cap used to be honoured and wrote past the end (a stack-buffer-overflow
+     * ASAN catches immediately). */
+    if (cap > ZXBR_CAP) cap = ZXBR_CAP;
     size_t n = 0;
     for (;;) {
         if (r->pos >= r->end) {
@@ -128,7 +132,9 @@ int64_t zxbr_line(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
         }
         char *nl = (char *)memchr(r->buf + r->pos, '\n', r->end - r->pos);
         size_t take = nl ? (size_t)(nl - (r->buf + r->pos)) : r->end - r->pos;
-        if (take > (size_t)cap) take = (size_t)cap;
+        /* Clamp against what is left of `cap` at offset `n`, not against `cap`
+         * itself: the copy lands at `out + n`. */
+        if (take > (size_t)cap - n) take = (size_t)cap - n;
         memcpy(ZXBR_BYTES(out) + n, r->buf + r->pos, take);
         r->pos += take;
         n += take;
@@ -145,6 +151,7 @@ int64_t zxbr_line(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
 int64_t zxbr_read(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
     zxbr_t *r = (zxbr_t *)(uintptr_t)h;
     if (!r || !out || cap <= 0) return -2;
+    if (cap > ZXBR_CAP) cap = ZXBR_CAP; /* `out` is exactly ZXBR_CAP bytes */
     size_t n = 0;
     if (r->pos < r->end) {
         size_t avail = r->end - r->pos;

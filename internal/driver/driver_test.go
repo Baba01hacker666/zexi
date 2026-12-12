@@ -3178,6 +3178,65 @@ fn main() -> i32 {
 	}
 }
 
+// TestStdBufioClampsCap pins that the caller's `cap` cannot exceed the
+// 8192-byte array the C signature promises. `read_bytes(&mut buf, 9000)` used
+// to copy 9000 bytes into 8192 (a stack-buffer-overflow ASAN reports as
+// WRITE of size 9000), because the C side trusted cap instead of clamping it to
+// the array it was handed. The reader must instead read what fits and keep
+// going, so a long line still finishes and the next line is intact.
+func TestStdBufioClampsCap(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	data := filepath.Join(dir, "long.txt")
+	// A 20000-byte line, then a short one.
+	body := strings.Repeat("x", 20000) + "\ntail\n"
+	if err := os.WriteFile(data, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "main.zx")
+	src := `use bufio;
+use sys;
+
+fn main() -> i32 {
+    let big: i64 = 9000;
+    let f = sys::open_read(arg_at(1).as_str());
+    match f {
+        Ok(fd) => {
+            let r = Reader::from_fd(fd);
+            let mut b: [u8; 8192] = [0; 8192];
+            println(r.read_bytes(&mut b, big as i32));
+            r.close();
+            sys::close_fd(fd);
+        },
+        Err(_) => println("open failed"),
+    }
+    0
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, out, testOptions(), em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build bufio clamp program")
+	}
+	raw, err := exec.Command(out, data).Output()
+	if err != nil {
+		t.Fatalf("running bufio clamp program: %v", err)
+	}
+	if got, want := string(raw), "8192\n"; got != want {
+		t.Fatalf("cap was not clamped to the 8192-byte array\n got: %q\nwant: %q", got, want)
+	}
+}
+
 // TestStdProcessCapture checks the C fork/exec wrapper: exit status, captured
 // stdout and stderr, and arguments with spaces.
 func TestStdProcessCapture(t *testing.T) {
