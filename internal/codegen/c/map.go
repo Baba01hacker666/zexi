@@ -537,32 +537,47 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 		return "0 /* unresolved HashMap method */"
 	}
 	mn := mapTypeName(t)
+	rt := g.info.TypeOf(x)
 	recv := g.vecReceiverValue(x.Recv)
 	borrowed := vecBorrowedReceiver(g.info.TypeOf(x.Recv))
 	var prologue, epilogue string
 	if !ast.IsPlace(x.Recv) && !borrowed {
-		tm := g.tmpName()
-		prologue = ctype(t) + " " + tm + " = " + recv + "; "
-		recv = tm
-		epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		if tm, ok := g.hoistRecv(x.Recv); ok {
+			recv = tm
+		} else {
+			tm := g.tmpName()
+			prologue = ctype(t) + " " + tm + " = " + recv + "; "
+			recv = tm
+			epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		}
 	}
 	switch x.Name {
 	case "len":
-		return "({ " + prologue + "(" + recv + ").len;" + epilogue + " })"
+		return g.tempRecv(prologue, "", "("+recv+").len", epilogue, rt)
 	case "is_empty":
-		return "({ " + prologue + "((" + recv + ").len == 0);" + epilogue + " })"
+		return g.tempRecv(prologue, "", "(("+recv+").len == 0)", epilogue, rt)
 	case "clear":
-		return "({ " + prologue + "zx_hashmap_clear_" + mn + "(&" + recv + ");" + epilogue + " })"
+		return g.tempRecv(prologue, "", "zx_hashmap_clear_"+mn+"(&"+recv+")", epilogue, rt)
 	case "insert":
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
-		expr := "({ " + prologue + ctype(rt) + " " + res + "; " + ctype(t.Val) + " zx__old;" +
+		// `m.insert(st.name.clone(), st)` moves out of the same struct it reads,
+		// so the two arguments are pinned to temporaries in source order.
+		keyArg, valArg := g.consume(x.Args[0]), g.consume(x.Args[1])
+		sdecls, sps, sclears, _ := g.stabilizeArgs([]string{keyArg, valArg}, []*types.Type{t.Key, t.Val})
+		expr := "({ " + prologue
+		for _, d := range sdecls {
+			expr += d + " "
+		}
+		expr += ctype(rt) + " " + res + "; " + ctype(t.Val) + " zx__old;" +
 			" int zx__hit = zx_hashmap_insert_" + mn + "(&" + recv + ", " +
-			g.consume(x.Args[0]) + ", " + g.consume(x.Args[1]) + ", &zx__old);" + epilogue +
-			" " + optionExpr(rt, t.Val, "zx__hit", "zx__old") + "; })"
+			sps[0] + ", " + sps[1] + ", &zx__old);" + epilogue +
+			" " + res + " = ({" + optionExpr(rt, t.Val, "zx__hit", "zx__old") + "}); "
+		for _, d := range sclears {
+			expr += d + " "
+		}
+		expr += res + "; })"
 		return expr
 	case "get":
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
 		keyPre, keyExpr, keyPost := g.mapKeyArg(x.Args[0], t.Key)
 		expr := "({ " + prologue + keyPre + ctype(rt) + " " + res + "; " + ctype(t.Val) + " *zx__p;" +
@@ -574,7 +589,6 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 		// The runtime takes a borrowed `const char *`, so a `String` argument
 		// must be viewed as `str` here (temporary bound and freed), exactly as
 		// the builtin `get`/`insert` paths do through withArgs/mapKeyArg.
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
 		keyPre, keyExpr, keyPost := g.strKeyArg(x.Args[0])
 		return "({ " + prologue + keyPre + ctype(rt) + " " + res + "; " + ctype(t.Val) + " *zx__p;" +
@@ -582,7 +596,6 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 			keyExpr + ", &zx__p);" + keyPost + epilogue +
 			" " + optionExpr(rt, types.RefTo(t.Val, false), "zx__hit", "zx__p") + "; })"
 	case "remove":
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
 		keyPre, keyExpr, keyPost := g.mapKeyArg(x.Args[0], t.Key)
 		expr := "({ " + prologue + keyPre + ctype(rt) + " " + res + "; " + ctype(t.Val) + " zx__old;" +
@@ -600,12 +613,12 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 		if x.Name == "values_vec" {
 			suffix = "values"
 		}
-		return "({ " + prologue + "zx_hashmap_" + suffix + "_" + mn + "(&" + recv + ");" + epilogue + " })"
+		return g.tempRecv(prologue, "", "zx_hashmap_"+suffix+"_"+mn+"(&"+recv+")", epilogue, rt)
 	case "contains_str":
 		res := g.tmpName()
 		keyPre, keyExpr, keyPost := g.strKeyArg(x.Args[0])
-		return "({ " + prologue + keyPre + "bool " + res + " = (bool)zx_hashmap_contains_strkey_" + mn + "(&" + recv + ", " +
-			keyExpr + ");" + keyPost + epilogue + " " + res + "; })"
+		return g.tempRecv(prologue, keyPre+"bool "+res+" = (bool)zx_hashmap_contains_strkey_"+mn+"(&"+recv+", "+
+			keyExpr+");"+keyPost, res, epilogue, rt)
 	}
 	return "0 /* unhandled HashMap method */"
 }

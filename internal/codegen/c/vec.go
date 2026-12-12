@@ -378,6 +378,36 @@ func vecBorrowedReceiver(t *types.Type) bool {
 	return t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr)
 }
 
+// hoistRecv binds an owning receiver expression to a local in the enclosing
+// scope: the temporary then outlives any borrow the method hands back, and its
+// destructor runs at scope exit, after the call's value has been used. Inside a
+// value-position sub-writer (a match or if arm) the local could not outlive the
+// expression, so those contexts keep an expression-local temporary instead; the
+// flag is false there and the caller binds the drop inside the statement
+// expression.
+func (g *gen) hoistRecv(e ast.Expr) (string, bool) {
+	if g.subExpr != 0 || g.borrowOutlives != 0 {
+		return "", false
+	}
+	return g.materialize(e), true
+}
+
+// tempRecv assembles a statement expression whose value is `val`, evaluated
+// while a temporary receiver holding `epilogue`'s destructor is alive. Both
+// orderings matter: the drop has to run after `val` (otherwise the destroyed
+// receiver becomes the statement expression's value and a void call cannot be
+// one), and it must not run while `val` still borrows the receiver.
+func (g *gen) tempRecv(prologue, setup, val, epilogue string, rt *types.Type) string {
+	if epilogue == "" {
+		return "({ " + prologue + setup + val + "; })"
+	}
+	if rt == nil || rt.Kind == types.Unit || rt.Kind == types.Never {
+		return "({ " + prologue + setup + val + ";" + epilogue + " })"
+	}
+	r := g.tmpName()
+	return "({ " + prologue + setup + ctype(rt) + " " + r + " = " + val + "; " + epilogue + " " + r + "; })"
+}
+
 // vecMethodCall lowers a builtin method call on a `Vec<T>`. A call on a
 // temporary receiver borrows it for the duration and drops it afterwards.
 func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
@@ -386,13 +416,18 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 		return "0 /* unresolved Vec method */"
 	}
 	vn := vecTypeName(t)
+	rt := g.info.TypeOf(x)
 	recv := g.vecReceiverValue(x.Recv)
 	var prologue, epilogue string
 	if !ast.IsPlace(x.Recv) && !vecBorrowedReceiver(g.info.TypeOf(x.Recv)) {
-		tm := g.tmpName()
-		prologue = ctype(t) + " " + tm + " = " + recv + "; "
-		recv = tm
-		epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		if tm, ok := g.hoistRecv(x.Recv); ok {
+			recv = tm
+		} else {
+			tm := g.tmpName()
+			prologue = ctype(t) + " " + tm + " = " + recv + "; "
+			recv = tm
+			epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
+		}
 	}
 	// expr is the call's value; a void method uses "(void)0".
 	var expr string
@@ -443,35 +478,34 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	case "pop":
 		// `pop` yields `Option<T>`, so the empty case builds `None` instead of
 		// faulting. The runtime helper's own empty check stays as a backstop.
-		return "({ " + prologue + popOption(recv, vn, g.info.TypeOf(x), t.Elem) + epilogue + " })"
+		return g.tempRecv(prologue, "", popOption(recv, vn, rt, t.Elem), epilogue, rt)
 	case "get", "first", "last":
 		idx := ""
 		if x.Name == "get" {
 			idx = "(size_t)(" + g.value(x.Args[0]) + ")"
 		}
-		return "({ " + prologue + lookupOption(recv, idx, g.info.TypeOf(x), t.Elem, x.Name == "last") + epilogue + " })"
+		return g.tempRecv(prologue, "", lookupOption(recv, idx, rt, t.Elem, x.Name == "last"), epilogue, rt)
 	case "each", "count", "any", "all", "fold":
-		return g.vecClosureLoop(x, recv, t)
+		return g.vecClosureLoop(x, recv, t, prologue, epilogue)
 
 	case "remove", "swap_remove":
-		rt := g.info.TypeOf(x)
 		res := g.tmpName()
 		fn := "zx_vec_remove_"
 		if x.Name == "swap_remove" {
 			fn = "zx_vec_swap_remove_"
 		}
 		call := fn + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
-		return "({ " + prologue + ctype(rt) + " " + res + " = " + call + ";" + epilogue + " " + res + "; })"
+		return g.tempRecv(prologue, ctype(rt)+" "+res+" = "+call+"; ", res, epilogue, rt)
 	default:
 		return "0 /* unhandled Vec method */"
 	}
-	return "({ " + prologue + expr + ";" + epilogue + " })"
+	return g.tempRecv(prologue, "", expr, epilogue, rt)
 }
 
 // vecClosureLoop lowers the closure-taking Vec methods (`each`, `count`, `any`,
 // `all`) to an inline loop over the buffer. The element is copied per
 // iteration, which is why sema requires `Copy` elements.
-func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) string {
+func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type, prologue, epilogue string) string {
 	elem := t.Elem
 	argIdx := 0
 	if x.Name == "fold" {
@@ -521,6 +555,7 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 		body = acc + " = " + g.callClosure(f, fnTy, []string{acc, elemArg}) + ";"
 	}
 	out := "({ "
+	out += prologue
 	out += ctype(t) + " " + vec + " = " + recv + "; "
 	// Bind the closure once into a temporary that owns its reference: `coerce`
 	// retains a borrowed `fn` value, and an rvalue closure already owns one.
@@ -537,6 +572,7 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type) 
 	if tail != "" {
 		out += tail + "; "
 	}
+	out += epilogue
 	out += "})"
 	return out
 }
@@ -722,7 +758,9 @@ func (g *gen) valueEq(t *types.Type, ea, eb string) string {
 		}
 		parts := make([]string, 0, len(t.St.Fields))
 		for _, f := range t.St.Fields {
-			parts = append(parts, g.valueEq(f.Ty, "("+ea+")."+f.Name, "("+eb+")."+f.Name))
+			// fieldName, not f.Name: a field such as `is_dir` is emitted as
+			// `is_5fdir` (the underscore is escaped so C names stay unique).
+			parts = append(parts, g.valueEq(f.Ty, "("+ea+")."+fieldName(f.Name), "("+eb+")."+fieldName(f.Name)))
 		}
 		return "(" + strings.Join(parts, " && ") + ")"
 	case types.Array:
