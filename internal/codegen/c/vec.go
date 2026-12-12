@@ -274,6 +274,43 @@ func (g *gen) emitVecRuntime(name string, t *types.Type) {
 	g.w.line("}")
 	g.w.line("")
 
+		// Element equality, emitted once per Vec element type, field-wise: a
+		// struct may hold a String, whose pointer is not its value, so a byte
+		// comparison would report two equal elements as different.
+		g.w.line("%sint zx_vec_elem_eq_%s(const void *pa, const void *pb) {", lp, name)
+		g.w.line("    const %s *a = (const %s *)pa;", et, et)
+		g.w.line("    const %s *b = (const %s *)pb;", et, et)
+		g.w.line("    return %s;", g.valueEq(t.Elem, "(*a)", "(*b)"))
+		g.w.line("}")
+		g.w.line("")
+
+		g.w.line("%svoid zx_vec_reverse_%s(%s *v) {", lp, name, name)
+		g.w.line("    if (v->len < 2) return;")
+		g.w.line("    size_t i = 0, j = v->len - 1;")
+		g.w.line("    while (i < j) { %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t; i++; j--; }", et)
+		g.w.line("}")
+		g.w.line("")
+
+		g.w.line("%sint64_t zx_vec_index_of_%s(const %s *v, %s needle) {", lp, name, name, et)
+		g.w.line("    for (size_t i = 0; i < v->len; i++) {")
+		g.w.line("        if (zx_vec_elem_eq_%s(&v->ptr[i], &needle)) return (int64_t)i;", name)
+		g.w.line("    }")
+		g.w.line("    return -1;")
+		g.w.line("}")
+		g.w.line("")
+		if t.Elem.Kind == types.StringKind {
+			// A borrowed needle: compare in place, no String allocated.
+			g.w.line("%sint64_t zx_vec_index_of_str_%s(const %s *v, const char *needle) {", lp, name, name)
+			g.w.line("    size_t n = strlen(needle);")
+			g.w.line("    for (size_t i = 0; i < v->len; i++) {")
+			g.w.line("        const zx_String *k = &v->ptr[i];")
+			g.w.line("        if (k->len == n && memcmp(k->ptr, needle, n) == 0) return (int64_t)i;")
+			g.w.line("    }")
+			g.w.line("    return -1;")
+			g.w.line("}")
+			g.w.line("")
+		}
+
 		g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j) {", lp, name, name)
 		g.w.line(`    if (i >= v->len || j >= v->len) zx_panicf("swap index out of bounds");`)
 		g.w.line("    if (i == j) return;")
@@ -375,6 +412,25 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	case "swap":
 		expr = "zx_vec_swap_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "), (size_t)(" +
 			g.value(x.Args[1]) + "))"
+	case "reverse":
+		expr = "zx_vec_reverse_" + vn + "(&" + recv + ")"
+	case "index_of", "contains":
+		// A `str` argument (only reachable for a `Vec<String>`) goes to the
+		// borrowed-needle variant, so no key is allocated to ask a question.
+		var call string
+		if at := g.info.TypeOf(x.Args[0]); at != nil && at.Kind == types.Str && t.Elem.Kind == types.StringKind {
+			pre, arg, post := g.strKeyArg(x.Args[0])
+			res := g.tmpName()
+			call = "({ " + pre + "int64_t " + res + " = zx_vec_index_of_str_" + vn + "(&" + recv + ", " + arg + ");" +
+				post + " " + res + "; })"
+		} else {
+			call = "zx_vec_index_of_" + vn + "(&" + recv + ", " + g.value(x.Args[0]) + ")"
+		}
+		if x.Name == "contains" {
+			expr = "(" + call + " >= 0)"
+		} else {
+			expr = call
+		}
 	case "push":
 		// A non-`Copy` element moves into the buffer, leaving the caller's
 		// copy empty so the buffer is not freed twice.
@@ -640,4 +696,42 @@ func (g *gen) vecLenValue(x *ast.CallExpr) string {
 	tm := g.tmpName()
 	return "({ " + ctype(t) + " " + tm + " = " + g.value(x.Args[0]) +
 		"; size_t zx_n = " + tm + ".len; zx_drop_" + typeMangle(t) + "(&" + tm + "); zx_n; })"
+}
+
+// valueEq returns a C expression that is true when the values `ea` and `eb` of
+// type t are equal. A String compares by content and a struct field-wise; every
+// other type is a flat `Copy` value whose C representation compares exactly, so
+// `==` (or memcmp for an array) is the right answer.
+func (g *gen) valueEq(t *types.Type, ea, eb string) string {
+	if t == nil {
+		return "0"
+	}
+	switch t.Kind {
+	case types.StringKind:
+		return "(" + ea + ".len == " + eb + ".len && (" + ea + ".len == 0 || memcmp(" +
+			ea + ".ptr, " + eb + ".ptr, " + ea + ".len) == 0))"
+	case types.Str:
+		return "(strcmp(" + ea + ", " + eb + ") == 0)"
+	case types.EnumKind:
+		// Only reached for a payload-less enum (sema rejects the rest): such a
+		// value is exactly its tag.
+		return "(" + ea + ".tag == " + eb + ".tag)"
+	case types.StructKind:
+		if t.St == nil || len(t.St.Fields) == 0 {
+			return "1"
+		}
+		parts := make([]string, 0, len(t.St.Fields))
+		for _, f := range t.St.Fields {
+			parts = append(parts, g.valueEq(f.Ty, "("+ea+")."+f.Name, "("+eb+")."+f.Name))
+		}
+		return "(" + strings.Join(parts, " && ") + ")"
+	case types.Array:
+		return "(memcmp(&(" + ea + "), &(" + eb + "), sizeof(" + ctype(t) + ")) == 0)"
+	case types.VecKind, types.MapKind, types.Ptr, types.Ref, types.Fn, types.Tuple, types.Slice:
+		// No value comparison exists for these, so `==` would not even compile.
+		// sema rejects `index_of`/`contains` on such an element type, so this
+		// body is only here to keep the (unused) helper well-formed.
+		return "(memcmp(pa, pb, sizeof(" + ctype(t) + ")) == 0)"
+	}
+	return "(" + ea + " == " + eb + ")"
 }

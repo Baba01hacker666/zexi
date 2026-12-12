@@ -62,6 +62,11 @@ var vecMethods = map[string]vecMethodSig{
 	// `swap(i, j)` exchanges two elements in place without moving either out,
 	// so it needs no `Drop` handling and works for every element type.
 	"swap": {params: []*types.Type{types.UsizeT, types.UsizeT}, ret: types.UnitT, mut: true},
+	// `reverse` is an in-place swap loop; `index_of`/`contains` need element
+	// equality, which the backend emits per element type.
+	"reverse":  {ret: types.UnitT, mut: true},
+	"index_of": {params: []*types.Type{nil}, elem: []bool{false}, ret: types.I64T},
+	"contains": {params: []*types.Type{nil}, elem: []bool{false}, ret: types.BoolT},
 	// Closure-taking helpers. The closure's parameter type is the element
 	// type, so `v.each(|x| ...)` needs no annotation on the closure.
 	"each":  {params: []*types.Type{nil}, closure: 1, ret: types.UnitT},
@@ -185,6 +190,16 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 		c.errAt(x, "E0277", "`Vec<%s>` cannot be cloned because `%s` is not `Copy`; build a new `Vec` and push each element", elem, elem)
 		return nil
 	}
+	// `index_of`/`contains` compare elements by value. Owning elements and
+	// structs with owning fields have no value comparison (the backend would
+	// fall back to comparing pointers, which answers -1 for an equal element),
+	// so reject them the way `clone` does instead of returning a wrong answer.
+	if (x.Name == "index_of" || x.Name == "contains") && !elemComparable(elem) {
+		c.errAt(x, "E0277",
+			"`Vec::%s` needs elements compared by value, but `%s` does not; search with a closure and `position`, or compare a field",
+			x.Name, elem)
+		return nil
+	}
 	// A closure may take the element by value (a copy, sound only when the
 	// element owns nothing) or by reference (`|s: &String| ...`), which borrows
 	// the element in place and is what owning elements need. `fold` is the
@@ -217,7 +232,14 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 			}
 			want[i] = fn
 		case i < len(sig.elem) && sig.elem[i]:
-			want[i] = elem
+			// A `Vec<String>` search accepts a borrowed `str` needle, like
+			// `HashMap::contains_str`: no key has to be allocated to ask a
+			// question. Anything else must be the element type.
+			if lit, ok := x.Args[i].(*ast.LiteralExpr); ok && lit.Kind == token.KindString && elem.Kind == types.StringKind {
+				want[i] = types.StrT
+			} else {
+				want[i] = elem
+			}
 		default:
 			want[i] = p
 		}
@@ -260,6 +282,36 @@ func (c *checker) vecClosureBorrows(x *ast.MethodCallExpr, sig vecMethodSig, ele
 // VecMethodMut reports whether the builtin `Vec` method takes `&mut self`.
 // Codegen uses it to decide whether the receiver is written through.
 func VecMethodMut(name string) bool { return vecMethods[name].mut }
+
+// elemComparable reports whether elements of type t can be compared by value.
+// A String compares by content (length + bytes); every `Copy` type compares
+// field-wise, which for a flat value is a byte comparison. A non-`Copy` struct
+// may hold an owning field (a String, a Vec) whose pointer is not the value, so
+// it is not comparable.
+func elemComparable(t *types.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case types.StringKind, types.Str:
+		return true
+	case types.EnumKind:
+		// A payload-less enum IS its tag, so equality is exact. A payload lives
+		// in a union whose bytes are not the value, so it has no comparison.
+		return t.En != nil && !t.En.HasPayload()
+	case types.StructKind:
+		if t.St == nil {
+			return false
+		}
+		for _, f := range t.St.Fields {
+			if !elemComparable(f.Ty) {
+				return false
+			}
+		}
+		return true
+	}
+	return t.IsCopy()
+}
 
 // IsVecMethod reports whether name is a builtin `Vec` method.
 func IsVecMethod(name string) bool {

@@ -245,6 +245,12 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		g.w.indent--
 		g.w.line("}")
 	}
+	// INVARIANT: every probe indexes with `& (m->cap - 1)`, which is only a
+	// modulo when cap is a power of two. It is: reserve starts from 4 and
+	// doubles, and insert only ever calls it with 4 or `cap * 2`. A caller that
+	// passed an arbitrary `want` (public reserve(n), say) would break the
+	// masking silently, so changing this needs a `size_t cap = 1; while (cap <
+	// want) cap <<= 1;` here first.
 	g.w.line("static void zx_hashmap_reserve_%s(%s *m, size_t want) {", mn, mn)
 	g.w.line("    if (want <= m->cap) return;")
 	g.w.line("    if (want > SIZE_MAX / sizeof(%s)) zx_panicf(\"capacity overflow\");", pn)

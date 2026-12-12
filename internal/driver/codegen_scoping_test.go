@@ -881,6 +881,80 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestVecSearchAndReverse pins `reverse`, `index_of` and `contains`, including
+// that elements compare by value rather than by pointer: the String elements
+// are equal by content and the struct holds a String field.
+func TestVecSearchAndReverse(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `struct Inner { tag: String, n: i64 }
+struct Outer { name: String, inner: Inner }
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(3); v.push(1); v.push(2);
+    println(v.index_of(1), v.index_of(9), v.contains(2), v.contains(7));
+    v.reverse();
+    println(v[0], v[1], v[2]);
+
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("a"));
+    s.push(String::from("b"));
+    println(s.index_of(String::from("b")), s.contains(String::from("z")));
+    s.reverse();
+    println(s[0], s[1]);
+
+    let probe = Outer { name: String::from("y"), inner: Inner { tag: String::from("u"), n: 8 } };
+    let mut o: Vec<Outer> = Vec::new();
+    o.push(Outer { name: String::from("x"), inner: Inner { tag: String::from("t"), n: 7 } });
+    o.push(Outer { name: String::from("y"), inner: Inner { tag: String::from("u"), n: 8 } });
+    println(o.index_of(probe), o.contains(probe));
+
+    // A Vec<String> search takes a borrowed str needle, so no key is
+    // allocated to ask the question. The elements are ["b", "a"] here.
+    println(s.contains("b"), s.index_of("a"), s.contains("zz"));
+
+    let mut e: Vec<i64> = Vec::new();
+    e.reverse();
+    println(e.len(), e.index_of(1), e.contains(1));
+}
+`
+	want := "1 -1 true false\n2 1 3\n1 false\nb a\n1 true\ntrue 1 false\n0 -1 false\n"
+	wantOutput(t, "vec_search", src, want)
+}
+
+// TestVecSearchRejectsOwningPayload pins that an element type with no value
+// comparison is a diagnostic, not a pointer comparison that answers -1.
+func TestVecSearchRejectsOwningPayload(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "own.zx")
+	src := `enum Op { Num(i64), Add }
+fn main() {
+    let mut v: Vec<Op> = Vec::new();
+    v.push(Op::Add);
+    println(v.contains(Op::Num(3)));
+}
+`
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(path, filepath.Join(dir, "own"), testOptions(), em); ok {
+		t.Fatal("build succeeded for a non-comparable element type")
+	}
+	var sb strings.Builder
+	em.Render(&sb, em.FirstFileID())
+	if got := sb.String(); !strings.Contains(got, "E0277") || !strings.Contains(got, "contains") {
+		t.Fatalf("unexpected diagnostic:\n%s", got)
+	}
+}
+
 // TestHashMapKeyWithNUL pins that a String key containing an embedded NUL is
 // distinct from its prefix. The runtime compares length + memcmp, so `"A\0B"`
 // and `"A"` are different keys — a strcmp-based comparison would conflate them.
