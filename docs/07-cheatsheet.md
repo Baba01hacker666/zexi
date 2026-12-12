@@ -456,8 +456,9 @@ nums.count(|n: &i64| n > 7);                // 0  — so is a borrow
 
 A borrow reads like the value it points at: a method call goes through it
 (`w.len()`), a comparison reads through it (`w == "b"`, `n > 7`), and `println`
-prints it. It is still a borrow — assigning to it is an error, and a `fold`
-accumulates by value, so its elements must be `Copy`.
+prints it. It is still a borrow — assigning to it is an error. A `fold`
+accumulates by value, but its element parameter can borrow (`|acc: String,
+x: &String| …`), so owning elements fold without being copied.
 
 `for x in v` copies each element, so iterating a `Vec<String>` that way is
 `E0507`. Prefix the vector with `&` to borrow each element instead (a fixed

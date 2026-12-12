@@ -153,12 +153,12 @@ var (
 	// already been reported, so later checks must stay quiet about it instead of
 	// reporting a cascade of consequential errors.
 	InvalidT = &Type{Kind: Invalid}
-	I32T   = &Type{Kind: I32}
-	I64T   = &Type{Kind: I64}
-	F64T   = &Type{Kind: F64}
-	U8T    = &Type{Kind: U8}
-	U32T   = &Type{Kind: U32}
-	UsizeT = &Type{Kind: Usize}
+	I32T     = &Type{Kind: I32}
+	I64T     = &Type{Kind: I64}
+	F64T     = &Type{Kind: F64}
+	U8T      = &Type{Kind: U8}
+	U32T     = &Type{Kind: U32}
+	UsizeT   = &Type{Kind: Usize}
 
 	// StringT is the builtin owning heap string. It is not `Copy`: it owns a
 	// heap buffer that is freed by its destructor.

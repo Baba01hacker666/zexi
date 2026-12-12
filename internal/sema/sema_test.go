@@ -2294,3 +2294,31 @@ func TestCompoundAssignmentAcceptsScalars(t *testing.T) {
 		t.Fatalf("legitimate compound assignments rejected: %v", codes)
 	}
 }
+
+// TestVecFoldElementMustBeBorrowed pins the remaining restriction: an owning
+// element can still be folded, but only through a borrowed element parameter.
+// Taking it by value would shallow-copy the String and double-free it.
+func TestVecFoldElementMustBeBorrowed(t *testing.T) {
+	t.Parallel()
+	byValue := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let s = v.fold(String::from(""), |acc: String, x: String| acc);
+    println(s);
+}`
+	if ok, codes := check(t, byValue); ok || !has(codes, "E0277") {
+		t.Fatalf("by-value owning fold: ok=%v codes=%v, want E0277", ok, codes)
+	}
+	byRef := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let s = v.fold(String::from(""), |acc: String, x: &String| {
+        acc.push_str(x.as_str());
+        acc
+    });
+    println(s);
+}`
+	if ok, codes := check(t, byRef); !ok {
+		t.Fatalf("borrowed owning fold rejected: %v", codes)
+	}
+}

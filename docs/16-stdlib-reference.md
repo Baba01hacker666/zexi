@@ -391,4 +391,5 @@ input, while `hex_decode_bytes`/`base64_decode_bytes` return
 | `v.reverse()` | reverse the elements in place (a swap loop, so it works for `String` elements too) |
 | `v.index_of(x) -> i64` | index of the first element equal to `x`, or `-1`; elements compare by value — `String` by content, a struct field by field. For `Vec<String>` a `str` needle is accepted and compared in place |
 | `v.contains(x) -> bool` | whether any element equals `x` (`index_of(x) >= 0`) |
+| `v.fold(init, \|acc, x\| …)` | fold the elements into an owned accumulator; the element parameter may borrow (`\|acc: String, x: &String\| …`), which is how owning elements are folded |
 | closures (`\|x\| …`) | see [§15](15-closures.md) |

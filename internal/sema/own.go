@@ -299,8 +299,22 @@ func (m *mover) use(e ast.Expr) {
 		// owning value then moves that value into the environment, so the
 		// enclosing function cannot use it afterwards. A `return` inside the
 		// closure ends the closure's path, not the enclosing one.
+		//
+		// The closure's parameters and locals live in their own scope. Check
+		// the body in a fresh frame and then restore the enclosing move state:
+		// otherwise moving a parameter (e.g. a `fold` accumulator returned from
+		// the body) would leave a same-named binding in a later closure or in
+		// the enclosing function looking moved. Captures are applied explicitly
+		// below, so those moves still escape into the enclosing function.
 		outerDiverged := m.diverged
+		outerState := m.snapshot()
+		m.enter()
+		for _, p := range x.Params {
+			m.declare(p.Name)
+		}
 		m.use(x.Body)
+		m.exit()
+		m.restore(outerState)
 		m.diverged = outerDiverged
 		if cl := m.c.info.Closures[x]; cl != nil {
 			for _, cap := range cl.Captures {

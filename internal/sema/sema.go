@@ -3031,9 +3031,6 @@ func (c *checker) checkGenericCall(x *ast.CallExpr, tmpl *Fn, explicit []ast.Typ
 			// pointees: the caller's `&rows` is `&Vec<R>`, which says what
 			// `&Vec<T>` needs to learn.
 			direct := tmpl.Params[i]
-			if direct.Kind != types.Ref && at != nil && at.Kind == types.Ref {
-				direct = direct
-			}
 			if direct.Kind == types.Ref && at != nil && at.Kind == types.Ref {
 				c.unify(direct.Elem, at.Elem, bindings)
 			} else {
@@ -3718,14 +3715,14 @@ func stringMethodNames() []string {
 }
 
 var stringMethods = map[string]stringMethodSig{
-	"len":         {params: nil, ret: types.UsizeT},
-	"is_empty":    {params: nil, ret: types.BoolT},
-	"as_str":      {params: nil, ret: types.StrT},
-	"clone":       {params: nil, ret: types.StringT},
-	"clear":       {params: nil, ret: types.UnitT, mut: true},
-	"push":        {params: []*types.Type{types.CharT}, ret: types.UnitT, mut: true},
-	"push_str":    {params: []*types.Type{types.StrT}, ret: types.UnitT, mut: true, variadic: true},
-	"push_byte":   {params: []*types.Type{types.U8T}, ret: types.UnitT, mut: true},
+	"len":       {params: nil, ret: types.UsizeT},
+	"is_empty":  {params: nil, ret: types.BoolT},
+	"as_str":    {params: nil, ret: types.StrT},
+	"clone":     {params: nil, ret: types.StringT},
+	"clear":     {params: nil, ret: types.UnitT, mut: true},
+	"push":      {params: []*types.Type{types.CharT}, ret: types.UnitT, mut: true},
+	"push_str":  {params: []*types.Type{types.StrT}, ret: types.UnitT, mut: true, variadic: true},
+	"push_byte": {params: []*types.Type{types.U8T}, ret: types.UnitT, mut: true},
 	// In-place numeric appends. `f"{n}"` allocates a whole String to add a
 	// single number; these write the digits straight into the receiver and
 	// reuse its buffer, which is what a log line or a serializer wants.

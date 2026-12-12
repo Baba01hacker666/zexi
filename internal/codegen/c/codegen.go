@@ -51,10 +51,10 @@ type BoundsStats struct {
 }
 
 type gen struct {
-	info       *sema.Info
-	w          *writer
-	opts       Options
-	tmp        int
+	info *sema.Info
+	w    *writer
+	opts Options
+	tmp  int
 	// argPre/argPost hold the declarations and destructors owed by the call
 	// arguments currently being built. `cstr(<computed String>)` binds a
 	// temporary: its declaration has to sit before the call (so the pointer

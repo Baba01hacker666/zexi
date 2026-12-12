@@ -1247,3 +1247,47 @@ fn main() -> i32 {
 `
 	wantOutput(t, "csv_report", src, "done.... 3 1 19\n")
 }
+
+// TestVecFoldOwning pins `Vec::fold` with owning elements. The closure's
+// element parameter borrows the live slot (nothing is copied out of the Vec),
+// while the accumulator is moved into the closure and back out each iteration
+// so the value it replaces is dropped. Two folds with the same parameter name
+// also catch closure-local moves leaking into the enclosing move state.
+func TestVecFoldOwning(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    v.push(String::from("bc"));
+    v.push(String::from("def"));
+
+    // Reuse the accumulator in place; the elements stay in the vector.
+    let joined = v.fold(String::from(""), |acc: String, x: &String| {
+        acc.push_str(x.as_str());
+        acc
+    });
+    println(joined);
+    println(v[0], v[1], v[2]);
+
+    // Replace the accumulator with a fresh value, then return the old one on
+    // the next iteration: both paths must drop exactly what they replace.
+    let longest = v.fold(String::from(""), |acc: String, x: &String| {
+        if x.len() > acc.len() { x.clone() } else { acc }
+    });
+    println(longest);
+
+    let e: Vec<String> = Vec::new();
+    let empty = e.fold(String::from("z"), |acc: String, x: &String| acc);
+    println(empty);
+
+    let mut nums: Vec<i64> = Vec::new();
+    nums.push(3); nums.push(9);
+    println(nums.fold(0, |acc, x| acc + x));
+}
+`
+	want := "abcdef\na bc def\ndef\nz\n12\n"
+	wantOutput(t, "vec_fold_owning", src, want)
+}

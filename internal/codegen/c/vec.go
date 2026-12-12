@@ -274,49 +274,49 @@ func (g *gen) emitVecRuntime(name string, t *types.Type) {
 	g.w.line("}")
 	g.w.line("")
 
-		// Element equality, emitted once per Vec element type, field-wise: a
-		// struct may hold a String, whose pointer is not its value, so a byte
-		// comparison would report two equal elements as different.
-		g.w.line("%sint zx_vec_elem_eq_%s(const void *pa, const void *pb) {", lp, name)
-		g.w.line("    const %s *a = (const %s *)pa;", et, et)
-		g.w.line("    const %s *b = (const %s *)pb;", et, et)
-		g.w.line("    return %s;", g.valueEq(t.Elem, "(*a)", "(*b)"))
-		g.w.line("}")
-		g.w.line("")
+	// Element equality, emitted once per Vec element type, field-wise: a
+	// struct may hold a String, whose pointer is not its value, so a byte
+	// comparison would report two equal elements as different.
+	g.w.line("%sint zx_vec_elem_eq_%s(const void *pa, const void *pb) {", lp, name)
+	g.w.line("    const %s *a = (const %s *)pa;", et, et)
+	g.w.line("    const %s *b = (const %s *)pb;", et, et)
+	g.w.line("    return %s;", g.valueEq(t.Elem, "(*a)", "(*b)"))
+	g.w.line("}")
+	g.w.line("")
 
-		g.w.line("%svoid zx_vec_reverse_%s(%s *v) {", lp, name, name)
-		g.w.line("    if (v->len < 2) return;")
-		g.w.line("    size_t i = 0, j = v->len - 1;")
-		g.w.line("    while (i < j) { %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t; i++; j--; }", et)
-		g.w.line("}")
-		g.w.line("")
+	g.w.line("%svoid zx_vec_reverse_%s(%s *v) {", lp, name, name)
+	g.w.line("    if (v->len < 2) return;")
+	g.w.line("    size_t i = 0, j = v->len - 1;")
+	g.w.line("    while (i < j) { %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t; i++; j--; }", et)
+	g.w.line("}")
+	g.w.line("")
 
-		g.w.line("%sint64_t zx_vec_index_of_%s(const %s *v, %s needle) {", lp, name, name, et)
+	g.w.line("%sint64_t zx_vec_index_of_%s(const %s *v, %s needle) {", lp, name, name, et)
+	g.w.line("    for (size_t i = 0; i < v->len; i++) {")
+	g.w.line("        if (zx_vec_elem_eq_%s(&v->ptr[i], &needle)) return (int64_t)i;", name)
+	g.w.line("    }")
+	g.w.line("    return -1;")
+	g.w.line("}")
+	g.w.line("")
+	if t.Elem.Kind == types.StringKind {
+		// A borrowed needle: compare in place, no String allocated.
+		g.w.line("%sint64_t zx_vec_index_of_str_%s(const %s *v, const char *needle) {", lp, name, name)
+		g.w.line("    size_t n = strlen(needle);")
 		g.w.line("    for (size_t i = 0; i < v->len; i++) {")
-		g.w.line("        if (zx_vec_elem_eq_%s(&v->ptr[i], &needle)) return (int64_t)i;", name)
+		g.w.line("        const zx_String *k = &v->ptr[i];")
+		g.w.line("        if (k->len == n && memcmp(k->ptr, needle, n) == 0) return (int64_t)i;")
 		g.w.line("    }")
 		g.w.line("    return -1;")
 		g.w.line("}")
 		g.w.line("")
-		if t.Elem.Kind == types.StringKind {
-			// A borrowed needle: compare in place, no String allocated.
-			g.w.line("%sint64_t zx_vec_index_of_str_%s(const %s *v, const char *needle) {", lp, name, name)
-			g.w.line("    size_t n = strlen(needle);")
-			g.w.line("    for (size_t i = 0; i < v->len; i++) {")
-			g.w.line("        const zx_String *k = &v->ptr[i];")
-			g.w.line("        if (k->len == n && memcmp(k->ptr, needle, n) == 0) return (int64_t)i;")
-			g.w.line("    }")
-			g.w.line("    return -1;")
-			g.w.line("}")
-			g.w.line("")
-		}
+	}
 
-		g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j) {", lp, name, name)
-		g.w.line(`    if (i >= v->len || j >= v->len) zx_panicf("swap index out of bounds");`)
-		g.w.line("    if (i == j) return;")
-		g.w.line("    %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t;", et)
-		g.w.line("}")
-		g.w.line("")
+	g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j) {", lp, name, name)
+	g.w.line(`    if (i >= v->len || j >= v->len) zx_panicf("swap index out of bounds");`)
+	g.w.line("    if (i == j) return;")
+	g.w.line("    %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t;", et)
+	g.w.line("}")
+	g.w.line("")
 
 	g.w.line("%svoid zx_vec_truncate_%s(%s *v, size_t n) {", lp, name, name)
 	g.w.line("    if (n >= v->len) return;")
@@ -520,8 +520,13 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type, 
 	el := g.tmpName()
 	vec := g.tmpName()
 	// A closure that declares `&T` borrows the element in place; anything else
-	// receives a copy (which sema only allows for `Copy` elements).
-	byRef := len(fnTy.Params) > 0 && fnTy.Params[0].Kind == types.Ref
+	// receives a copy (which sema only allows for `Copy` elements). `fold`'s
+	// first parameter is the accumulator, so its element is the second one.
+	eIdx := 0
+	if x.Name == "fold" {
+		eIdx = 1
+	}
+	byRef := len(fnTy.Params) > eIdx && fnTy.Params[eIdx].Kind == types.Ref
 	elemArg := el
 	if byRef {
 		elemArg = "(&(" + vec + ").ptr[" + ctr + "])"
@@ -552,7 +557,14 @@ func (g *gen) vecClosureLoop(x *ast.MethodCallExpr, recv string, t *types.Type, 
 	case "all":
 		body = "if (!(" + call + ")) { zx_ok = false; break; }"
 	case "fold":
-		body = acc + " = " + g.callClosure(f, fnTy, []string{acc, elemArg}) + ";"
+		// The accumulator is owned: move it into the closure so the closure's
+		// drop frame releases the value it replaces (or consumes it again when
+		// the body returns the accumulator). A plain copy would double-free.
+		accIn := acc
+		if elem.NeedsDrop() {
+			accIn = "zx_move_" + typeMangle(elem) + "(&" + acc + ")"
+		}
+		body = acc + " = " + g.callClosure(f, fnTy, []string{accIn, elemArg}) + ";"
 	}
 	out := "({ "
 	out += prologue

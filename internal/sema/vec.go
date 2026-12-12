@@ -41,21 +41,21 @@ type vecMethodSig struct {
 }
 
 var vecMethods = map[string]vecMethodSig{
-	"len":         {ret: types.UsizeT},
-	"is_empty":    {ret: types.BoolT},
-	"capacity":    {ret: types.UsizeT},
-	"clone":       {retElem: false, ret: nil}, // filled in per instantiation
-	"push":        {params: []*types.Type{nil}, elem: []bool{true}, ret: types.UnitT, mut: true},
-	"reserve":     {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
-	"clear":       {ret: types.UnitT, mut: true},
-	"truncate":    {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
-	"pop":         {retOptionElem: true, mut: true},
+	"len":      {ret: types.UsizeT},
+	"is_empty": {ret: types.BoolT},
+	"capacity": {ret: types.UsizeT},
+	"clone":    {retElem: false, ret: nil}, // filled in per instantiation
+	"push":     {params: []*types.Type{nil}, elem: []bool{true}, ret: types.UnitT, mut: true},
+	"reserve":  {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"clear":    {ret: types.UnitT, mut: true},
+	"truncate": {params: []*types.Type{types.UsizeT}, ret: types.UnitT, mut: true},
+	"pop":      {retOptionElem: true, mut: true},
 	// Safe accessors: `v[i]` panics out of bounds, `v.get(i)` yields `None`.
 	// `pop`/`remove` move their element out, so they need `mut`; a lookup only
 	// reads, and yields a shared borrow of the slot.
-	"get":     {params: []*types.Type{types.UsizeT}, retOptionRef: true},
-	"first":   {retOptionRef: true},
-	"last":    {retOptionRef: true},
+	"get":         {params: []*types.Type{types.UsizeT}, retOptionRef: true},
+	"first":       {retOptionRef: true},
+	"last":        {retOptionRef: true},
 	"remove":      {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"swap_remove": {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"insert":      {params: []*types.Type{types.UsizeT, nil}, elem: []bool{false, true}, ret: types.UnitT, mut: true},
@@ -202,13 +202,14 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 	}
 	// A closure may take the element by value (a copy, sound only when the
 	// element owns nothing) or by reference (`|s: &String| ...`), which borrows
-	// the element in place and is what owning elements need. `fold` is the
-	// exception: its accumulator is an element value, and the generated loop
-	// cannot drop the ones it replaces, so it stays by-value only.
-	borrowElem := sig.closure != 0 && sig.closure != 3 && c.vecClosureBorrows(x, sig, elem)
+	// the element in place and is what owning elements need. `fold` is no
+	// exception: its accumulator is an owned element value that is moved into
+	// the closure and back out each iteration, and its element parameter can
+	// borrow in place just like the other closure helpers.
+	borrowElem := sig.closure != 0 && c.vecClosureBorrows(x, sig, elem)
 	if sig.closure != 0 && !elem.IsCopy() && !borrowElem {
 		if sig.closure == 3 {
-			c.errAt(x, "E0277", "`Vec::fold` needs `Copy` elements, but `%s` owns memory; accumulate with a borrow and an index instead", elem)
+			c.errAt(x, "E0277", "`Vec::fold` needs `Copy` elements or a closure that borrows each element; write its second parameter as `&%s`", elem)
 		} else {
 			c.errAt(x, "E0277", "`Vec::%s` needs either `Copy` elements or a closure that borrows them; write the parameter as `&%s`", x.Name, elem)
 		}
@@ -227,7 +228,9 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 			case 2:
 				fn.Ret = types.BoolT
 			case 3:
-				fn.Params = []*types.Type{elem, elem}
+				// The accumulator is owned; the element can be borrowed in
+				// place when it owns memory (the first parameter stays owned).
+				fn.Params = []*types.Type{elem, pt}
 				fn.Ret = elem
 			}
 			want[i] = fn
@@ -265,17 +268,20 @@ func (c *checker) inferVecMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 // counts, so an unannotated closure keeps taking the element by value.
 func (c *checker) vecClosureBorrows(x *ast.MethodCallExpr, sig vecMethodSig, elem *types.Type) bool {
 	idx := 0
+	// `fold` takes the closure as its second argument, and inside that closure
+	// the element is the second parameter (the first is the accumulator).
+	pIdx := 0
 	if sig.closure == 3 {
-		idx = 1
+		idx, pIdx = 1, 1
 	}
 	if idx >= len(x.Args) {
 		return false
 	}
 	lam, ok := x.Args[idx].(*ast.LambdaExpr)
-	if !ok || len(lam.Params) == 0 || lam.Params[0].Ty == nil {
+	if !ok || pIdx >= len(lam.Params) || lam.Params[pIdx].Ty == nil {
 		return false
 	}
-	pt := c.resolveType(lam.Params[0].Ty)
+	pt := c.resolveType(lam.Params[pIdx].Ty)
 	return pt != nil && pt.Kind == types.Ref && types.Equal(pt.Elem, elem)
 }
 

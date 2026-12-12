@@ -230,9 +230,8 @@ evidence without re-running it.)
   `docs/05-roadmap.md` is explicitly out of 1.0 unless it is promoted here.
 - `for s in &v` / `for s in &arr` now binds `&T` to the live element, so a
   `Vec<String>` can be visited without a copy. `&mut` iteration is rejected with
-  `E0900` until the borrow-checked protocol in §8 exists. The remaining gap is
-  an owning-accumulator `Vec::fold`; either land it or document it as out of
-  1.0.
+  `E0900` until the borrow-checked protocol in §8 exists. `Vec::fold` now folds
+  owning elements through a borrowed element parameter and an owned accumulator.
 - Turn every example in `docs/` and `examples/` into a conformance case whose
   output is checked, not just compiled.
 - Exit: the spec and the compiler agree on every normative sentence, and no
@@ -423,7 +422,7 @@ still open.
 | A `Vec` could not be passed where a slice was wanted | **fixed** — `&Vec<T>` / `&mut Vec<T>` unsize to `&[T]` / `&mut [T]` (the headers share `(ptr, len)`), so `sort::i64(&mut v)`, `sort::by_i64(&mut v, …)`, and any `&[T]` parameter accept a `Vec` directly |
 | `sort::by_i64` broke qsort's comparator contract | **fixed** — with a caller `less`, the comparator returned only `-1`/`+1`, so no pair ever compared equal and the result depended on libc internals; it now asks the predicate both ways |
 | Appending a number to a `String` allocated | **fixed** — `String::push_int` / `push_uint` / `push_float` write the digits in place, reusing the receiver's buffer (the runtime already had them; only the method table was missing) |
-| `Vec::fold` over owning elements | **open** — its accumulator is an element value and the generated loop cannot drop the values it replaces, so it stays `Copy`-only; fold into an owned accumulator with an index instead |
+| `Vec::fold` over owning elements | **fixed** — the element parameter can borrow in place (`|acc: String, x: &String| …`) and the owned accumulator is moved into the closure and back out, so the value it replaces is dropped; `TestVecFoldOwning` covers reuse, replacement and the empty case |
 | `for x in v` copies each element | **fixed for the common case** — `for s in &v` (and `for s in &arr`) binds `&T`, so a `Vec<String>` is visited without a copy; `&mut` iteration is still `E0900`, and a bare `for s in v` remains `E0507` for owning elements |
 | No `ref`-style pattern | **fixed** — `ref s` binds a shared reference and `ref mut s` an exclusive one, borrowing the payload in place; `ref mut` needs a `&mut` (or raw pointer, or the match's own ownership) along the path, `E0596` otherwise. A borrowed match now binds a pointer to the referent instead of copying the enum, and `ref` works in `if let` / `while let` too. `let ref` and `for ref` are still rejected (`E0900`) |
 | Variadic string building | **fixed** — `push_str` takes one or more arguments (`s.push_str("a", "b", "c")`); each is appended in order and a `String` argument is borrowed, not moved |
