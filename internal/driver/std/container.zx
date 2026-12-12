@@ -183,7 +183,7 @@ int64_t zxh_new(void) {
     return h ? (int64_t)(uintptr_t)h : 0;
 }
 
-static void zxh_grow(zxh_heap *h) {
+static void zxcl_grow(zxh_heap *h) {
     if (h->n < h->cap) return;
     int64_t want = h->cap ? h->cap * 2 : 16;
     int64_t *na = (int64_t *)realloc(h->a, (size_t)want * sizeof(int64_t));
@@ -195,7 +195,7 @@ static void zxh_grow(zxh_heap *h) {
 void zxh_push(int64_t handle, int64_t v) {
     zxh_heap *h = (zxh_heap *)(uintptr_t)handle;
     if (!h) return;
-    zxh_grow(h);
+    zxcl_grow(h);
     if (h->n >= h->cap) return;
     int64_t i = h->n++;
     h->a[i] = v;
