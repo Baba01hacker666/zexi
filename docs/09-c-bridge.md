@@ -52,10 +52,13 @@ Use the result like any library file: `use "math_bindings.zx";`.
 Two builtins move strings across the boundary:
 
 - `cstr(x: str | String) -> *u8` — **borrows** a NUL-terminated C string.
-  The argument is never consumed. (If you pass a computed `String`
-  temporary, its buffer is deliberately left allocated — like C's
-  `strdup` — so the pointer stays valid; bind it to a variable first if
-  that matters.)
+  The argument is never consumed, and a borrowed `String` is not freed.
+  A *computed* `String` temporary (`` cstr("k" + i) ``) is bound for the
+  duration of the call and freed right after it, so `ffi(cstr(a + b))` does
+  not leak. Only outside a call — `let p = cstr(a + b);` — can the compiler
+  not see how long the pointer must live, so there the buffer is
+  deliberately left allocated (rather than dangling); bind a variable
+  instead.
 - `from_cstr(p: *u8) -> String` — **copies** a C string into an owning
   Zexi `String`. You must guarantee `p` points at a valid NUL-terminated
   string.

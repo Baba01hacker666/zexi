@@ -55,6 +55,16 @@ type gen struct {
 	w          *writer
 	opts       Options
 	tmp        int
+	// argPre/argPost hold the declarations and destructors owed by the call
+	// arguments currently being built. `cstr(<computed String>)` binds a
+	// temporary: its declaration has to sit before the call (so the pointer
+	// expression can name it) and its free after the call (so the buffer is not
+	// freed while the callee still holds it). inCallArgs is the depth of that
+	// context; outside a call there is nowhere to put them, and cstr keeps the
+	// old intentional-leak behaviour.
+	argPre     []string
+	argPost    []string
+	inCallArgs int
 	counts     map[string]int
 	scopes     []map[string]string
 	arrays     map[string]*types.Type // array type name -> array type
@@ -2478,20 +2488,47 @@ func (g *gen) withStrArgs(args []ast.Expr, retType string, stringify bool, call 
 	for _, d := range decls {
 		b.WriteString(d + " ")
 	}
+	r := ""
+	var head strings.Builder
+	for _, d := range decls {
+		head.WriteString(d + " ")
+	}
 	if retType != "" {
-		r := g.tmpName()
-		b.WriteString(retType + " " + r + " = " + call(ps) + "; ")
+		r = g.tmpName()
+		head.WriteString(retType + " " + r + " = " + call(ps) + "; ")
+	} else {
+		head.WriteString(call(ps) + "; ")
+	}
+	for _, d := range drops {
+		head.WriteString(d + " ")
+	}
+	if r != "" {
+		head.WriteString(r + "; })")
+	} else {
+		head.WriteString("(void)0; })")
+	}
+	return "({ " + head.String()
+}
+
+// callWithDrops wraps `call` so that `drops` run after it, before its value is
+// used. retType is the C type used to hold the result, or "" for none.
+func (g *gen) callWithDrops(call, retType string, drops []string) string {
+	if retType == "" {
+		var b strings.Builder
+		b.WriteString("({ " + call + "; ")
 		for _, d := range drops {
 			b.WriteString(d + " ")
 		}
-		b.WriteString(r + "; })")
+		b.WriteString("(void)0; })")
 		return b.String()
 	}
-	b.WriteString(call(ps) + "; ")
+	r := g.tmpName()
+	var b strings.Builder
+	b.WriteString("({ " + retType + " " + r + " = " + call + "; ")
 	for _, d := range drops {
 		b.WriteString(d + " ")
 	}
-	b.WriteString("(void)0; })")
+	b.WriteString(r + "; })")
 	return b.String()
 }
 
@@ -2552,9 +2589,18 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		if i < len(wants) {
 			want2 = wants[i]
 		}
+		beforePre, beforePost := len(g.argPre), len(g.argPost)
+		g.inCallArgs++
 		ps[i] = g.coerce(e, want2)
+		g.inCallArgs--
+		// An argument may have bound a temporary (a computed `String` behind
+		// `cstr`): its declaration joins the prelude and its free the postlude,
+		// in argument order.
+		decls = append(decls, g.argPre[beforePre:]...)
+		drops = append(drops, g.argPost[beforePost:]...)
+		g.argPre, g.argPost = g.argPre[:beforePre], g.argPost[:beforePost]
 	}
-	if len(decls) == 0 {
+	if len(decls) == 0 && len(drops) == 0 {
 		return call(ps)
 	}
 	var b strings.Builder
@@ -4197,6 +4243,20 @@ func (g *gen) cstrValue(x *ast.CallExpr) string {
 			return "((uint8_t *)zx_string_as_str(&(" + g.value(arg) + ")))"
 		}
 		tm := g.tmpName()
+		if g.inCallArgs > 0 {
+			// A computed String in a call argument: bind it in the call's
+			// prelude and free it in its postlude, so the C callee sees a valid
+			// buffer and nothing leaks. Freeing it inside this expression would
+			// run before the call (GCC destroys statement-expression
+			// temporaries at the end of the expression — ASAN caught exactly
+			// that), and not freeing it leaks the String.
+			g.argPre = append(g.argPre, "zx_String "+tm+" = "+g.value(arg)+";")
+			g.argPost = append(g.argPost, "zx_drop_String(&"+tm+");")
+			return "((uint8_t *)zx_string_as_str(&" + tm + "))"
+		}
+		// Not a call argument (`let p = cstr(some_temp);`): nothing here knows
+		// how long the pointer must stay valid, so the buffer is deliberately
+		// left allocated rather than dangling.
 		return "({ zx_String " + tm + " = " + g.value(arg) +
 			"; (uint8_t *)zx_string_as_str(&" + tm + "); })"
 	}

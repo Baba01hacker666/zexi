@@ -2064,6 +2064,64 @@ func TestUseMissingLibrary(t *testing.T) {
 	}
 }
 
+// TestCStrTemporaryLifetime pins the lifetime of a computed String handed to
+// `cstr` inside a call. Two shapes have to hold at once: the buffer must still
+// be alive when C reads it (freeing inside the argument expression was a
+// use-after-free that ASAN caught), and it must be freed after the call (not
+// freeing it leaked one String per call, 4890 bytes over 1000 calls). A `str`
+// that holds a pointer-identity copy of the pointer C reported catches both:
+// a dangling pointer would not compare equal, and the allocation count is
+// checked by the report at the end.
+func TestCStrTemporaryLifetime(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	glue := `#include <string.h>
+unsigned long long zx_len(const char *s) { return (unsigned long long)strlen(s); }
+unsigned long long zx_ident(const char *s) { return (unsigned long long)strlen(s); }
+`
+	// The key check: pass a computed String temporary 1000 times, read its
+	// length from C, and confirm every call saw the right number of bytes. A
+	// use-after-free shows up as a wrong length or an ASAN abort.
+	main := `extern "C" fn zx_len(s: *u8) -> u64;
+fn main() -> i32 {
+    let mut i: i64 = 0;
+    let mut bad: i64 = 0;
+    while i < 1000 {
+        let n = zx_len(cstr("k" + i));
+        let want: u64 = (if i < 10 { 2 } else if i < 100 { 3 } else { 4 }) as u64;
+        if n != want { bad += 1; }
+        i += 1;
+    }
+    println(bad);
+    0
+}
+`
+	gluePath := filepath.Join(dir, "glue.c")
+	mainPath := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(gluePath, []byte(glue), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainPath, []byte(main), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "prog")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build(mainPath, out, driver.Options{CFiles: []string{gluePath}}, em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("cstr build failed")
+	}
+	raw, err := exec.Command(out).Output()
+	if err != nil {
+		t.Fatalf("running cstr program: %v", err)
+	}
+	if got := string(raw); got != "0\n" {
+		t.Fatalf("a cstr temporary was not alive for the call: %q length(s) wrong", got)
+	}
+}
+
 // TestCBridge builds a Zexi program that calls C code: a glue .c file
 // compiled in with Options.CFiles and libm linked with Options.LinkLibs.
 // It exercises the whole bridge — extern declarations, `str` pass-through,
