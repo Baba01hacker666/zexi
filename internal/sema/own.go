@@ -140,10 +140,16 @@ func unionMoves(a, b moveSnapshot) moveSnapshot {
 // itself is moved or re-initialized: `p` being gone makes `p.a` irrelevant.
 func (m *mover) clearPaths(base string) {
 	for k := range m.movedFields {
-		if k == base || strings.HasPrefix(k, base+".") {
+		if k == base || strings.HasPrefix(k, base+".") || strings.HasPrefix(k, base+"[") {
 			delete(m.movedFields, k)
 		}
 	}
+}
+
+// below reports whether path is a strict descendant of base ("p" contains
+// "p.a" and "p[0]").
+func below(path, base string) bool {
+	return strings.HasPrefix(path, base+".") || strings.HasPrefix(path, base+"[")
 }
 
 // --- patterns -------------------------------------------------------------
@@ -241,6 +247,22 @@ func (m *mover) use(e ast.Expr) {
 		// path lookup simply fails and the read stays unchecked.
 		if path, ok := placePath(x); ok {
 			if m.pathMoved(path) {
+				m.c.errf(x.Span(), "E0382", "use of moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
+			if m.partlyMoved(path) {
+				m.c.errf(x.Span(), "E0382", "use of partially moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
+		}
+		m.useRecv(x.Recv)
+	case *ast.IndexExpr:
+		// Reading `v[1]` after `v[0]` was moved is legal: it names a different
+		// element, so the container is read through useRecv, not used whole.
+		if path, ok := placePath(x); ok {
+			if m.pathMoved(path) {
 				m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
 				m.clearPaths(path)
 				return
@@ -251,10 +273,8 @@ func (m *mover) use(e ast.Expr) {
 				return
 			}
 		}
-		m.useRecv(x.Recv)
-	case *ast.IndexExpr:
-		m.use(x.Recv)
 		m.use(x.Index)
+		m.useRecv(x.Recv)
 	case *ast.SliceExpr:
 		m.use(x.Recv)
 		if x.Low != nil {
@@ -347,13 +367,29 @@ func (m *mover) useRecv(e ast.Expr) {
 			m.moved[x.Name] = false
 			m.clearPaths(x.Name)
 		}
-	case *ast.FieldExpr:
-		if path, ok := placePath(x); ok && m.pathMoved(path) {
-			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
-			m.clearPaths(path)
-			return
+	case *ast.FieldExpr, *ast.IndexExpr:
+		// The place being read may be gone, or be missing one of its own parts;
+		// its receiver (a live sibling field, the container) is what remains
+		// readable.
+		if path, ok := placePath(x); ok {
+			if m.pathMoved(path) {
+				m.c.errf(x.Span(), "E0382", "use of moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
+			if m.partlyMoved(path) {
+				m.c.errf(x.Span(), "E0382", "use of partially moved value `%s`", path)
+				m.clearPaths(path)
+				return
+			}
 		}
-		m.useRecv(x.Recv)
+		switch y := x.(type) {
+		case *ast.FieldExpr:
+			m.useRecv(y.Recv)
+		case *ast.IndexExpr:
+			m.use(y.Index)
+			m.useRecv(y.Recv)
+		}
 	default:
 		m.use(e)
 	}
@@ -364,7 +400,7 @@ func (m *mover) useRecv(e ast.Expr) {
 // already moved, which is exactly the double free the checker exists to stop.
 func (m *mover) partlyMoved(base string) bool {
 	for k := range m.movedFields {
-		if strings.HasPrefix(k, base+".") {
+		if below(k, base) {
 			return true
 		}
 	}
@@ -386,8 +422,31 @@ func placePath(e ast.Expr) (string, bool) {
 			return "", false
 		}
 		return inner + "." + x.Field, true
+	case *ast.IndexExpr:
+		// `parts[0]`, `parts[1]` are distinct places. A literal index is named
+		// by its value; a computed one has no stable name and is not tracked.
+		idx, ok := intIndex(x.Index)
+		if !ok {
+			return "", false
+		}
+		inner, ok := placePath(x.Recv)
+		if !ok {
+			return "", false
+		}
+		return inner + "[" + idx + "]", true
 	}
 	return "", false
+}
+
+// intIndex renders a literal index as a path component. Only an integer literal
+// qualifies: a variable index would need a different path per value, and two
+// different variables could name the same element.
+func intIndex(e ast.Expr) (string, bool) {
+	l, ok := e.(*ast.LiteralExpr)
+	if !ok || l.Kind != token.KindInteger {
+		return "", false
+	}
+	return l.Text, true
 }
 
 // pathMoved reports whether some prefix of path (including path itself) has
@@ -398,9 +457,9 @@ func (m *mover) pathMoved(path string) bool {
 		return true
 	}
 	for i := 0; i < len(path); i++ {
-		// Only check at separator positions, so `pa` is never treated as a
-		// prefix of `p.a.b`.
-		if path[i] == '.' && m.movedFields[path[:i]] {
+		// Only cut at separator boundaries — before a `.` or at a `[` — so `pa`
+		// is never treated as a prefix of `p.a.b`.
+		if (path[i] == '.' || path[i] == '[') && m.movedFields[path[:i]] {
 			return true
 		}
 	}
@@ -414,7 +473,7 @@ func (m *mover) movePath(path string) {
 		m.movedFields = map[string]bool{}
 	}
 	for k := range m.movedFields {
-		if k == path || strings.HasPrefix(k, path+".") {
+		if k == path || below(k, path) {
 			delete(m.movedFields, k)
 		}
 	}
@@ -460,10 +519,26 @@ func (m *mover) consume(e ast.Expr) {
 			m.movePath(path)
 		}
 	case *ast.IndexExpr:
-		m.use(x.Recv)
+		path, named := placePath(x)
+		if named && m.pathMoved(path) {
+			m.c.errf(x.Sp, "E0382", "use of moved value `%s`", path)
+			m.clearPaths(path)
+			return
+		}
+		if named && m.partlyMoved(path) {
+			m.c.errf(x.Sp, "E0382", "use of partially moved value `%s`", path)
+			m.clearPaths(path)
+			return
+		}
 		m.use(x.Index)
+		m.useRecv(x.Recv)
 		if t := m.c.info.TypeOf(x); t != nil && !t.IsCopy() {
-			if base, ok := x.Recv.(*ast.IdentExpr); ok {
+			if named {
+				// `v[0]` takes one element; `v[1]` stays readable. Without a
+				// literal index there is no stable path, so the container is
+				// treated as moved — conservative, never wrong.
+				m.movePath(path)
+			} else if base, ok := x.Recv.(*ast.IdentExpr); ok {
 				m.moved[base.Name] = true
 			}
 		}

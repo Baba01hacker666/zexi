@@ -169,6 +169,7 @@ func (g *gen) vecRuntimeProtos() {
 		g.w.line("%s%s zx_vec_remove_%s(%s *v, size_t i);", link, et, name, name)
 		g.w.line("%s%s zx_vec_swap_remove_%s(%s *v, size_t i);", link, et, name, name)
 		g.w.line("%svoid zx_vec_insert_%s(%s *v, size_t i, %s x);", link, name, name, et)
+		g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j);", link, name, name)
 		g.w.line("%svoid zx_vec_truncate_%s(%s *v, size_t n);", link, name, name)
 		if t.Elem.IsCopy() {
 			g.w.line("%s%s zx_vec_clone_%s(const %s *v);", link, name, name, name)
@@ -266,6 +267,13 @@ func (g *gen) emitVecRuntime(name string, t *types.Type) {
 	g.w.line("}")
 	g.w.line("")
 
+		g.w.line("%svoid zx_vec_swap_%s(%s *v, size_t i, size_t j) {", lp, name, name)
+		g.w.line(`    if (i >= v->len || j >= v->len) zx_panicf("swap index out of bounds");`)
+		g.w.line("    if (i == j) return;")
+		g.w.line("    %s t = v->ptr[i]; v->ptr[i] = v->ptr[j]; v->ptr[j] = t;", et)
+		g.w.line("}")
+		g.w.line("")
+
 	g.w.line("%svoid zx_vec_truncate_%s(%s *v, size_t n) {", lp, name, name)
 	g.w.line("    if (n >= v->len) return;")
 	if dropElem {
@@ -357,6 +365,9 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 		expr = "zx_vec_reserve_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
 	case "truncate":
 		expr = "zx_vec_truncate_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "))"
+	case "swap":
+		expr = "zx_vec_swap_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "), (size_t)(" +
+			g.value(x.Args[1]) + "))"
 	case "push":
 		// A non-`Copy` element moves into the buffer, leaving the caller's
 		// copy empty so the buffer is not freed twice.

@@ -415,6 +415,7 @@ println(v.get(99).is_none());         // true
 println(v.first().unwrap(), v.last().unwrap());
 
 let last: Option<i64> = v.pop();      // Some(20), or None when empty
+v.swap(0, 2);                         // exchange two elements in place
 let mid: i64 = v.remove(0);           // shift-remove, returns the element
 v.swap_remove(0);                     // O(1) remove, order not preserved
 v.truncate(1);                        // drop everything past index 1

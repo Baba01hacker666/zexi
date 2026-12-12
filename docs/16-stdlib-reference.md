@@ -386,4 +386,5 @@ input, while `hex_decode_bytes`/`base64_decode_bytes` return
 | `HashMap::get_str(key: str)`, `HashMap::contains_str(key: str)` | borrowed-key lookups on `HashMap<String, V>` (no key allocation) |
 | `HashMap::keys_vec()`, `HashMap::values_vec()` | snapshot every key or value into a fresh `Vec` (there is no map iterator) |
 | `Vec::get(i)`, `Vec::first()`, `Vec::last()` | `Option<&T>` lookups that borrow the slot instead of panicking like `v[i]` |
+| `Vec::swap(i, j)` | exchange two elements in place (bounds-checked); moves nothing, so it works for `String` elements too |
 | closures (`\|x\| …`) | see [§15](15-closures.md) |

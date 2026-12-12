@@ -881,6 +881,38 @@ func TestVecSafeAccessors(t *testing.T) {
 	wantOutput(t, "vec_safe_accessors", src, want)
 }
 
+// TestVecSwapAndElementMoves pins two things that go together: `Vec::swap`
+// exchanges elements without moving them, and moving one *element* out of a Vec
+// leaves the others readable. Before, `let a = v[0]; let b = v[1];` was a
+// spurious E0382 because the whole container was marked moved.
+func TestVecSwapAndElementMoves(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut s: Vec<String> = Vec::new();
+    s.push(String::from("a")); s.push(String::from("b")); s.push(String::from("c"));
+    // Moving distinct elements out must be allowed.
+    let first = s[0];
+    let second = s[1];
+    println(first, second);
+    // swap moves nothing: it must work for move-only elements too.
+    let mut t: Vec<String> = Vec::new();
+    t.push(String::from("x")); t.push(String::from("y")); t.push(String::from("z"));
+    t.swap(0, 2);
+    t.swap(1, 1);
+    println(t[0], t[1], t[2]);
+    let mut n: Vec<i64> = Vec::new();
+    n.push(1); n.push(2);
+    n.swap(0, 1);
+    println(n[0], n[1]);
+}
+`
+	want := "a b\nz y x\n2 1\n"
+	wantOutput(t, "vec_swap_element_moves", src, want)
+}
+
 // TestHashMapSnapshot pins `keys_vec`/`values_vec`. A `HashMap` has no
 // iterator, so before this a program could insert and look up but never visit
 // what it had stored.

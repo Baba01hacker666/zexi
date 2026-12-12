@@ -59,6 +59,9 @@ var vecMethods = map[string]vecMethodSig{
 	"remove":      {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"swap_remove": {params: []*types.Type{types.UsizeT}, retElem: true, mut: true},
 	"insert":      {params: []*types.Type{types.UsizeT, nil}, elem: []bool{false, true}, ret: types.UnitT, mut: true},
+	// `swap(i, j)` exchanges two elements in place without moving either out,
+	// so it needs no `Drop` handling and works for every element type.
+	"swap": {params: []*types.Type{types.UsizeT, types.UsizeT}, ret: types.UnitT, mut: true},
 	// Closure-taking helpers. The closure's parameter type is the element
 	// type, so `v.each(|x| ...)` needs no annotation on the closure.
 	"each":  {params: []*types.Type{nil}, closure: 1, ret: types.UnitT},

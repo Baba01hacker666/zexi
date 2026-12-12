@@ -183,6 +183,46 @@ fn main() -> i32 {
 		t.Fatalf("expected E0382 for moving a parent of a moved field, got ok=%v codes=%v", ok, codes)
 	}
 
+	// Elements are places too: constant indices name distinct slots.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    v.push(String::from("b"));
+    let x = v[0];
+    let y = v[1];
+    println(x, y);
+    0
+}`)
+	if !ok {
+		t.Fatalf("moving distinct elements must be accepted, got %v", codes)
+	}
+
+	// ... but the same index twice, or the container afterwards, is still an
+	// error: the element's owner would be duplicated.
+	ok, codes = check(t, `fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let x = v[0];
+    let y = v[0];
+    println(x, y);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for the same element twice, got ok=%v codes=%v", ok, codes)
+	}
+	ok, codes = check(t, `fn take(v: Vec<String>) {}
+fn main() -> i32 {
+    let mut v: Vec<String> = Vec::new();
+    v.push(String::from("a"));
+    let x = v[0];
+    take(v);
+    println(x);
+    0
+}`)
+	if ok || !has(codes, "E0382") {
+		t.Fatalf("expected E0382 for using a container with a moved element, got ok=%v codes=%v", ok, codes)
+	}
+
 	// A move in one arm of an `if` still counts after the join.
 	ok, codes = check(t, `struct P { a: String, b: String }
 fn main() -> i32 {
