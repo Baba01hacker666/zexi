@@ -5,6 +5,7 @@ import (
 
 	"zexi/internal/ast"
 	"zexi/internal/token"
+	"zexi/internal/types"
 )
 
 // This file implements Zexi's move checker: a flow-sensitive pass that rejects
@@ -599,6 +600,76 @@ func (m *mover) call(x *ast.CallExpr) {
 	}
 }
 
+// builtinMoves checks a call to a method the compiler implements rather than
+// the library (`Vec::push`, `HashMap::insert`, ...). Those never resolve to a
+// declaration, so there is no signature to read ownership from; without this
+// the mover treated their arguments as reads and `v.push(s); println(s)` handed
+// codegen a String it had already moved out. It reports whether the call was a
+// builtin it handled.
+func (m *mover) builtinMoves(x *ast.MethodCallExpr) bool {
+	recv := types.Deref(m.c.info.TypeOf(x.Recv))
+	if recv == nil {
+		return false
+	}
+	switch recv.Kind {
+	case types.VecKind:
+		if _, ok := vecMethods[x.Name]; !ok {
+			return false
+		}
+		m.use(x.Recv)
+		switch x.Name {
+		case "push":
+			if len(x.Args) == 1 {
+				m.consume(x.Args[0])
+			}
+		case "insert":
+			if len(x.Args) == 2 {
+				m.use(x.Args[0])
+				m.consume(x.Args[1])
+			}
+		case "fold":
+			// The initial accumulator moves in; the rest are reads.
+			if len(x.Args) > 0 {
+				m.consume(x.Args[0])
+			}
+			for _, a := range x.Args[1:] {
+				m.use(a)
+			}
+		default:
+			// A lookup, an index or a closure receives the element by
+			// reference or copies it, so nothing is moved.
+			for _, a := range x.Args {
+				m.use(a)
+			}
+		}
+		return true
+	case types.MapKind:
+		if _, ok := mapMethods[x.Name]; !ok {
+			return false
+		}
+		m.use(x.Recv)
+		switch x.Name {
+		case "insert":
+			if len(x.Args) == 2 {
+				m.consume(x.Args[0])
+				m.consume(x.Args[1])
+			}
+		case "remove", "get":
+			// `remove` hands the key to the table; the returned payload is a
+			// fresh value, so the key is the only argument that moves.
+			if len(x.Args) == 1 {
+				m.consume(x.Args[0])
+			}
+		default:
+			for _, a := range x.Args {
+				m.use(a)
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func (m *mover) methodCall(x *ast.MethodCallExpr) {
 	// `Option`/`Result` extractors are desugared to a `match` that takes the
 	// receiver by value, so they move it; the tag tests (`is_ok`, `is_some`)
@@ -619,6 +690,9 @@ func (m *mover) methodCall(x *ast.MethodCallExpr) {
 		return
 	}
 	fn := m.c.info.Resolved[x]
+	if fn == nil && m.builtinMoves(x) {
+		return
+	}
 	if fn != nil && fn.Self != nil && !fn.Self.ByRef {
 		m.consume(x.Recv) // by-value receiver: moves
 	} else {
