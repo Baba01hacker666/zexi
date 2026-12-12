@@ -1,0 +1,185 @@
+// sql.zx — the SQL-like front end: a lexer, a recursive-descent parser, and
+// the statement builders a client uses to produce text instead of calling the
+// storage engine directly.
+//
+// The grammar is small on purpose:
+//
+//     INSERT INTO kv VALUES ('key', 'value');
+//     GET 'key';
+//     DELETE FROM kv WHERE KEY = 'key';
+//
+// Keywords are matched case-insensitively, as in SQL.
+
+// Token kinds: 1 word, 3 quoted string, 4 punctuation, 0 end.
+pub struct Token { pub kind: i64, pub text: String }
+
+pub fn isWordByte(b: u8) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+}
+
+pub fn lex(sql: str) -> Vec<Token> {
+    let b = sql.as_bytes();
+    let mut out: Vec<Token> = Vec::new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == 32 || c == 9 || c == 10 {
+            i += 1;
+            continue;
+        }
+        if c == 39 {
+            // A single-quoted string literal; there is no escape syntax, which
+            // keeps the lexer honest about what the grammar accepts.
+            i += 1;
+            let mut s = String::from("");
+            while i < b.len() && b[i] != 39 {
+                s.push_byte(b[i]);
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            out.push(Token { kind: 3, text: s });
+            continue;
+        }
+        if isWordByte(c) {
+            let mut s = String::from("");
+            while i < b.len() && isWordByte(b[i]) {
+                s.push_byte(b[i]);
+                i += 1;
+            }
+            out.push(Token { kind: 1, text: s });
+            continue;
+        }
+        let mut s = String::from("");
+        s.push_byte(c);
+        out.push(Token { kind: 4, text: s });
+        i += 1;
+    }
+    out.push(Token { kind: 0, text: String::from("") });
+    return out;
+}
+
+fn lowerEq(a: str, b: str) -> bool {
+    let x = a.as_bytes();
+    let y = b.as_bytes();
+    if x.len() != y.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < x.len() {
+        let mut c = x[i];
+        if c >= 65 && c <= 90 {
+            c += 32;
+        }
+        if c != y[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Parser is a cursor over the token vector. `ok` turns false on the first
+// unexpected token instead of panicking, so a malformed statement is a value.
+pub struct Parser { toks: Vec<Token>, pos: usize, ok: bool }
+
+impl Parser {
+    pub fn new(sql: str) -> Parser {
+        return Parser { toks: lex(sql), pos: 0, ok: true };
+    }
+    pub fn kind(&self) -> i64 {
+        return self.toks[self.pos].kind;
+    }
+    pub fn word(&self) -> str {
+        return self.toks[self.pos].text.as_str();
+    }
+    pub fn bump(&mut self) {
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+    }
+    pub fn eatWord(&mut self, w: str) -> bool {
+        if self.kind() == 1 && lowerEq(self.word(), w) {
+            self.bump();
+            return true;
+        }
+        return false;
+    }
+    pub fn eatPunct(&mut self, c: u8) -> bool {
+        if self.kind() == 4 && self.toks[self.pos].text.len() == 1 && self.toks[self.pos].text.as_bytes()[0] == c {
+            self.bump();
+            return true;
+        }
+        return false;
+    }
+    pub fn string(&mut self) -> String {
+        if self.kind() == 3 {
+            let s = self.toks[self.pos].text.clone();
+            self.bump();
+            return s;
+        }
+        self.ok = false;
+        return String::from("");
+    }
+}
+
+// Query kinds: 1 insert (put), 2 get, 3 delete.
+pub struct Query { pub kind: i64, pub key: String, pub val: String, pub ok: bool }
+
+pub fn parse(sql: str) -> Query {
+    let mut p = Parser::new(sql);
+    let mut q = if p.eatWord("insert") {
+        if !p.eatWord("into") || !p.eatWord("kv") || !p.eatWord("values") || !p.eatPunct(40) {
+            p.ok = false;
+        }
+        let key = p.string();
+        if !p.eatPunct(44) {
+            p.ok = false;
+        }
+        let val = p.string();
+        if !p.eatPunct(41) {
+            p.ok = false;
+        }
+        Query { kind: 1, key: key, val: val, ok: p.ok }
+    } else if p.eatWord("get") {
+        let key = p.string();
+        Query { kind: 2, key: key, val: String::from(""), ok: p.ok }
+    } else if p.eatWord("delete") {
+        if !p.eatWord("from") || !p.eatWord("kv") || !p.eatWord("where") || !p.eatWord("key") || !p.eatPunct(61) {
+            p.ok = false;
+        }
+        let key = p.string();
+        Query { kind: 3, key: key, val: String::from(""), ok: p.ok }
+    } else {
+        p.ok = false;
+        Query { kind: 0, key: String::from(""), val: String::from(""), ok: false }
+    };
+    // One optional semicolon may end the statement; anything else left over
+    // means the input was not the statement we parsed.
+    if p.kind() == 4 && p.toks[p.pos].text.len() == 1 && p.toks[p.pos].text.as_bytes()[0] == 59 {
+        p.bump();
+    }
+    if p.kind() != 0 {
+        q.ok = false;
+    }
+    return q;
+}
+
+pub fn insertSql(key: str, val: str) -> String {
+    let mut s = String::from("INSERT INTO kv VALUES ('");
+    s.push_str(key, "', '", val, "');");
+    return s;
+}
+
+pub fn getSql(key: str) -> String {
+    let mut s = String::from("GET '");
+    s.push_str(key, "';");
+    return s;
+}
+
+pub fn deleteSql(key: str) -> String {
+    let mut s = String::from("DELETE FROM kv WHERE KEY = '");
+    s.push_str(key, "';");
+    return s;
+}

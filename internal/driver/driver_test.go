@@ -41,6 +41,8 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../examples/result.zx",
 		"../../examples/enum_match.zx",
 		"../../examples/calculator.zx",
+		"../../examples/minidb/main.zx",
+		"../../examples/minidb/test.zx",
 		"../../examples/tasks.zx",
 		"../../tests/tour.zx",
 		"../../tests/structs.zx",
@@ -759,6 +761,12 @@ func TestRunPrograms(t *testing.T) {
 		{
 			file: "../../examples/enum_match.zx",
 			want: "9.14159\n7\n",
+		},
+		{
+			// The mini database's own suite: SQL parser, LSM store, Raft,
+			// the linearizability checker and the store check.
+			file: "../../examples/minidb/test.zx",
+			want: "minidb tests: 32 passed\n",
 		},
 	}
 

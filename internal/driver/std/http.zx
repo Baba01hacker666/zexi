@@ -3149,6 +3149,17 @@ fn push_int(s: &mut String, n: i64) {
 // generated code, so it can name `zx_Router` and store real Routers instead of
 // an oversized byte buffer. Worker threads receive integers only, so a Router
 // travels into a thread as a slot number.
+// zxh_serve_head_entry is the C-visible entry into Router::serve_one_with_head.
+// The serving engine below is C, so it needs a stable extern symbol rather than
+// the method's mangled name: `#[export]` keeps the Zexi name as the C symbol and
+// makes the function a reachability root, so a program that imports `http`
+// without starting a server still defines what its C block calls (a C23
+// compiler rejects the implicit declaration otherwise).
+#[export]
+fn zxh_serve_head_entry(mux: &Router, c: &Conn, served: i64, started: i64, head: &String) -> i32 {
+    return mux.serve_one_with_head(c, served, started, head);
+}
+
 c """
 #include <stdatomic.h>
 #include <stddef.h>
@@ -3595,7 +3606,7 @@ static void *zxh_engine_worker(void *arg) {
         c->head_len = 0;
         c->head_deadline = 0;
         zx_Conn conn = { c->fd };
-        int32_t r = zx_Router_serve_5fone_5fwith_5fhead(
+        int32_t r = zxh_serve_head_entry(
             mux, &conn, zxh_conn_served(h), zxh_conn_started(h), &head);
         zx_drop_String(&head);
         if (r >= 0) {

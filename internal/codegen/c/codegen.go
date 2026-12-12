@@ -3595,11 +3595,19 @@ func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 	if !ok {
 		return "0"
 	}
-	disc := g.value(x.Recv) + ".tag"
 	if rt != nil && (rt.Kind == types.Ref || rt.Kind == types.Ptr) {
-		disc = g.value(x.Recv) + "->tag"
+		return "(" + g.value(x.Recv) + "->tag == " + strconv.Itoa(v.Index) + ")"
 	}
-	return "(" + disc + " == " + strconv.Itoa(v.Index) + ")"
+	recv := g.value(x.Recv)
+	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		// The receiver is an owning temporary (`make().is_none()`). Reading
+		// its tag borrows it, but it still has to be destroyed afterwards or
+		// a `Some(String)` payload leaks.
+		tm := g.tmpName()
+		res := g.tmpName()
+		return "({ " + ctype(rt) + " " + tm + " = " + recv + "; bool " + res + " = (" + tm + ".tag == " + strconv.Itoa(v.Index) + "); zx_drop_" + typeMangle(rt) + "(&" + tm + "); " + res + "; })"
+	}
+	return "(" + recv + ".tag == " + strconv.Itoa(v.Index) + ")"
 }
 
 // stringMethodCall emits a builtin `String` method. Borrowing a place passes its

@@ -1,0 +1,139 @@
+// main.zx — the chaos driver.
+//
+//     zexic run examples/minidb
+//     zexic run examples/minidb -- 64      # more seeds
+//
+// Every scenario is: build a 3-node cluster from a seed, run it while the
+// fault injector drops messages, kills nodes and restarts them, then check
+// that the recorded history is linearizable and that the leader's store
+// matches a replay of that history. A seed reproduces a run exactly, so a
+// reported violation is a bug report you can rerun.
+
+use strconv;
+use lincheck;
+use raft;
+use sql;
+use storage;
+
+struct Report {
+    seed: u64, elections: i64, drops: i64, kills: i64, restarts: i64,
+    ops: i64, completed: i64, rows: i64, ok: bool, storeOk: bool,
+}
+
+fn scenario(seed: u64, nodes: i64, steps: i64) -> Report {
+    let mut c = raft::Cluster::new(nodes, seed);
+    let mut t: i64 = 0;
+    while t < steps {
+        c.step(t);
+        t += 1;
+    }
+    c.drain(200);
+    let mut completed: i64 = 0;
+    let mut i: usize = 0;
+    while i < c.history.len() {
+        if c.history[i].done && !c.history[i].failed {
+            completed += 1;
+        }
+        i += 1;
+    }
+    let rows = if nodes > 0 { c.nodes[0].kv.rows() } else { 0 };
+    let ok = lincheck::linearizable(&c.history);
+    // Every node is checked against its own committed log, so a store that
+    // applied a different value than the log says is caught too.
+    let mut keys: Vec<String> = Vec::new();
+    let mut k: i64 = 0;
+    while k < 12 {
+        let mut s = String::from("k");
+        s.push_int(k);
+        keys.push(s);
+        k += 1;
+    }
+    let mut storeOk = true;
+    let mut n: usize = 0;
+    while n < c.nodes.len() {
+        if !lincheck::nodeConsistent(&c.nodes[n], &keys) {
+            storeOk = false;
+        }
+        n += 1;
+    }
+    return Report {
+        seed: seed, elections: c.elections, drops: c.drops, kills: c.kills,
+        restarts: c.restarts, ops: c.ops, completed: completed, rows: rows,
+        ok: ok, storeOk: storeOk,
+    };
+}
+
+// smoke proves the SQL parser and the LSM storage engine with a
+// deterministic run before any chaos is injected.
+fn smoke() {
+    let q = sql::parse(sql::insertSql("alpha", "one").as_str());
+    if !q.ok || q.kind != 1 || q.key.as_str() != "alpha" || q.val.as_str() != "one" {
+        panic("SQL INSERT parse failed");
+    }
+    let q = sql::parse(sql::getSql("alpha").as_str());
+    if !q.ok || q.kind != 2 || q.key.as_str() != "alpha" {
+        panic("SQL GET parse failed");
+    }
+    let q = sql::parse(sql::deleteSql("alpha").as_str());
+    if !q.ok || q.kind != 3 || q.key.as_str() != "alpha" {
+        panic("SQL DELETE parse failed");
+    }
+    // A malformed statement is a value, not a crash.
+    if sql::parse("INSERT INTO kv VALUES ('a')").ok {
+        panic("malformed SQL accepted");
+    }
+    let mut lsm = storage::Lsm::new();
+    lsm.put(String::from("b"), String::from("2"));
+    lsm.put(String::from("a"), String::from("1"));
+    lsm.put(String::from("c"), String::from("3"));
+    lsm.del(String::from("b"));
+    if lsm.get("a").is_none() || lsm.get("b").is_some() || lsm.get("c").is_none() {
+        panic("LSM WAL/memtable lookup failed");
+    }
+    if lsm.walLen() != 4 {
+        panic("WAL does not have one record per mutation");
+    }
+}
+
+fn main() -> i32 {
+    smoke();
+    let mut count: i64 = 24;
+    // `-- N` overrides the number of seeds, so the stress level is an
+    // argument rather than an edit.
+    let mut a: i32 = 1;
+    while a < arg_count() {
+        let text = arg_at(a);
+        if text.as_str() == "--" && a + 1 < arg_count() {
+            match strconv::parse_i64(arg_at(a + 1).as_str()) {
+                Some(n) => count = n,
+                None => panic("expected a seed count after --"),
+            }
+        }
+        a += 1;
+    }
+    let mut bad: i64 = 0;
+    let mut seed: u64 = 1;
+    while seed <= count as u64 {
+        let r = scenario(seed, 3, 180);
+        let status: str = if !r.ok {
+            "VIOLATION"
+        } else if !r.storeOk {
+            "STORE-MISMATCH"
+        } else {
+            "linearizable"
+        };
+        println("seed", strconv::format_u64(seed), "elections", strconv::format_i64(r.elections),
+                "drop", strconv::format_i64(r.drops), "kill", strconv::format_i64(r.kills),
+                "restart", strconv::format_i64(r.restarts), "ops", strconv::format_i64(r.ops),
+                "done", strconv::format_i64(r.completed), "rows", strconv::format_i64(r.rows), status);
+        if !r.ok || !r.storeOk {
+            bad += 1;
+        }
+        seed += 1;
+    }
+    if bad != 0 {
+        panic("chaos run found violations");
+    }
+    println("all scenarios linearizable; chaos budget spent");
+    0
+}

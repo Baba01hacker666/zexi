@@ -1,0 +1,217 @@
+// test.zx — the mini database's own test suite, written in Zexi.
+//
+//     zexic run examples/minidb/test.zx
+//
+// Each check increments a counter; a failed one panics with a message, so a
+// non-zero exit means a test failed. The last line is the count, which the
+// Go driver test compares exactly so a silently shrinking suite fails too.
+
+use lincheck;
+use raft;
+use sql;
+use storage;
+
+fn expect(ok: bool, what: str, n: &mut i64) {
+    if ok {
+        *n += 1;
+        return;
+    }
+    panic(what);
+}
+
+// --- SQL parser -----------------------------------------------------------
+
+fn testSql(n: &mut i64) {
+    let q = sql::parse(sql::insertSql("alpha", "one").as_str());
+    expect(q.ok && q.kind == 1 && q.key.as_str() == "alpha" && q.val.as_str() == "one", "insert parses", n);
+    let q = sql::parse(sql::getSql("alpha").as_str());
+    expect(q.ok && q.kind == 2 && q.key.as_str() == "alpha", "get parses", n);
+    let q = sql::parse(sql::deleteSql("alpha").as_str());
+    expect(q.ok && q.kind == 3 && q.key.as_str() == "alpha", "delete parses", n);
+    // Keywords are case-insensitive, as in SQL.
+    let q = sql::parse("insert into KV values ('a', 'b')");
+    expect(q.ok && q.kind == 1, "keywords are case-insensitive", n);
+    // Malformed statements are values, not crashes.
+    expect(!sql::parse("INSERT INTO kv VALUES ('a')").ok, "missing value rejected", n);
+    expect(!sql::parse("GET").ok, "missing key rejected", n);
+    expect(!sql::parse("SELECT * FROM kv").ok, "unknown statement rejected", n);
+    expect(!sql::parse("GET 'a' 'b'").ok, "trailing input rejected", n);
+}
+
+// --- LSM storage ----------------------------------------------------------
+
+fn testStorage(n: &mut i64) {
+    let mut lsm = storage::Lsm::new();
+    lsm.put(String::from("b"), String::from("2"));
+    lsm.put(String::from("a"), String::from("1"));
+    lsm.put(String::from("c"), String::from("3"));
+    expect(lsm.walLen() == 3, "one WAL record per put", n);
+    expect(lsm.get("a").unwrap().as_str() == "1", "memtable read", n);
+    lsm.del(String::from("b"));
+    expect(lsm.walLen() == 4, "a delete is logged too", n);
+    expect(lsm.get("b").is_none(), "delete removes", n);
+
+    // Overwrite, then force a flush by pushing past the threshold: the newest
+    // value must win over the older segment.
+    lsm.put(String::from("a"), String::from("10"));
+    let mut i: i64 = 0;
+    while i < 12 {
+        let mut k = String::from("f");
+        k.push_int(i);
+        lsm.put(k, String::from("x"));
+        i += 1;
+    }
+    expect(lsm.flushes >= 1, "a full memtable flushes to a segment", n);
+    expect(lsm.get("a").unwrap().as_str() == "10", "newest segment shadows older", n);
+    expect(lsm.get("c").unwrap().as_str() == "3", "old segment still readable", n);
+    // A delete that lands in a newer segment must shadow the older put.
+    lsm.del(String::from("c"));
+    i = 0;
+    while i < 10 {
+        let mut k = String::from("g");
+        k.push_int(i);
+        lsm.put(k, String::from("y"));
+        i += 1;
+    }
+    expect(lsm.get("c").is_none(), "tombstone shadows across segments", n);
+    expect(lsm.get("missing").is_none(), "absent key", n);
+}
+
+// --- Raft -----------------------------------------------------------------
+
+fn testRaft(n: &mut i64) {
+    // A single node is its own majority and elects itself.
+    let mut one = raft::Cluster::new(1, 7);
+    let mut t: i64 = 0;
+    // An election timeout is 8 ticks, so the first leader appears after that.
+    while t < 12 {
+        one.step(t);
+        t += 1;
+    }
+    expect(one.leaderId() == 0, "single node elects itself", n);
+    expect(one.history.len() > 0, "single node accepts client ops", n);
+
+    // A 3-node cluster with no chaos still elects exactly one leader and
+    // commits writes; the history it records is linearizable.
+    let mut c = raft::Cluster::new(3, 99);
+    t = 0;
+    while t < 30 {
+        c.step(t);
+        t += 1;
+    }
+    let leader = c.leaderId();
+    expect(leader >= 0, "a leader is elected", n);
+    let mut leaders: i64 = 0;
+    let mut i: usize = 0;
+    while i < c.nodes.len() {
+        if c.nodes[i].alive && c.nodes[i].role == 2 {
+            leaders += 1;
+        }
+        i += 1;
+    }
+    expect(leaders == 1, "exactly one leader at a time", n);
+    let mut done: i64 = 0;
+    i = 0;
+    while i < c.history.len() {
+        if c.history[i].done && !c.history[i].failed {
+            done += 1;
+        }
+        i += 1;
+    }
+    expect(done > 0, "writes commit", n);
+    expect(lincheck::linearizable(&c.history), "a clean run is linearizable", n);
+
+    // The leader's log is replicated: every node's committed prefix agrees
+    // with the leader's entry at the same index.
+    let mut j: usize = 0;
+    while j < c.nodes.len() {
+        let commit = c.nodes[j].commit;
+        let mut k: i64 = 0;
+        while k < commit {
+            let a = &c.nodes[leader as usize].log[k as usize];
+            let b = &c.nodes[j].log[k as usize];
+            expect(a.term == b.term && a.key.as_str() == b.key.as_str() && a.val.as_str() == b.val.as_str(), "committed prefix agrees", n);
+            k += 1;
+        }
+        j += 1;
+    }
+
+    // A stale follower is repaired: truncate node 1's log to a short prefix,
+    // then keep ticking; its log must catch up to the leader's committed one.
+    c.nodes[1].log.truncate(2);
+    c.nodes[1].matched[1] = 0;
+    c.nodes[1].next[1] = 1;
+    t = 0;
+    while t < 30 {
+        c.step(100 + t);
+        t += 1;
+    }
+    let target = c.nodes[leader as usize].commit;
+    expect(c.nodes[1].log.len() as i64 >= target, "a stale follower catches up", n);
+}
+
+// --- linearizability checker ----------------------------------------------
+
+fn testLincheck(n: &mut i64) {
+    // A history that is linearizable: put then read back.
+    let mut good: Vec<raft::HOp> = Vec::new();
+    good.push(raft::HOp { start: 0, end: 1, kind: 1, key: String::from("k"), val: String::from("a"), result: String::from(""), done: true, idx: 1, term: 1, failed: false });
+    good.push(raft::HOp { start: 2, end: 3, kind: 2, key: String::from("k"), val: String::from(""), result: String::from("a"), done: true, idx: 0, term: 0, failed: false });
+    expect(lincheck::linearizable(&good), "put/read history is linearizable", n);
+
+    // A read that returns a value nobody wrote must fail the check.
+    let mut bad: Vec<raft::HOp> = Vec::new();
+    bad.push(raft::HOp { start: 0, end: 1, kind: 1, key: String::from("k"), val: String::from("a"), result: String::from(""), done: true, idx: 1, term: 1, failed: false });
+    bad.push(raft::HOp { start: 2, end: 3, kind: 2, key: String::from("k"), val: String::from(""), result: String::from("b"), done: true, idx: 0, term: 0, failed: false });
+    expect(!lincheck::linearizable(&bad), "a read of an unwritten value fails", n);
+
+    // A read that misses a completed delete must fail too: this is the bug
+    // the first chaos run found.
+    let mut stale: Vec<raft::HOp> = Vec::new();
+    stale.push(raft::HOp { start: 0, end: 1, kind: 1, key: String::from("k"), val: String::from("a"), result: String::from(""), done: true, idx: 1, term: 1, failed: false });
+    stale.push(raft::HOp { start: 2, end: 3, kind: 3, key: String::from("k"), val: String::from(""), result: String::from(""), done: true, idx: 2, term: 1, failed: false });
+    stale.push(raft::HOp { start: 4, end: 5, kind: 2, key: String::from("k"), val: String::from(""), result: String::from("a"), done: true, idx: 0, term: 0, failed: false });
+    expect(!lincheck::linearizable(&stale), "a read after a delete must see it", n);
+
+    // An overlapping write/read pair may be ordered either way.
+    let mut overlap: Vec<raft::HOp> = Vec::new();
+    overlap.push(raft::HOp { start: 0, end: 5, kind: 1, key: String::from("k"), val: String::from("a"), result: String::from(""), done: true, idx: 1, term: 1, failed: false });
+    overlap.push(raft::HOp { start: 1, end: 2, kind: 2, key: String::from("k"), val: String::from(""), result: String::from("-"), done: true, idx: 0, term: 0, failed: false });
+    expect(lincheck::linearizable(&overlap), "an overlapping read may precede the write", n);
+}
+
+// --- store consistency ----------------------------------------------------
+
+fn testStoreCheck(n: &mut i64) {
+    let mut c = raft::Cluster::new(1, 5);
+    let mut t: i64 = 0;
+    while t < 20 {
+        c.step(t);
+        t += 1;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut k: i64 = 0;
+    while k < 12 {
+        let mut s = String::from("k");
+        s.push_int(k);
+        keys.push(s);
+        k += 1;
+    }
+    expect(lincheck::nodeConsistent(&c.nodes[0], &keys), "a clean node matches its log", n);
+    // Corrupt the store: the check must notice.
+    c.nodes[0].kv.put(String::from("k0"), String::from("corrupted"));
+    let mut ks: Vec<String> = Vec::new();
+    ks.push(String::from("k0"));
+    expect(!lincheck::nodeConsistent(&c.nodes[0], &ks), "a corrupted store is caught", n);
+}
+
+fn main() -> i32 {
+    let mut n: i64 = 0;
+    testSql(&mut n);
+    testStorage(&mut n);
+    testRaft(&mut n);
+    testLincheck(&mut n);
+    testStoreCheck(&mut n);
+    println("minidb tests:", n, "passed");
+    0
+}

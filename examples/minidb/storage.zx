@@ -1,0 +1,141 @@
+// storage.zx — the per-node storage engine.
+//
+// An LSM-style store: every mutation is appended to a write-ahead log before
+// it reaches the memtable, and a memtable that grows past a threshold flushes
+// into an immutable, key-sorted segment. A read checks the memtable first and
+// then each segment from newest to oldest with a binary search, so a later
+// value shadows an older one.
+
+pub struct Row { pub key: String, pub val: String, pub deleted: bool }
+
+pub fn cloneRow(r: &Row) -> Row {
+    return Row { key: r.key.clone(), val: r.val.clone(), deleted: r.deleted };
+}
+
+pub fn cloneRows(src: &Vec<Row>) -> Vec<Row> {
+    let mut out: Vec<Row> = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(cloneRow(&src[i]));
+        i += 1;
+    }
+    return out;
+}
+
+// FLUSH_AT is how many live memtable entries trigger a segment flush.
+const FLUSH_AT: usize = 8;
+
+pub struct Lsm {
+    mem: HashMap<String, Row>,
+    wal: Vec<String>,
+    segs: Vec<Vec<Row>>,
+    pub flushes: i64,
+    pub walBytes: i64,
+}
+
+impl Lsm {
+    pub fn new() -> Lsm {
+        return Lsm { mem: HashMap::new(), wal: Vec::new(), segs: Vec::new(), flushes: 0, walBytes: 0 };
+    }
+    pub fn walPut(&mut self, k: str, v: str) {
+        let mut s = String::from("P ");
+        s.push_str(k, " ", v);
+        self.walBytes += s.len() as i64;
+        self.wal.push(s);
+    }
+    pub fn walDel(&mut self, k: str) {
+        let mut s = String::from("D ");
+        s.push_str(k);
+        self.walBytes += s.len() as i64;
+        self.wal.push(s);
+    }
+    pub fn put(&mut self, k: String, v: String) {
+        // Write ahead: the log record exists before the memtable changes.
+        self.walPut(k.as_str(), v.as_str());
+        let key = k.clone();
+        self.mem.insert(k, Row { key: key, val: v, deleted: false });
+        self.flushMaybe();
+    }
+    pub fn del(&mut self, k: String) {
+        self.walDel(k.as_str());
+        let key = k.clone();
+        self.mem.insert(k, Row { key: key, val: String::from(""), deleted: true });
+        self.flushMaybe();
+    }
+    fn flushMaybe(&mut self) {
+        if self.mem.len() < FLUSH_AT {
+            return;
+        }
+        let keys = self.mem.keys_vec();
+        let mut rows: Vec<Row> = Vec::new();
+        let mut i: usize = 0;
+        while i < keys.len() {
+            match self.mem.remove(keys[i].clone()) {
+                Some(r) => rows.push(r),
+                None => {},
+            }
+            i += 1;
+        }
+        // Insertion sort: a segment is small by construction, and this keeps
+        // the engine independent of the sort module's slice signatures.
+        i = 1;
+        while i < rows.len() {
+            let cur = cloneRow(&rows[i]);
+            let mut j = i;
+            while j > 0 && rows[j - 1].key.as_str() > cur.key.as_str() {
+                rows[j] = cloneRow(&rows[j - 1]);
+                j -= 1;
+            }
+            rows[j] = cur;
+            i += 1;
+        }
+        self.segs.push(rows);
+        self.flushes += 1;
+    }
+    pub fn get(&self, k: str) -> Option<String> {
+        match self.mem.get_str(k) {
+            Some(r) => {
+                if r.deleted {
+                    return None;
+                }
+                return Some(r.val.clone());
+            },
+            None => {},
+        }
+        // Newest segment first: a later value shadows an older one.
+        let mut s = self.segs.len();
+        while s > 0 {
+            s -= 1;
+            let seg = &self.segs[s];
+            let mut lo: usize = 0;
+            let mut hi: usize = seg.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if seg[mid].key.as_str() < k {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < seg.len() && seg[lo].key.as_str() == k {
+                if seg[lo].deleted {
+                    return None;
+                }
+                return Some(seg[lo].val.clone());
+            }
+        }
+        return None;
+    }
+    pub fn rows(&self) -> i64 {
+        let mut n = self.mem.len() as i64;
+        let mut i: usize = 0;
+        while i < self.segs.len() {
+            n += self.segs[i].len() as i64;
+            i += 1;
+        }
+        return n;
+    }
+    pub fn walLen(&self) -> i64 {
+        return self.wal.len() as i64;
+    }
+}

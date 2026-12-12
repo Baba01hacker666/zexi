@@ -1,0 +1,588 @@
+// raft.zx — Raft-style replication: terms, votes, heartbeats, majority
+// commit, and log repair on a follower's next index.
+//
+// The cluster is a value, not a set of threads: every node is a state
+// machine, every message is an element of a queue, and a tick advances the
+// whole cluster one step. That makes a run a pure function of its seed.
+
+use storage;
+use sql;
+
+// Log entry op: 1 put, 2 delete.
+pub struct Entry { pub term: i64, pub op: i64, pub key: String, pub val: String }
+
+pub fn cloneEntry(e: &Entry) -> Entry {
+    return Entry { term: e.term, op: e.op, key: e.key.clone(), val: e.val.clone() };
+}
+
+// Message type: 1 RequestVote, 2 VoteReply, 3 AppendEntries, 4 AppendReply.
+pub struct Msg {
+    pub from: i64, pub to: i64, pub typ: i64, pub term: i64, pub ok: bool,
+    pub prev: i64, pub prevTerm: i64, pub last: i64, pub lastTerm: i64,
+    pub entries: Vec<Entry>, pub commit: i64, pub idx: i64,
+}
+
+// Role: 0 follower, 1 candidate, 2 leader.
+pub struct Node {
+    pub id: i64, pub alive: bool, pub role: i64, pub term: i64, pub vote: i64, pub votes: i64,
+    pub log: Vec<Entry>, pub commit: i64, pub applied: i64, pub heartbeat: i64,
+    pub next: Vec<i64>, pub matched: Vec<i64>, pub ackTick: Vec<i64>, pub kv: storage::Lsm,
+}
+
+// HOp is one client operation as the history records it. `idx`/`term` tie a
+// write to the exact log entry it appended, so a stale entry that is later
+// overwritten is reported as failed rather than completed.
+pub struct HOp {
+    pub start: i64, pub end: i64, pub kind: i64, pub key: String, pub val: String,
+    pub result: String, pub done: bool, pub idx: i64, pub term: i64, pub failed: bool,
+}
+
+pub fn cloneHOp(o: &HOp) -> HOp {
+    return HOp { start: o.start, end: o.end, kind: o.kind, key: o.key.clone(), val: o.val.clone(), result: o.result.clone(), done: o.done, idx: o.idx, term: o.term, failed: o.failed };
+}
+
+// xorshift64*: a deterministic chaos source with no dependencies.
+pub fn nextRand(s: &mut u64) -> u64 {
+    let mut x = *s;
+    x = x ^ (x >> 12);
+    x = x ^ (x << 25);
+    x = x ^ (x >> 27);
+    *s = x;
+    return x * 0x2545F4914F6CDD1D;
+}
+
+fn minI(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+pub struct Cluster {
+    pub nodes: Vec<Node>, pub queue: Vec<Msg>, pub tick: i64, pub rng: u64,
+    pub elections: i64, pub drops: i64, pub kills: i64, pub restarts: i64,
+    pub history: Vec<HOp>, pub ops: i64,
+}
+
+impl Cluster {
+    pub fn new(n: i64, seed: u64) -> Cluster {
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut i: i64 = 0;
+        while i < n {
+            let mut next: Vec<i64> = Vec::new();
+            let mut matched: Vec<i64> = Vec::new();
+            let mut ackTick: Vec<i64> = Vec::new();
+            let mut j: i64 = 0;
+            while j < n {
+                next.push(1);
+                matched.push(0);
+                ackTick.push(-1);
+                j += 1;
+            }
+            nodes.push(Node {
+                id: i, alive: true, role: 0, term: 0, vote: -1, votes: 0,
+                log: Vec::new(), commit: 0, applied: 0, heartbeat: 0,
+                next: next, matched: matched, ackTick: ackTick, kv: storage::Lsm::new(),
+            });
+            i += 1;
+        }
+        return Cluster {
+            nodes: nodes, queue: Vec::new(), tick: 0, rng: seed,
+            elections: 0, drops: 0, kills: 0, restarts: 0,
+            history: Vec::new(), ops: 0,
+        };
+    }
+    pub fn count(&self) -> i64 {
+        return self.nodes.len() as i64;
+    }
+    pub fn majority(&self) -> i64 {
+        return self.count() / 2 + 1;
+    }
+    pub fn aliveCount(&self) -> i64 {
+        let mut n: i64 = 0;
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i].alive {
+                n += 1;
+            }
+            i += 1;
+        }
+        return n;
+    }
+    pub fn leaderId(&self) -> i64 {
+        let mut i: usize = 0;
+        while i < self.nodes.len() {
+            if self.nodes[i].alive && self.nodes[i].role == 2 {
+                return self.nodes[i].id;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+    pub fn lastTerm(&self, id: i64) -> i64 {
+        let node = &self.nodes[id as usize];
+        let n = node.log.len();
+        if n == 0 {
+            return 0;
+        }
+        return node.log[n - 1].term;
+    }
+    pub fn lastIdx(&self, id: i64) -> i64 {
+        return self.nodes[id as usize].log.len() as i64;
+    }
+    fn apply(&mut self, id: i64) {
+        let node = &mut self.nodes[id as usize];
+        while node.applied < node.commit && node.applied < node.log.len() as i64 {
+            let e = cloneEntry(&node.log[node.applied as usize]);
+            if e.op == 1 {
+                node.kv.put(e.key, e.val);
+            } else if e.op == 3 {
+                node.kv.del(e.key);
+            }
+            // op 0 is the no-op a new leader appends; it has no effect.
+            node.applied += 1;
+        }
+    }
+    fn sendVote(&mut self, from: i64, to: i64, term: i64, last: i64, lastTerm: i64) {
+        self.queue.push(Msg {
+            from: from, to: to, typ: 1, term: term, ok: false,
+            prev: 0, prevTerm: 0, last: last, lastTerm: lastTerm,
+            entries: Vec::new(), commit: 0, idx: 0,
+        });
+    }
+    fn sendVoteReply(&mut self, from: i64, to: i64, term: i64, ok: bool) {
+        self.queue.push(Msg {
+            from: from, to: to, typ: 2, term: term, ok: ok,
+            prev: 0, prevTerm: 0, last: 0, lastTerm: 0,
+            entries: Vec::new(), commit: 0, idx: 0,
+        });
+    }
+    fn sendAppend(&mut self, from: i64, to: i64) {
+        let leader = &self.nodes[from as usize];
+        let nxt = leader.next[to as usize];
+        let last = leader.log.len() as i64;
+        let prev = nxt - 1;
+        let prevTerm: i64 = if prev > 0 && prev <= last { leader.log[(prev - 1) as usize].term } else { 0 };
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut k = nxt;
+        while k <= last {
+            entries.push(cloneEntry(&leader.log[(k - 1) as usize]));
+            k += 1;
+        }
+        self.queue.push(Msg {
+            from: from, to: to, typ: 3, term: leader.term, ok: false,
+            prev: prev, prevTerm: prevTerm, last: last, lastTerm: self.lastTerm(from),
+            entries: entries, commit: leader.commit, idx: last,
+        });
+    }
+    fn sendAppendReply(&mut self, from: i64, to: i64, term: i64, ok: bool, idx: i64) {
+        self.queue.push(Msg {
+            from: from, to: to, typ: 4, term: term, ok: ok,
+            prev: 0, prevTerm: 0, last: 0, lastTerm: 0,
+            entries: Vec::new(), commit: 0, idx: idx,
+        });
+    }
+    fn startElection(&mut self, id: i64) {
+        self.elections += 1;
+        {
+            let node = &mut self.nodes[id as usize];
+            node.term += 1;
+            node.role = 1;
+            node.vote = id;
+            node.votes = 1;
+            node.heartbeat = self.tick;
+        }
+        let term = self.nodes[id as usize].term;
+        let last = self.lastIdx(id);
+        let lt = self.lastTerm(id);
+        let mut j: i64 = 0;
+        while j < self.count() {
+            if j != id && self.nodes[j as usize].alive {
+                self.sendVote(id, j, term, last, lt);
+            }
+            j += 1;
+        }
+        // A single-node cluster elects itself immediately.
+        if self.majority() == 1 {
+            self.becomeLeader(id);
+        }
+    }
+    fn becomeLeader(&mut self, id: i64) {
+        {
+            let node = &mut self.nodes[id as usize];
+            node.role = 2;
+            node.heartbeat = self.tick;
+            // A leader appends a no-op of its own term. Until that entry is
+            // committed, the leader cannot be sure it is not deposed, so it
+            // must not answer reads (the Raft read rule).
+            let term = node.term;
+            node.log.push(Entry { term: term, op: 0, key: String::from(""), val: String::from("") });
+        }
+        let last = self.lastIdx(id);
+        let mut j: i64 = 0;
+        while j < self.count() {
+            self.nodes[id as usize].next[j as usize] = last + 1;
+            // The leader already holds every entry in its log, so its own
+            // match index is the last one rather than zero.
+            self.nodes[id as usize].matched[j as usize] = if j == id { last } else { 0 };
+            j += 1;
+        }
+        self.advanceCommit(id);
+    }
+    fn advanceCommit(&mut self, id: i64) {
+        let mut matches: Vec<i64> = Vec::new();
+        let mut j: usize = 0;
+        while j < self.nodes.len() {
+            if self.nodes[j].alive {
+                matches.push(self.nodes[id as usize].matched[j]);
+            }
+            j += 1;
+        }
+        // Selection sort, descending: the median of the quorum set is the
+        // highest index that a majority has.
+        j = 1;
+        while j < matches.len() {
+            let v = matches[j];
+            let mut k = j;
+            while k > 0 && matches[k - 1] < v {
+                matches[k] = matches[k - 1];
+                k -= 1;
+            }
+            matches[k] = v;
+            j += 1;
+        }
+        let maj = self.majority() as usize;
+        if matches.len() >= maj {
+            let candidate = matches[maj - 1];
+            let last = self.lastIdx(id);
+            if candidate > self.nodes[id as usize].commit && candidate <= last {
+                // Only an entry from the leader's own term may be committed
+                // by counting replicas (the Raft commit rule).
+                if self.nodes[id as usize].log[(candidate - 1) as usize].term == self.nodes[id as usize].term {
+                    self.nodes[id as usize].commit = candidate;
+                    self.apply(id);
+                    self.resolvePending(id);
+                }
+            }
+        }
+    }
+    fn resolvePending(&mut self, id: i64) {
+        let node = &self.nodes[id as usize];
+        let commit = node.commit;
+        let mut i: usize = 0;
+        while i < self.history.len() {
+            let o = &self.history[i];
+            if o.done || o.failed || o.idx <= 0 || o.idx > commit {
+                i += 1;
+                continue;
+            }
+            // A write only completes if the entry appended for it is still at
+            // that index. An uncommitted entry from a deposed leader can be
+            // overwritten; its client saw a failure instead.
+            let e = &node.log[(o.idx - 1) as usize];
+            if e.term == o.term && e.key.as_str() == o.key.as_str() && e.val.as_str() == o.val.as_str() {
+                self.history[i].done = true;
+                self.history[i].end = self.tick;
+            } else {
+                self.history[i].failed = true;
+            }
+            i += 1;
+        }
+    }
+    // resolveReads is the ReadIndex rule: a read is answered only once a
+    // majority has acknowledged the leader after the read was issued, at an
+    // index at least as high as the commit index the read saw. Without it a
+    // partitioned old leader would keep answering from stale state.
+    fn resolveReads(&mut self, id: i64) {
+        if self.nodes[id as usize].role != 2 {
+            return;
+        }
+        let term = self.nodes[id as usize].term;
+        let mut i: usize = 0;
+        while i < self.history.len() {
+            let o = &self.history[i];
+            if o.done || o.failed || o.kind != 2 || o.term != term {
+                i += 1;
+                continue;
+            }
+            let idx = o.idx;
+            let start = o.start;
+            let mut acks: i64 = 1;
+            let mut j: usize = 0;
+            while j < self.nodes.len() {
+                if j != id as usize && self.nodes[j].alive && self.nodes[id as usize].ackTick[j] >= start && self.nodes[id as usize].matched[j] >= idx {
+                    acks += 1;
+                }
+                j += 1;
+            }
+            if acks >= self.majority() {
+                let res = match self.nodes[id as usize].kv.get(o.key.as_str()) {
+                    Some(v) => v,
+                    None => String::from("-"),
+                };
+                self.history[i].result = res;
+                self.history[i].done = true;
+                self.history[i].end = self.tick;
+            }
+            i += 1;
+        }
+    }
+    fn onVote(&mut self, m: &Msg) {
+        let me = &mut self.nodes[m.to as usize];
+        if !me.alive {
+            return;
+        }
+        if m.term > me.term {
+            me.term = m.term;
+            me.role = 0;
+            me.vote = -1;
+            me.heartbeat = self.tick;
+        }
+        let myLast = me.log.len() as i64;
+        let myTerm: i64 = if myLast == 0 { 0 } else { me.log[(myLast - 1) as usize].term };
+        // The election restriction: the last log TERM decides first, and only
+        // then the length. Comparing length first (the obvious-looking order)
+        // lets a candidate with a longer log but an older last term win and
+        // lose a committed entry.
+        let upToDate = m.lastTerm > myTerm || (m.lastTerm == myTerm && m.last >= myLast);
+        let grant = m.term == me.term
+            && (me.vote == -1 || me.vote == m.from)
+            && upToDate;
+        if grant {
+            me.vote = m.from;
+            me.heartbeat = self.tick;
+        }
+        let term = me.term;
+        self.sendVoteReply(m.to, m.from, term, grant);
+    }
+    fn onVoteReply(&mut self, m: &Msg) {
+        let me = &mut self.nodes[m.to as usize];
+        if !me.alive || me.role != 1 || m.term != me.term || !m.ok {
+            return;
+        }
+        me.votes += 1;
+        if me.votes >= self.majority() {
+            self.becomeLeader(m.to);
+        }
+    }
+    fn onAppend(&mut self, m: &Msg) {
+        let me = &mut self.nodes[m.to as usize];
+        if !me.alive {
+            return;
+        }
+        let mut ok = false;
+        let mut idx = me.log.len() as i64;
+        if m.term >= me.term {
+            me.term = m.term;
+            me.role = 0;
+            me.heartbeat = self.tick;
+            if m.prev == 0 || (m.prev <= me.log.len() as i64 && me.log[(m.prev - 1) as usize].term == m.prevTerm) {
+                // Keep committed entries, replace anything after the match.
+                while me.log.len() as i64 > m.prev && me.log.len() as i64 > me.commit {
+                    me.log.pop();
+                }
+                let mut i: usize = 0;
+                while i < m.entries.len() {
+                    me.log.push(cloneEntry(&m.entries[i]));
+                    i += 1;
+                }
+                idx = me.log.len() as i64;
+                let c = minI(m.commit, idx);
+                if c > me.commit {
+                    me.commit = c;
+                    self.apply(m.to);
+                }
+                ok = true;
+            }
+        }
+        self.sendAppendReply(m.to, m.from, me.term, ok, idx);
+    }
+    fn onAppendReply(&mut self, m: &Msg) {
+        let me = &mut self.nodes[m.to as usize];
+        if !me.alive || me.role != 2 || m.term != me.term {
+            return;
+        }
+        let from = m.from as usize;
+        if m.ok {
+            me.matched[from] = m.idx;
+            me.next[from] = m.idx + 1;
+            me.ackTick[from] = self.tick;
+            self.advanceCommit(m.to);
+            self.resolveReads(m.to);
+        } else if me.next[from] > 1 {
+            me.next[from] -= 1;
+        }
+    }
+    pub fn deliver(&mut self) {
+        let mut i: usize = 0;
+        while i < self.queue.len() {
+            let m = self.queue.remove(0);
+            if !self.nodes[m.to as usize].alive || !self.nodes[m.from as usize].alive {
+                i += 1;
+                continue;
+            }
+            if m.typ == 1 {
+                self.onVote(&m);
+            } else if m.typ == 2 {
+                self.onVoteReply(&m);
+            } else if m.typ == 3 {
+                self.onAppend(&m);
+            } else if m.typ == 4 {
+                self.onAppendReply(&m);
+            }
+            i += 1;
+        }
+    }
+    fn tickNodes(&mut self) {
+        let mut i: i64 = 0;
+        while i < self.count() {
+            if self.nodes[i as usize].alive {
+                let role = self.nodes[i as usize].role;
+                let last = self.nodes[i as usize].heartbeat;
+                // Randomized election timeouts (7 + id) are what stop every
+                // follower from campaigning in the same tick forever.
+                if role != 2 && self.tick - last > 7 + i {
+                    self.startElection(i);
+                } else if role == 2 {
+                    let mut j: i64 = 0;
+                    while j < self.count() {
+                        if j != i && self.nodes[j as usize].alive {
+                            self.sendAppend(i, j);
+                        }
+                        j += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    fn fault(&mut self) {
+        let r = nextRand(&mut self.rng) % 100;
+        if r < 9 && self.queue.len() > 0 {
+            let k = (nextRand(&mut self.rng) as usize) % self.queue.len();
+            self.queue.remove(k);
+            self.drops += 1;
+        } else if r >= 9 && r < 13 && self.aliveCount() > self.majority() {
+            let mut k = (nextRand(&mut self.rng) as usize) % self.nodes.len();
+            while !self.nodes[k].alive {
+                k = (k + 1) % self.nodes.len();
+            }
+            self.nodes[k].alive = false;
+            self.nodes[k].role = 0;
+            self.nodes[k].vote = -1;
+            self.kills += 1;
+        } else if r >= 13 && r < 18 {
+            let mut dead: i64 = -1;
+            let mut i: usize = 0;
+            while i < self.nodes.len() {
+                if !self.nodes[i].alive {
+                    dead = i as i64;
+                    break;
+                }
+                i += 1;
+            }
+            if dead >= 0 {
+                self.nodes[dead as usize].alive = true;
+                self.nodes[dead as usize].role = 0;
+                self.nodes[dead as usize].vote = -1;
+                self.nodes[dead as usize].heartbeat = self.tick;
+                self.restarts += 1;
+            }
+        }
+    }
+    fn clientStep(&mut self) {
+        let leader = self.leaderId();
+        if leader < 0 {
+            return;
+        }
+        let r = nextRand(&mut self.rng);
+        let nkey = 12;
+        let k = (r % nkey) as i64;
+        let key = String::from("k") + fmt_i64(k).as_str();
+        let choice = (r / nkey) % 5;
+        let mut text = String::from("");
+        if choice < 3 {
+            let val = String::from("v") + fmt_i64(((r / 60) % 100) as i64).as_str();
+            text = sql::insertSql(key.as_str(), val.as_str());
+        } else if choice == 3 {
+            text = sql::getSql(key.as_str());
+        } else {
+            text = sql::deleteSql(key.as_str());
+        }
+        let q = sql::parse(text.as_str());
+        if !q.ok {
+            panic("SQL parser rejected a generated statement");
+        }
+        self.ops += 1;
+        if q.kind == 2 {
+            // A read is served by the leader from applied (committed) state,
+            // but only once the leader has committed an entry of its own
+            // term: a deposed leader that has not heard the news yet would
+            // otherwise answer from stale state.
+            let node = &self.nodes[leader as usize];
+            if node.commit == 0 || node.log[(node.commit - 1) as usize].term != node.term {
+                return;
+            }
+            // Issue the read at the current commit index and ask the
+            // followers to acknowledge; resolveReads answers it once a
+            // majority has.
+            let readIdx = node.commit;
+            let readTerm = node.term;
+            self.history.push(HOp {
+                start: self.tick, end: self.tick, kind: 2,
+                key: q.key, val: String::from(""), result: String::from(""),
+                done: false, idx: readIdx, term: readTerm, failed: false,
+            });
+            let mut j: i64 = 0;
+            while j < self.count() {
+                if j != leader && self.nodes[j as usize].alive {
+                    self.sendAppend(leader, j);
+                }
+                j += 1;
+            }
+            self.resolveReads(leader);
+            return;
+        }
+        // A write is appended to the leader's log (the write-ahead record for
+        // replication) and completes only once a majority commits it.
+        let node = &mut self.nodes[leader as usize];
+        let op = q.kind;
+        let term = node.term;
+        node.log.push(Entry { term: term, op: op, key: q.key.clone(), val: q.val.clone() });
+        let idx = node.log.len() as i64;
+        self.history.push(HOp {
+            start: self.tick, end: self.tick, kind: op,
+            key: q.key, val: q.val, result: String::from(""),
+            done: false, idx: idx, term: term, failed: false,
+        });
+        self.advanceCommit(leader);
+    }
+    // step runs one tick: chaos, delivery, node timeouts, and a client
+    // operation every third tick.
+    pub fn step(&mut self, t: i64) {
+        self.tick = t;
+        self.fault();
+        self.deliver();
+        self.tickNodes();
+        if t % 3 == 0 {
+            self.clientStep();
+        }
+    }
+    // drain flushes messages still in flight after the last tick.
+    pub fn drain(&mut self, limit: i64) -> i64 {
+        let mut extra: i64 = 0;
+        while self.queue.len() > 0 && extra < limit {
+            self.tick = self.tick + 1;
+            self.deliver();
+            self.tickNodes();
+            extra += 1;
+        }
+        return extra;
+    }
+}
+
+fn fmt_i64(n: i64) -> String {
+    let mut s = String::from("");
+    s.push_int(n);
+    return s;
+}
