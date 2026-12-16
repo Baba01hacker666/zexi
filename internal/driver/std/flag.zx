@@ -130,6 +130,11 @@ void zxf_parse(void) {
         if (!arg || arg[0] != '-' || !arg[1]) break; /* first positional stops parsing */
         char *name = arg + 1;
         if (name[0] == '-') name++;
+        /* Split --name=value on a private copy: mutating argv breaks later
+         * consumers such as arg_at() and positional-argument scanners. */
+        char name_copy[256];
+        snprintf(name_copy, sizeof(name_copy), "%s", name);
+        name = name_copy;
         if (strcmp(name, "h") == 0 || strcmp(name, "help") == 0) {
             zxf_usage();
             break;

@@ -83,6 +83,8 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../tests/slices.zx",
 		"../../tests/ref_array.zx",
 		"../../tests/std_bytes.zx",
+		"../../tests/byte_std.zx",
+		"../../tests/flag_args.zx",
 		"../../tests/fstring_nested.zx",
 		"../../tests/prelude_methods.zx",
 		"../../tests/c_body.zx",
@@ -705,6 +707,12 @@ func TestRunPrograms(t *testing.T) {
 			}, "\n"),
 		},
 		{
+			file: "../../tests/byte_std.zx",
+			want: strings.Join([]string{
+				"true", "false", "-1", "2", "5", "-1", "true", "true", "2", "0", "true", "true", "7", "",
+			}, "\n"),
+		},
+		{
 			file: "../../tests/web_template.zx",
 			want: strings.Join([]string{
 				"<!doctype html><html><body><p>hi Tom</p><footer>2026</footer></body></html>",
@@ -786,6 +794,29 @@ func TestRunPrograms(t *testing.T) {
 				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFlagParsePreservesArgv(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	out := filepath.Join(t.TempDir(), "flag-args")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build("../../tests/flag_args.zx", out, testOptions(), em); !ok {
+		t.Fatal("build failed")
+	}
+	raw, err := exec.Command(out, "--n=7", "keep-this-argument").Output()
+	if err != nil {
+		t.Fatalf("running flag test program: %v", err)
+	}
+	want := "7\n--n=7\nkeep-this-argument\n"
+	if string(raw) != want {
+		t.Fatalf("argv was changed by flag parsing\n got: %q\nwant: %q", raw, want)
 	}
 }
 

@@ -353,7 +353,24 @@ fn main() {
 }
 ```
 
-## 16.8 `fmt`, `text`, `codec`, `math`, `random`, `regex`
+## 16.8 `fmt`, `text`, `bytes`, `codec`, `math`, `random`, `regex`
+
+`bytes` is the byte-slice counterpart to `text`; it models the most common
+operations from Go's `bytes` package without converting binary data to text:
+
+| API | Behavior |
+| --- | --- |
+| `equal(a, b)` | exact byte equality |
+| `compare(a, b)` | unsigned lexicographic comparison (`-1`, `0`, or `1`) |
+| `index(hay, needle)`, `last_index(hay, needle)` | first / last byte offset, or `-1` |
+| `contains(hay, needle)` | whether the byte sequence occurs |
+| `count(hay, needle)` | number of non-overlapping matches |
+| `has_prefix(hay, prefix)`, `has_suffix(hay, suffix)` | byte-prefix / suffix tests |
+
+All functions take borrowed `&[u8]`, handle embedded NUL bytes, and return byte
+offsets. Empty-needle behavior is explicit in the API comments in
+[`std/bytes.zx`](../internal/driver/std/bytes.zx): `index` is `0`, `last_index`
+is the haystack length, and `count` is `0`.
 
 | module | functions |
 | --- | --- |
