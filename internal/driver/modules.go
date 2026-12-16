@@ -33,6 +33,7 @@ import (
 // names make imports read naturally: `import http.server;`, `use io::fs;`, and
 // `use std::http::client;` all select their backing module.
 var stdModuleAliases = map[string]string{
+	"bytes":        "bytes",
 	"codec":        "codec",
 	"fmt":          "fmt",
 	"fs":           "fs",

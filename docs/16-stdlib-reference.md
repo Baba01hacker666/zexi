@@ -274,20 +274,28 @@ fail.
 
 | module | functions |
 | --- | --- |
-| `sys` | `errno`, `error_string(code)`, `error_of(code)`, `message(e)`, `read_fd`, `write_fd`, `open_read`, `open_write`, `open_append`, `close_fd`, `file_size`, `path_kind`, `write_str_fd`, `remove_path_status`, `env_get`, `env_has`, `env_or`, `env_set`, `env_unset`, `time_ms`, `time_s`, `mono_ms`, `sleep_ms`, `pid`, `millis_since`, `cwd`, `hostname`, `home_dir`, `temp_dir`, `chdir`, `mkdir`, `remove_path`, `rename_path`, `cpu_count` |
-| `io` | `read_byte`, `read_line`, `read_line_into`, `read_all`, `write(&[u8])`, `write_err(&[u8])`, `eprint`, `eprintln`, `input(prompt = "")` |
+| `sys` | `errno`, `error_string(code)`, `error_of(code)`, `message(e)`, `read_fd`, `write_fd`, `open_read`, `open_write`, `open_append`, `close_fd`, `file_size`, `path_kind`, `write_str_fd`, `remove_path_status`, `env_get`, `env_has`, `env_or`, `env_set`, `env_unset`, `time_ms`, `time_s`, `mono_ms`, `sleep_ms`, `pid`, `millis_since`, `cwd`, `hostname`, `home_dir`, `temp_dir`, `chdir`, `mkdir`, `remove_path`, `rename_path`, `cpu_count`; `MAX_BYTES` (32 MiB whole-input ceiling) |
+| `io` | `read_byte`, `read_line_opt`, `read_line`, `read_line_into`, `read_all`, `write(&[u8])`, `write_err(&[u8])`, `eprint`, `eprintln`, `input(prompt = "")` |
 | `fs` | path helpers: `exists`, `is_file`, `is_dir`, `is_symlink`, `file_len`, `read`, `write(path, &[u8])`, `write_str`, `append`, `copy`, `remove`, `remove_dir_all`, `rename`, `list_dir`, `read_dir`, `create_dir`, `create_dir_all`, `metadata`, `permissions`, `set_permissions`, `modified_ms`, `truncate`, `touch`, `symlink`, `hard_link`, `read_link`, `canonicalize`, `open`, `create`, `open_rw`, `open_append`; `File` handles: `read`, `read_to_end`, `write`, `write_str`, `seek`, `tell`, `size`, `truncate`, `sync`, `close`, `fd`; types `Metadata`, `DirEntry`, `FileKind`, constants `MAX_BYTES`, `SEEK_SET/CUR/END` |
 
 Standard input is buffered in an 8 KiB window shared by `read_byte`,
-`read_line`, and `read_all`: reading a long file line by line costs one read
-syscall per window, not one per byte. The reader is process-global, so do not
-call it concurrently from several threads.
+`read_line_opt`, `read_line`, and `read_all`: reading a long file line by line
+costs one read syscall per window, not one per byte. `read_line_opt` returns
+`Ok(None)` only when EOF occurs before any byte of a new line; `Ok(Some(""))`
+represents an actual blank line, and a final unterminated line is returned as
+`Some`. `read_line` keeps the older convenience behavior of representing EOF
+as an empty string. The reader is process-global, so do not call it
+concurrently from several threads.
 
 `IoError` is `Eof`, `Interrupted`, `NotFound`, `Permission`, `IsDir`,
 `TooLarge`, or `Other(errno)`. `sys` also exports the errno constants `EINTR`,
-`EIO`, `ENOENT`, `EACCES`, and `EISDIR`. Reads and writes are capped at
-`fs::MAX_BYTES` (32 MiB) and preserve embedded NUL bytes: an empty file is
-`Ok("")` and a missing one is `Err(IoError::NotFound)`.
+`EIO`, `ENOENT`, `EACCES`, and `EISDIR`. Whole-input helpers and whole-file
+operations (`io::read_all`, `fs::read`, `fs::write`, `fs::copy`,
+`File::read_to_end`) cap data at `fs::MAX_BYTES` / `sys::MAX_BYTES` (32 MiB) and
+preserve embedded NUL bytes: an empty file is `Ok("")` and a missing one is
+`Err(IoError::NotFound)`. The 8 KiB input window is only a per-read chunk, not a
+total-size limit. Stream larger files by repeatedly calling `sys::read_fd` (or
+use `bufio::Reader`) so memory stays bounded by your own processing buffers.
 
 ```zx
 use fs;
@@ -353,7 +361,24 @@ fn main() {
 }
 ```
 
-## 16.8 `fmt`, `text`, `codec`, `math`, `random`, `regex`
+## 16.8 `fmt`, `text`, `bytes`, `codec`, `math`, `random`, `regex`
+
+`bytes` is the byte-slice counterpart to `text`; it models the most common
+operations from Go's `bytes` package without converting binary data to text:
+
+| API | Behavior |
+| --- | --- |
+| `equal(a, b)` | exact byte equality |
+| `compare(a, b)` | unsigned lexicographic comparison (`-1`, `0`, or `1`) |
+| `index(hay, needle)`, `last_index(hay, needle)` | first / last byte offset, or `-1` |
+| `contains(hay, needle)` | whether the byte sequence occurs |
+| `count(hay, needle)` | number of non-overlapping matches |
+| `has_prefix(hay, prefix)`, `has_suffix(hay, suffix)` | byte-prefix / suffix tests |
+
+All functions take borrowed `&[u8]`, handle embedded NUL bytes, and return byte
+offsets. Empty-needle behavior is explicit in the API comments in
+[`std/bytes.zx`](../internal/driver/std/bytes.zx): `index` is `0`, `last_index`
+is the haystack length, and `count` is `0`.
 
 | module | functions |
 | --- | --- |

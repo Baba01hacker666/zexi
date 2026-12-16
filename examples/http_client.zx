@@ -1,32 +1,32 @@
 // examples/http_client.zx
 //
-// An HTTP client written in Zexi: it fetches a URL and prints the status and
-// body. Run it against an example server:
+// A small client using the URL-based standard-library API. It accepts an
+// optional URL and checks both transport errors and HTTP status codes.
 //
 //     zexic run examples/http_app.zx                 # terminal 1
 //     zexic run examples/http_client.zx              # terminal 2
+//     zexic run examples/http_client.zx -- http://127.0.0.1:8000/health
 //
-// or point it at any HTTP/1.1 server, e.g.
-//
-//     python3 -m http.server 8080
-//     zexic run examples/http_client.zx
+// For a separate demo server: `python3 -m http.server 8080`, then pass its URL.
 
 use http;
 
 fn main() -> i32 {
-    let host = "127.0.0.1";
-    let port = 9090;
-    let path = "/";
-
-    let resp = http::read_response(host, port, path);
-    if resp.status == 0 {
-        println("request failed (is a server listening on 127.0.0.1:9090?)");
+    let url = if arg_count() > 1 {
+        arg_at(1)
+    } else {
+        String::from("http://127.0.0.1:8000/")
+    };
+    let response = http::get(url.as_str());
+    if response.error.len() > 0 {
+        eprintln("request failed: " + response.error.as_str());
         return 1;
     }
 
-    println("HTTP ", resp.status);
-    println("reason: ", resp.reason);
-    println("body: ", resp.body.trim());
-
+    println("HTTP", response.status, response.reason);
+    println(response.body.trim());
+    if !response.ok() {
+        return 1;
+    }
     0
 }

@@ -1,0 +1,13 @@
+use io;
+
+fn main() -> i32 {
+    let result = io::read_all();
+    match result {
+        Ok(data) => println("ok", data.len()),
+        Err(e) => match e {
+            IoError::TooLarge => println("too-large"),
+            _ => println("read-error"),
+        },
+    }
+    0
+}

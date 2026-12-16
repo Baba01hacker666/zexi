@@ -149,6 +149,60 @@ fn main() {
 }
 ```
 
+### Streaming a file larger than the whole-input limit
+
+The 8 KiB array below is a reusable read chunk, not a cap on file size.
+`fs::read`, `File::read_to_end`, and `io::read_all` collect the entire input and
+therefore stop at `sys::MAX_BYTES` (32 MiB). For larger files, open a descriptor
+and process each chunk before reading the next; memory use stays fixed no
+matter how large the file is. `examples/zxutils/cat.zx` is a complete binary-safe
+streaming example.
+
+<!-- check-only -->
+```zx
+use sys;
+
+fn main() -> i32 {
+    let fd = match sys::open_read(arg_at(1)) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln("open failed: " + sys::message(e));
+            return 1;
+        }
+    };
+    let mut buf: [u8; 8192] = [0; 8192];
+    let mut total: i64 = 0;
+    loop {
+        match sys::read_fd(fd, &mut buf) {
+            Ok(n) => {
+                if n == 0 { break; }
+                // Process buf[0..n] here, then reuse the same fixed buffer.
+                total += n as i64;
+            }
+            Err(e) => {
+                match e {
+                    IoError::Interrupted => { /* retry */ }
+                    _ => {
+                        let ignored = sys::close_fd(fd);
+                        eprintln("read failed: " + sys::message(e));
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    let ignored = sys::close_fd(fd);
+    println("bytes:", total);
+    0
+}
+```
+
+The `sys::read_fd` call may return fewer than 8192 bytes even before EOF; always
+process exactly the returned count and continue until it returns zero. It never
+writes outside the provided slice. `bufio::Reader` provides an 8 KiB cached
+window for line-oriented processing; if a line exceeds the window, assemble
+successive fragments or use chunk reads.
+
 ## 10.4 Regular expressions
 
 `import text.regex;` adds a compact, opt-in regular-expression helper set.

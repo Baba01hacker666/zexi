@@ -83,6 +83,10 @@ func TestTypeCheckExamples(t *testing.T) {
 		"../../tests/slices.zx",
 		"../../tests/ref_array.zx",
 		"../../tests/std_bytes.zx",
+		"../../tests/byte_std.zx",
+		"../../tests/flag_args.zx",
+		"../../tests/io_line_opt.zx",
+		"../../tests/io_read_all_limit.zx",
 		"../../tests/fstring_nested.zx",
 		"../../tests/prelude_methods.zx",
 		"../../tests/c_body.zx",
@@ -705,6 +709,12 @@ func TestRunPrograms(t *testing.T) {
 			}, "\n"),
 		},
 		{
+			file: "../../tests/byte_std.zx",
+			want: strings.Join([]string{
+				"true", "false", "-1", "2", "5", "-1", "true", "true", "2", "0", "true", "true", "7", "",
+			}, "\n"),
+		},
+		{
 			file: "../../tests/web_template.zx",
 			want: strings.Join([]string{
 				"<!doctype html><html><body><p>hi Tom</p><footer>2026</footer></body></html>",
@@ -786,6 +796,88 @@ func TestRunPrograms(t *testing.T) {
 				t.Fatalf("output mismatch\n got: %q\nwant: %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadLineOptionalDistinguishesEmptyAndEOF(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	out := filepath.Join(t.TempDir(), "io-line-opt")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build("../../tests/io_line_opt.zx", out, testOptions(), em); !ok {
+		t.Fatal("build failed")
+	}
+	cmd := exec.Command(out)
+	cmd.Stdin = strings.NewReader("\r\nhello\nlast")
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("running line reader: %v", err)
+	}
+	want := "line: \nline: hello\nline: last\n<eof>\n"
+	if string(raw) != want {
+		t.Fatalf("line/EOF mismatch\n got: %q\nwant: %q", raw, want)
+	}
+}
+
+func TestReadAllLimitExactAndOver(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	const maxBytes = 32 * 1024 * 1024
+	payload := make([]byte, maxBytes+1)
+	out := filepath.Join(t.TempDir(), "read-all-limit")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build("../../tests/io_read_all_limit.zx", out, testOptions(), em); !ok {
+		t.Fatal("build failed")
+	}
+	for _, tc := range []struct {
+		n    int
+		want string
+	}{
+		{maxBytes, "ok 33554432\n"},
+		{maxBytes + 1, "too-large\n"},
+	} {
+		cmd := exec.Command(out)
+		cmd.Stdin = bytes.NewReader(payload[:tc.n])
+		raw, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("read_all with %d input bytes: %v", tc.n, err)
+		}
+		if string(raw) != tc.want {
+			t.Errorf("read_all with %d bytes: got %q, want %q", tc.n, raw, tc.want)
+		}
+	}
+}
+
+func TestFlagParsePreservesArgv(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	out := filepath.Join(t.TempDir(), "flag-args")
+	em := diag.NewEmitter()
+	if _, ok := driver.Build("../../tests/flag_args.zx", out, testOptions(), em); !ok {
+		t.Fatal("build failed")
+	}
+	raw, err := exec.Command(out, "--n=7", "keep-this-argument").Output()
+	if err != nil {
+		t.Fatalf("running flag test program: %v", err)
+	}
+	want := "7\n--n=7\nkeep-this-argument\n"
+	if string(raw) != want {
+		t.Fatalf("argv was changed by flag parsing\n got: %q\nwant: %q", raw, want)
 	}
 }
 
@@ -3218,7 +3310,23 @@ fn main() -> i32 {
         Ok(fd) => {
             let r = Reader::from_fd(fd);
             let mut b: [u8; 8192] = [0; 8192];
-            println(r.read_bytes(&mut b, big as i32));
+            let mut total: i64 = 0;
+            let mut checksum: i64 = 0;
+            loop {
+                let n = r.read_bytes(&mut b, big as i32);
+                if n == 0 { break; }
+                if n < 0 {
+                    println("read error");
+                    break;
+                }
+                let mut i: usize = 0;
+                while i < n as usize {
+                    checksum += b[i] as i64;
+                    i += 1;
+                }
+                total += n;
+            }
+            println(total, checksum);
             r.close();
             sys::close_fd(fd);
         },
@@ -3240,8 +3348,8 @@ fn main() -> i32 {
 	if err != nil {
 		t.Fatalf("running bufio clamp program: %v", err)
 	}
-	if got, want := string(raw), "8192\n"; got != want {
-		t.Fatalf("cap was not clamped to the 8192-byte array\n got: %q\nwant: %q", got, want)
+	if got, want := string(raw), "20006 2400446\n"; got != want {
+		t.Fatalf("clamped reads lost or corrupted data\n got: %q\nwant: %q", got, want)
 	}
 }
 

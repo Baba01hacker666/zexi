@@ -1,38 +1,62 @@
 #!/usr/bin/env zexi
-# guess.zx — a tiny number-guessing game (interactive).
+# guess.zx — an interactive number-guessing game.
 #
 #     zexic run examples/guess.zx
 #
-# Uses the standard library's `io` (read_line) and `random` modules.
+# Demonstrates `io::read_line_opt` (blank line != EOF), `Option`-returning
+# number parsing, and a bounded retry loop.
 
 use io;
 use random;
+use strconv;
+use sys;
 
-fn main() {
-    seed_from_time()
-    let secret = rand_int(1, 100)
-    println("I'm thinking of a number between 1 and 100.")
+fn main() -> i32 {
+    seed_from_time();
+    let secret = rand_int(1, 100);
+    println("I'm thinking of a number between 1 and 100.");
 
-    let mut tries = 0
-    let mut done = false
-    while !done {
-        let mut line = String::new()
-        match input("your guess: ") {
-            Ok(s) => line = s,
-            Err(e) => done = true,
+    let mut tries = 0;
+    while tries < 1000 {
+        io::eprint("your guess: ");
+        let read_result = io::read_line_opt();
+        let maybe_line = match read_result {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln("input failed: " + sys::message(e));
+                return 1;
+            }
+        };
+        let line = match maybe_line {
+            Some(s) => s,
+            None => {
+                println("end of input");
+                return 0;
+            }
+        };
+        let parsed = strconv::parse_i64(line.as_str());
+        let mut valid = true;
+        let guess = match parsed {
+            Some(n) => n,
+            None => {
+                valid = false;
+                0
+            }
+        };
+        if !valid {
+            println("please enter an integer");
+            continue;
         }
-        if done { break }
-        if line.len() == 0 { break }   // end of input (or a blank line)
-        let guess = line.trim().parse_i64()
-        tries += 1
+        tries += 1;
         if guess < secret {
-            println("too low")
+            println("too low");
         } elif guess > secret {
-            println("too high")
+            println("too high");
         } else {
-            println(f"you got it in {tries} tries!")
-            done = true
+            println(f"you got it in {tries} tries!");
+            return 0;
         }
-        if tries >= 1000 { done = true }   // end-of-input safety stop
     }
+    eprintln("stopped after 1000 guesses");
+    return 2;
 }

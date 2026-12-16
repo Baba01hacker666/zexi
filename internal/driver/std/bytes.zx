@@ -1,0 +1,114 @@
+// bytes — byte-slice operations, modeled on Go's bytes package.
+// https://pkg.go.dev/bytes
+//
+// These helpers work on `&[u8]`, not text: NUL, invalid UTF-8, and high bytes
+// are ordinary data. Search results are byte offsets. Empty-needle behavior is
+// explicit in each function's comment, and matches are never Unicode-aware.
+//
+//     use bytes;
+//
+//     let frame: [u8; 4] = [0, 65, 0, 255];
+//     println(bytes::index(&frame, &[0, 255])); // 2
+//
+// The implementation reuses `text::find_bytes` for the shared, bounds-checked
+// search primitive; importing `bytes` adds no C dependency.
+use text;
+
+// equal reports whether a and b contain the same bytes.
+pub fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// compare is lexicographic over unsigned bytes: negative, zero, or positive.
+pub fn compare(a: &[u8], b: &[u8]) -> i32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < n {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return -1;
+    }
+    if a.len() > b.len() {
+        return 1;
+    }
+    return 0;
+}
+
+// index returns the first byte offset of needle in hay, or -1. An empty needle
+// matches at offset zero, including when hay is empty.
+pub fn index(hay: &[u8], needle: &[u8]) -> i64 {
+    return text::find_bytes(hay, needle, 0);
+}
+
+// last_index returns the last byte offset of needle in hay, or -1. An empty
+// needle matches at len(hay), following Go's bytes.LastIndex convention.
+pub fn last_index(hay: &[u8], needle: &[u8]) -> i64 {
+    if needle.len() == 0 {
+        return hay.len() as i64;
+    }
+    if needle.len() > hay.len() {
+        return -1;
+    }
+    let mut at = (hay.len() - needle.len()) as i64;
+    while at >= 0 {
+        if text::match_at(hay, needle, at as usize) {
+            return at;
+        }
+        at -= 1;
+    }
+    return -1;
+}
+
+// contains reports whether needle occurs in hay. The empty needle is present.
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    return index(hay, needle) >= 0;
+}
+
+// count counts non-overlapping occurrences. An empty needle has count zero,
+// matching the string helper convention in this library.
+pub fn count(hay: &[u8], needle: &[u8]) -> i64 {
+    if needle.len() == 0 {
+        return 0;
+    }
+    let mut total: i64 = 0;
+    let mut from: usize = 0;
+    while from <= hay.len() {
+        let at = text::find_bytes(hay, needle, from);
+        if at < 0 {
+            break;
+        }
+        total += 1;
+        from = at as usize + needle.len();
+    }
+    return total;
+}
+
+// has_prefix reports whether hay starts with prefix. The empty prefix matches.
+pub fn has_prefix(hay: &[u8], prefix: &[u8]) -> bool {
+    return text::match_at(hay, prefix, 0);
+}
+
+// has_suffix reports whether hay ends with suffix. The empty suffix matches.
+pub fn has_suffix(hay: &[u8], suffix: &[u8]) -> bool {
+    if suffix.len() > hay.len() {
+        return false;
+    }
+    return text::match_at(hay, suffix, hay.len() - suffix.len());
+}

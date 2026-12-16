@@ -2,7 +2,7 @@
 
 Zexi is an experimental systems programming language: **memory-safe like Rust, as small as C, as fast as Rust, with a minimalist surface like Rust — without the runtime baggage of Go.**
 
-This repository contains the **initial design and specification** of Zexi: the viable feature set (M0–M2) and the compiler architecture. The compiler is written in **Go**.
+This repository contains Zexi's **working experimental compiler**, its language specification, and the compiler architecture. The compiler is written in **Go**; the shipped native-code path lowers Zexi to C and invokes a system C compiler.
 
 > Status: **M0-alpha, working end to end.** `zexic` parses, type-checks, runs a
 > flow-sensitive move checker, lowers to C, and links a **native binary** you can
@@ -120,10 +120,10 @@ This repository contains the **initial design and specification** of Zexi: the v
 > so the compiler holds no library C at all. See
 > [`docs/17-extending.md`](docs/17-extending.md).
 >
-> Embedded `math`, `text`,
+> Embedded `math`, `text`, `bytes`,
 > `io`, `fs`, `os`, `regex`, `fmt`, `codec`, and `thread` also provide dependency-free
 > arithmetic, roots/logs/trigonometry/geometry, number theory, familiar string
-> helpers, `input(prompt)`/`read_line()` (both `Result`-returning), capped
+> helpers and byte-slice search/comparison for binary data, `input(prompt)`/`read_line()` (both `Result`-returning), capped
 > binary-safe `fs::read`/`write`/`copy` (all `Result<_, IoError>`), local
 > process/path conveniences, POSIX-ERE matching, number/value formatting (bases,
 > grouping, fixed decimals, human units, padding), hex/base64 encoding and
@@ -297,6 +297,7 @@ go run ./cmd/zexic run tests/cinline.zx     # inline C, #[link], and #[no_mangle
 go run ./cmd/zexic run tests/c_variadic.zx  # variadic extern "C" (printf-shaped)
 go run ./cmd/zexic run tests/formatting.zx # bases, grouping, units, alignment
 go run ./cmd/zexic run tests/encoding.zx   # hex, base64, and checksums
+go run ./cmd/zexic run tests/byte_std.zx    # byte-slice search over binary data
 go run ./cmd/zexic run tests/easy.zx      # the easy way: no semicolons, f-strings, defaults, libraries
 go run ./cmd/zexic run examples/easy.zx   # same ideas, as a small standalone demo
 go run ./cmd/zexic run tests/sugar.zx     # break-with-value, Type::new(..), print/format sugar
@@ -310,6 +311,8 @@ go run ./cmd/zexic run examples/local_tools.zx -- release-42  # local os + regex
 go run ./cmd/zexic run examples/zxutils -- ls examples       # BusyBox-style ls, cat, grep, wc, head, tail, find, sort, uniq
 go run ./cmd/zexic run examples/math_tools.zx                 # roots, logs, angles, and geometry
 go run ./cmd/zexic run examples/regex.zx                      # POSIX-ERE matching
+go run ./cmd/zexic run examples/audit.zx -- --top=5 .           # full CLI / stdlib example
+go run ./cmd/zexic run examples/audit.zx -- --json .           # stable typed JSON report
 # The low-level, explicit FFI example remains available too:
 go run ./cmd/zexic run examples/http_server.zx lib/http.zx
 go run ./cmd/zexic run examples/http_client.zx lib/http.zx   # an HTTP client (needs the server)
@@ -375,6 +378,7 @@ for why, its real costs, and the plan to replace it with a native backend.
 - [`docs/23-async.md`](docs/23-async.md) — stackful tasks, `await`, and the readiness scheduler.
 - [`docs/24-c-backed-stdlib.md`](docs/24-c-backed-stdlib.md) — Go-style `bufio`, `process`, `path` and `time`, implemented in C.
 - [`docs/26-writing-zexi.md`](docs/26-writing-zexi.md) — a guided path for writing Zexi programs: from one file to multi-file projects with tests.
+- [`docs/27-idiomatic-zexi.md`](docs/27-idiomatic-zexi.md) — practical library choices, error handling, ownership, typed JSON, and the `audit.zx` reference program.
 - [`examples/`](examples/) — ready-to-run Zexi programs plus focused feature examples.
 - [`tests/tour.zx`](tests/tour.zx) — the end-to-end program the test suite compiles and runs.
 - [`tests/syntax.zx`](tests/syntax.zx) — a runnable syntax tour; [`tests/pi.zx`](tests/pi.zx) — 30 digits of π.
