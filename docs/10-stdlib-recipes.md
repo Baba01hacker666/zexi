@@ -158,6 +158,7 @@ and process each chunk before reading the next; memory use stays fixed no
 matter how large the file is. `examples/zxutils/cat.zx` is a complete binary-safe
 streaming example.
 
+<!-- check-only -->
 ```zx
 use sys;
 
