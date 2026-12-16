@@ -31,9 +31,42 @@ pub fn read_byte() -> Result<u8, IoError> {
     return Err(sys::error_of(zxio_error()));
 }
 
-// read_line reads one line from standard input without its trailing newline.
-// At end of input it returns `Ok("")`; carriage returns are ignored so CRLF
-// input behaves. Interrupted reads are retried.
+// read_line_opt reads one line without its trailing newline. It returns
+// `Ok(None)` only when EOF arrives before any byte of a new line; an empty line
+// is `Ok(Some(""))`. A final line without a newline is still returned. CRLF
+// input is normalized, and interrupted reads are retried.
+pub fn read_line_opt() -> Result<Option<String>, IoError> {
+    let mut out = String::new();
+    let mut saw_byte = false;
+    loop {
+        match read_byte() {
+            Ok(b) => {
+                saw_byte = true;
+                if b == 10 {
+                    return Ok(Some(out));
+                }
+                if b != 13 {
+                    out.push_byte(b);
+                }
+            }
+            Err(e) => {
+                match e {
+                    IoError::Eof => {
+                        if saw_byte {
+                            return Ok(Some(out));
+                        }
+                        return Ok(None);
+                    }
+                    IoError::Interrupted => { /* retry */ }
+                    _ => return Err(e),
+                }
+            }
+        }
+    }
+}
+
+// read_line retains the convenience API where EOF is represented by an empty
+// String. Use read_line_opt when an empty input line must remain distinguishable.
 pub fn read_line() -> Result<String, IoError> {
     let mut out = String::new();
     read_line_into(&mut out)?;
@@ -41,7 +74,7 @@ pub fn read_line() -> Result<String, IoError> {
 }
 
 // read_line_into appends one line (without its newline) to `buf` and returns
-// the number of bytes appended. At end of input it returns `Ok(0)`.
+// the number of bytes appended. At EOF before a new line it returns `Ok(0)`.
 pub fn read_line_into(buf: &mut String) -> Result<usize, IoError> {
     let start = buf.len();
     loop {
@@ -66,8 +99,9 @@ pub fn read_line_into(buf: &mut String) -> Result<usize, IoError> {
     return Ok(buf.len() - start);
 }
 
-// read_all reads standard input to end of file (a pipe, a redirected file, or
-// Ctrl-D) and returns everything read.
+// read_all reads standard input to EOF, preserving bytes up to sys::MAX_BYTES.
+// It returns TooLarge rather than growing without bound; use streaming reads
+// for larger inputs.
 pub fn read_all() -> Result<String, IoError> {
     let mut out = String::with_capacity(4096);
     let mut buf: [u8; 4096] = [0; 4096];
@@ -82,6 +116,9 @@ pub fn read_all() -> Result<String, IoError> {
                 continue;
             }
             return Err(sys::error_of(e));
+        }
+        if out.len() + (n as usize) > sys::MAX_BYTES {
+            return Err(IoError::TooLarge);
         }
         out.push_bytes(buf[0..n as usize]);
     }

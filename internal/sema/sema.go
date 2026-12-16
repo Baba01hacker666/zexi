@@ -1123,6 +1123,12 @@ func (c *checker) applyFnAttrs(fn *Fn, d *ast.FnDecl) {
 
 func (c *checker) makeFnInner(d *ast.FnDecl, recv *types.Type) *Fn {
 	fn := &Fn{Decl: d, Name: d.Name, Recv: recv}
+	if d.Extern != "" && d.Extern != "C" {
+		c.errf(d.Sp, "E0202", "unsupported foreign ABI `%s`; only `extern \"C\"` is supported", d.Extern)
+	}
+	if d.Extern != "" && len(d.Generics) > 0 {
+		c.errf(d.Sp, "E0202", "an `extern \"C\"` function cannot be generic; C symbols have one fixed signature")
+	}
 	// Params, ParamNames, and Defaults are built one slot per declared
 	// parameter (the receiver included); presize them so a long parameter
 	// list does not repeatedly grow three slices in lockstep.
@@ -1133,6 +1139,9 @@ func (c *checker) makeFnInner(d *ast.FnDecl, recv *types.Type) *Fn {
 	}
 	c.applyFnAttrs(fn, d)
 	if d.Variadic {
+		if len(d.Params) == 0 {
+			c.errf(d.Sp, "E0202", "a C variadic function must declare at least one fixed parameter")
+		}
 		if d.Extern == "" && d.Body != nil {
 			c.errf(d.Sp, "E0202", "`...` (a variadic parameter list) is only allowed in an `extern` declaration")
 		} else {

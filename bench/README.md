@@ -23,6 +23,7 @@ numbers for the Zexi and C rows.
 | `strbuild` | owning `String` growth: repeated formatted appends |
 | `match` | `match` dispatch in a hot state machine |
 | `bounds` | `for i in 0..len` indexing over a fixed array and a shared slice |
+| `io_vec` | streamed file I/O across 8 KiB boundaries, whole-input cap checks, and push/traversal per Vec element type |
 
 Each directory holds `<name>.zx` and `<name>.c`, plus `<name>.rs` when a Rust
 twin exists, with the checksum rule written at the top of the sources.
@@ -68,6 +69,30 @@ optimizer's help. `zexic build bench/bounds/bounds.zx --report-bounds` reports
 `2 elided, 0 kept`. At `-O0` this is a large win (the helper call disappears);
 at `-O2` GCC already removes the check from this shape, so the row measures
 the same work either way.
+
+## I/O and Vec diagnostic probe
+
+`io_vec` is a focused diagnostic comparison, not a general language ranking.
+It runs matching Zexi and C workloads, checks streamed reads at 0, 1, 8191,
+8192, 8193 bytes, 1 MiB, and 40 MiB; verifies the whole-input `read_all` limit
+accepts exactly 32 MiB and rejects 32 MiB + 1; and reports in-process
+push/traversal times for `Vec<u8>`,
+`Vec<i64>`, `Vec<f64>`, `Vec<bool>`, `Vec<String>`, and `Vec<Sample>`. It also
+compares dynamically grown `Vec<i64>` with `Vec::with_capacity` to expose the
+cost of reallocations. The file generator uses temporary files, not checked-in
+datasets.
+
+```sh
+python3 bench/io_vec/run_probe.py --exe ./zexic --items 1000000 --reps 3
+```
+
+The 8 KiB array in stream mode is a fixed per-read buffer, not a total file
+limit. Whole-input helpers are capped at `sys::MAX_BYTES` (32 MiB); use a loop
+around `sys::read_fd` or `bufio::Reader` for larger inputs. Timings are local
+measurements using the monotonic millisecond clock, so compare repeated runs on
+the same machine and build, not across machines. `Vec<String>` timing includes
+allocating each element string; `Vec<i64>` reserved vs growing is the cleaner
+growth comparison.
 
 ## HTTP server load test
 

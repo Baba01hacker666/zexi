@@ -1,0 +1,23 @@
+use io;
+use sys;
+
+fn main() -> i32 {
+    loop {
+        let result = io::read_line_opt();
+        let maybe_line = match result {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln(sys::message(e));
+                return 1;
+            }
+        };
+        match maybe_line {
+            Some(line) => println("line:", line),
+            None => {
+                println("<eof>");
+                break;
+            }
+        }
+    }
+    0
+}

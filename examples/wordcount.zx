@@ -1,44 +1,36 @@
-# wordcount.zx — count word frequencies in a file or stdin.
+# wordcount.zx — count ASCII words in a file or stdin.
 #
 #     zexic run examples/wordcount.zx < file.txt
 #     zexic run examples/wordcount.zx notes.md
 #
-# Exercises HashMap<String, i64>, byte scanning, and argument handling.
-# Prints each distinct word and how often it appears.
+# Uses `io::read_all` so redirected input is read as bytes without confusing a
+# blank line for EOF. Word characters are ASCII letters, digits and underscore;
+# this compact example deliberately does not claim Unicode word segmentation.
 
 use fs;
 use io;
+use sys;
 use text;
 
 fn is_word_byte(b: u8) -> bool {
     (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
 }
 
-fn main() -> i32 {
-    let mut input = String::new();
+fn read_input() -> Result<String, IoError> {
     if arg_count() > 1 {
-        match fs::read(arg_at(1)) {
-            Ok(s) => input = s,
-            Err(_) => {
-                eprintln("wordcount: cannot read input file");
-                return 1;
-            }
-        }
-    } else {
-        # Read all of stdin, line by line.
-        loop {
-            match io::read_line() {
-                Ok(s) => {
-                    if s.len() == 0 {
-                        break;
-                    }
-                    input.push_str(s.as_str());
-                    input.push('\n');
-                }
-                Err(_) => break,
-            }
-        }
+        return fs::read(arg_at(1));
     }
+    return io::read_all();
+}
+
+fn main() -> i32 {
+    let input = match read_input() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln("wordcount: " + sys::message(e));
+            return 1;
+        }
+    };
 
     let bytes = input.as_bytes();
     let mut counts: HashMap<String, i64> = HashMap::new();
@@ -46,7 +38,6 @@ fn main() -> i32 {
     let mut total: i64 = 0;
     let mut i: usize = 0;
     while i < bytes.len() {
-        # Skip non-word bytes.
         while i < bytes.len() && !is_word_byte(bytes[i]) {
             i += 1;
         }
@@ -61,17 +52,26 @@ fn main() -> i32 {
         raw.push_bytes(bytes[start..i]);
         let word = text::to_lower(raw.as_str());
         total += 1;
-        if let Some(c) = counts.get_str(word.as_str()) {
-            counts.insert(word, *c + 1);
-        } else {
-            distinct.push(word.clone());
-            counts.insert(word, 1);
+        match counts.get_str(word.as_str()) {
+            Some(count) => {
+                counts.insert(word, *count + 1);
+            }
+            None => {
+                distinct.push(word.clone());
+                counts.insert(word, 1);
+            }
         }
     }
 
     println(f"{total} words, {distinct.len()} distinct");
-    for w in &distinct {
-        println(f"{w}: {counts.get_str(w.as_str()).unwrap()}");
+    for word in &distinct {
+        match counts.get_str(word.as_str()) {
+            Some(count) => println(f"{word}: {count}"),
+            None => {
+                eprintln("wordcount: internal count missing for " + word.as_str());
+                return 3;
+            }
+        }
     }
     0
 }

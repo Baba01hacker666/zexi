@@ -1,0 +1,225 @@
+// IO + Vec diagnostic microbenchmark.
+//
+// Usage:
+//   io_vec --io FILE       stream and checksum an arbitrarily large file
+//   io_vec --read-all      exercise the bounded stdin collector
+//   io_vec ITEMS           benchmark push + traversal by element type
+//
+// Timings are measured inside the Zexi process with a monotonic millisecond
+// clock. The IO mode uses a fixed 8192-byte scratch array; total file size is
+// not limited by that window. Whole-input read_all is intentionally capped.
+
+use io;
+use strconv;
+use sys;
+
+struct Sample {
+    id: i64,
+    score: f64,
+}
+
+fn stream_file(path: str) -> i32 {
+    let fd = match sys::open_read(path) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln("io_vec: open failed: " + sys::message(e));
+            return 1;
+        }
+    };
+    let mut buf: [u8; 8192] = [0; 8192];
+    let mut bytes: i64 = 0;
+    let mut checksum: i64 = 0;
+    let start = sys::mono_ms();
+    loop {
+        match sys::read_fd(fd, &mut buf) {
+            Ok(n) => {
+                if n == 0 { break; }
+                let mut i: usize = 0;
+                while i < n {
+                    checksum += buf[i] as i64;
+                    i += 1;
+                }
+                bytes += n as i64;
+            }
+            Err(e) => {
+                match e {
+                    IoError::Interrupted => { /* retry */ }
+                    _ => {
+                        let ignored = sys::close_fd(fd);
+                        eprintln("io_vec: read failed: " + sys::message(e));
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    let elapsed = sys::mono_ms() - start;
+    let close_result = sys::close_fd(fd);
+    println("IO", bytes, checksum, elapsed);
+    0
+}
+
+fn read_all_probe() -> i32 {
+    match io::read_all() {
+        Ok(data) => println("READ_ALL OK", data.len()),
+        Err(e) => match e {
+            IoError::TooLarge => println("READ_ALL TOO_LARGE"),
+            _ => println("READ_ALL ERROR", sys::message(e)),
+        },
+    }
+    0
+}
+
+fn bench_u8(n: usize) {
+    let mut values: Vec<u8> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push((i % 251) as u8);
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut sum: i64 = 0;
+    for value in &values { sum += *value as i64; }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC u8", n, push_ms, walk_ms, sum);
+}
+
+fn bench_i64(n: usize) {
+    let mut values: Vec<i64> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push(i as i64);
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut sum: i64 = 0;
+    for value in &values { sum += *value; }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC i64", n, push_ms, walk_ms, sum);
+
+    let mut reserved: Vec<i64> = Vec::with_capacity(n);
+    let reserve_start = sys::mono_ms();
+    let mut j: usize = 0;
+    while j < n {
+        reserved.push(j as i64);
+        j += 1;
+    }
+    let reserved_push_ms = sys::mono_ms() - reserve_start;
+    let mut reserved_sum: i64 = 0;
+    for value in &reserved { reserved_sum += *value; }
+    println("VEC i64_reserved", n, reserved_push_ms, reserved_sum);
+}
+
+fn bench_f64(n: usize) {
+    let mut values: Vec<f64> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push((i as f64) * 0.5);
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut sum: f64 = 0.0;
+    for value in &values { sum += *value; }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC f64", n, push_ms, walk_ms, strconv::format_f64(sum, 1));
+}
+
+fn bench_bool(n: usize) {
+    let mut values: Vec<bool> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push(i % 2 == 0);
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut trues: i64 = 0;
+    for value in &values { if *value { trues += 1; } }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC bool", n, push_ms, walk_ms, trues);
+}
+
+fn bench_string(n: usize) {
+    let mut values: Vec<String> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push(String::from("record"));
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut bytes: i64 = 0;
+    for value in &values { bytes += value.len() as i64; }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC String", n, push_ms, walk_ms, bytes);
+}
+
+fn bench_struct(n: usize) {
+    let mut values: Vec<Sample> = Vec::new();
+    let start = sys::mono_ms();
+    let mut i: usize = 0;
+    while i < n {
+        values.push(Sample { id: i as i64, score: (i as f64) * 0.25 });
+        i += 1;
+    }
+    let push_ms = sys::mono_ms() - start;
+    let walk_start = sys::mono_ms();
+    let mut sum: i64 = 0;
+    let mut score: f64 = 0.0;
+    for value in &values {
+        sum += value.id;
+        score += value.score;
+    }
+    let walk_ms = sys::mono_ms() - walk_start;
+    println("VEC Sample", n, push_ms, walk_ms, sum, strconv::format_f64(score, 1));
+}
+
+fn main() -> i32 {
+    if arg_count() > 1 {
+        let first = arg_at(1);
+        if first.as_str() == "--io" {
+            if arg_count() < 3 {
+                eprintln("usage: io_vec --io FILE");
+                return 2;
+            }
+            return stream_file(arg_at(2).as_str());
+        }
+        if first.as_str() == "--read-all" {
+            return read_all_probe();
+        }
+        let items = match strconv::parse_i64(first.as_str()) {
+            Some(value) => value,
+            None => {
+                eprintln("usage: io_vec [ITEMS] | --io FILE | --read-all");
+                return 2;
+            }
+        };
+        if items < 1 {
+            eprintln("ITEMS must be positive");
+            return 2;
+        }
+        let n = items as usize;
+        bench_u8(n);
+        bench_i64(n);
+        bench_f64(n);
+        bench_bool(n);
+        bench_string(n);
+        bench_struct(n);
+        return 0;
+    }
+    bench_u8(200000);
+    bench_i64(200000);
+    bench_f64(200000);
+    bench_bool(200000);
+    bench_string(200000);
+    bench_struct(200000);
+    0
+}
