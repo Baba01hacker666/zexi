@@ -1,0 +1,201 @@
+// bench/sort10m/sort10m.zx - 10M random integers in 1..10M, sorted ascending.
+// Usage: sort10m <quick|radix|count|qsort>. The C twin is sort10m.c: same
+// generator, same algorithms, same stdout. Timings go to stderr. Every sort is
+// written in Zexi except `qsort`, which is the standard library's `sort::i32`
+// equivalent: inline C calling libc qsort. Inline C also reads the clock.
+const N: i64 = 10000000;
+const MAXV: i64 = 10000000;
+
+extern "C" fn bench_now_ns() -> i64;
+
+fn zeros(n: i64) -> Vec<i32> {
+    let mut v: Vec<i32> = Vec::new();
+    let mut i: i64 = 0;
+    while i < n {
+        v.push(0);
+        i += 1;
+    }
+    return v;
+}
+
+fn generate(a: &mut Vec<i32>) {
+    let mut x: u64 = 88172645463325252;
+    let mul: u64 = 6364136223846793005;
+    let mut i: i64 = 0;
+    while i < N {
+        x = x ^ (x >> 12);
+        x = x ^ (x << 25);
+        x = x ^ (x >> 27);
+        a[i as usize] = ((x * mul) >> 33) as i32 % MAXV as i32 + 1;
+        i += 1;
+    }
+}
+
+fn insertion(a: &mut Vec<i32>, lo: i64, hi: i64) {
+    let mut i: i64 = lo + 1;
+    while i <= hi {
+        let v = a[i as usize];
+        let mut j: i64 = i - 1;
+        while j >= lo && a[j as usize] > v {
+            a[(j + 1) as usize] = a[j as usize];
+            j -= 1;
+        }
+        a[(j + 1) as usize] = v;
+        i += 1;
+    }
+}
+
+fn quicksort(a: &mut Vec<i32>, first: i64, last: i64) {
+    let mut lo = first;
+    let mut hi = last;
+    while hi - lo > 16 {
+        let mid = lo + (hi - lo) / 2;
+        let x = a[lo as usize];
+        let y = a[mid as usize];
+        let z = a[hi as usize];
+        let mn = if x < y { x } else { y };
+        let mx = if x < y { y } else { x };
+        let pivot = if z < mn { mn } else if z > mx { mx } else { z };
+        let mut i = lo;
+        let mut j = hi;
+        while i <= j {
+            while a[i as usize] < pivot {
+                i += 1;
+            }
+            while a[j as usize] > pivot {
+                j -= 1;
+            }
+            if i <= j {
+                let t = a[i as usize];
+                a[i as usize] = a[j as usize];
+                a[j as usize] = t;
+                i += 1;
+                j -= 1;
+            }
+        }
+        if j - lo < hi - i {
+            quicksort(a, lo, j);
+            lo = i;
+        } else {
+            quicksort(a, i, hi);
+            hi = j;
+        }
+    }
+    insertion(a, lo, hi);
+}
+
+// One LSD radix pass on the byte at `shift`.
+fn pass(src: &Vec<i32>, dst: &mut Vec<i32>, shift: i32) {
+    let mut count: [i64; 256] = [0; 256];
+    let mut i: i64 = 0;
+    while i < N {
+        count[((src[i as usize] >> shift) & 255) as usize] += 1;
+        i += 1;
+    }
+    let mut sum: i64 = 0;
+    let mut k: i64 = 0;
+    while k < 256 {
+        let c = count[k as usize];
+        count[k as usize] = sum;
+        sum += c;
+        k += 1;
+    }
+    i = 0;
+    while i < N {
+        let v = src[i as usize];
+        let d = ((v >> shift) & 255) as usize;
+        dst[count[d] as usize] = v;
+        count[d] += 1;
+        i += 1;
+    }
+}
+
+fn counting(a: &mut Vec<i32>, count: &mut Vec<i32>) {
+    let mut i: i64 = 0;
+    while i < N {
+        count[a[i as usize] as usize] += 1;
+        i += 1;
+    }
+    let mut out: i64 = 0;
+    let mut v: i64 = 1;
+    while v <= MAXV {
+        let mut c = count[v as usize];
+        while c > 0 {
+            a[out as usize] = v as i32;
+            out += 1;
+            c -= 1;
+        }
+        v += 1;
+    }
+}
+
+fn libc_qsort(a: &mut Vec<i32>) {
+    c """
+    int cmp_i32(const void *, const void *);
+    qsort(a->ptr, a->len, sizeof(int32_t), cmp_i32);
+    """
+}
+
+c """
+#define _POSIX_C_SOURCE 200809L
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+int64_t bench_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+int cmp_i32(const void *p, const void *q) {
+    int32_t x = *(const int32_t *)p, y = *(const int32_t *)q;
+    return (x > y) - (x < y);
+}
+"""
+
+fn report(a: &Vec<i32>) -> i32 {
+    let mut h: u64 = 0;
+    let mut i: i64 = 0;
+    while i < N {
+        if i > 0 && a[(i - 1) as usize] > a[i as usize] {
+            return 3;
+        }
+        h = h * 31 + a[i as usize] as u64;
+        i += 1;
+    }
+    println("first", a[0], "last", a[(N - 1) as usize], "hash", h);
+    0
+}
+
+fn main() -> i32 {
+    let arg = if arg_count() > 1 { String::from(arg_at(1)) } else { String::from("radix") };
+    let mode: i64 = if arg == "quick" { 0 } elif arg == "radix" { 1 } elif arg == "count" { 2 } elif arg == "qsort" { 3 } else { -1 };
+    if mode < 0 {
+        return 2;
+    }
+    let t0 = bench_now_ns();
+    let mut a = zeros(N);
+    generate(&mut a);
+    let t1 = bench_now_ns();
+    if mode == 1 {
+        let mut b = zeros(N);
+        pass(&a, &mut b, 0);
+        pass(&b, &mut a, 8);
+        pass(&a, &mut b, 16);
+        let t2 = bench_now_ns();
+        let rc = report(&b);
+        eprintln(t1 - t0, t2 - t1);
+        return rc;
+    }
+    if mode == 0 {
+        quicksort(&mut a, 0, N - 1);
+    } elif mode == 2 {
+        let mut count = zeros(MAXV + 1);
+        counting(&mut a, &mut count);
+    } else {
+        libc_qsort(&mut a);
+    }
+    let t2 = bench_now_ns();
+    let rc = report(&a);
+    eprintln(t1 - t0, t2 - t1);
+    rc
+}
