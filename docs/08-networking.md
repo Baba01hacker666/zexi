@@ -118,17 +118,28 @@ fn main() -> i32 {
 
 ## 8.4 Compiling against the low-level walkthrough library
 
-The explicit FFI walkthrough can still be compiled **together with** the files
-it needs; the first file owns `main`, and the rest are merged into it:
+The explicit FFI walkthrough server compiles **together with** `lib/http.zx`;
+the first file owns `main`, and the rest are merged into it:
 
 ```sh
 zexic run examples/http_server.zx lib/http.zx
-zexic run examples/http_client.zx lib/http.zx
+```
+
+It listens on `http://127.0.0.1:9090` by default. The client example uses the
+embedded `http` module and its URL-based API, so it needs no extra file. Point
+it at the walkthrough server explicitly, or omit the URL when the high-level
+`examples/http_app.zx` (which listens on `http://127.0.0.1:8000`) is running:
+
+```sh
+zexic run examples/http_client.zx -- http://127.0.0.1:9090/
+# or, with examples/http_app.zx running:
+zexic run examples/http_client.zx
 ```
 
 See [`examples/http_server.zx`](../examples/http_server.zx) and
 [`examples/http_client.zx`](../examples/http_client.zx). The test suite builds
-both and exercises the round trip over loopback
+the low-level server and client test programs in `tests/` with `lib/http.zx` and
+exercises the round trip over loopback
 (`TestHTTPServerAndClient` in `internal/driver/driver_test.go`). The newer
 loader also supports `use`/`import` and `mod`; see §8.6 for the zero-extra-file
 high-level API.

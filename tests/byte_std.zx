@@ -1,0 +1,27 @@
+// The bytes module works on arbitrary binary data, including embedded NUL.
+use bytes;
+
+fn main() -> i32 {
+    let hay: [u8; 7] = [0, 65, 0, 255, 65, 0, 255];
+    let needle: [u8; 2] = [0, 255];
+    let missing: [u8; 1] = [9];
+    let low: [u8; 2] = [0, 255];
+    let high: [u8; 1] = [1];
+    let prefix: [u8; 2] = [0, 65];
+    let empty_source: [u8; 1] = [0];
+    let empty: &[u8] = &empty_source[0..0];
+    println(bytes::equal(&hay, &hay));
+    println(bytes::equal(&hay, &needle));
+    println(bytes::compare(&low, &high));
+    println(bytes::index(&hay, &needle));
+    println(bytes::last_index(&hay, &needle));
+    println(bytes::index(&hay, &missing));
+    println(bytes::contains(&hay, &needle));
+    println(bytes::contains(&hay, empty));
+    println(bytes::count(&hay, &needle));
+    println(bytes::count(&hay, empty));
+    println(bytes::has_prefix(&hay, &prefix));
+    println(bytes::has_suffix(&hay, &needle));
+    println(bytes::last_index(&hay, empty));
+    0
+}

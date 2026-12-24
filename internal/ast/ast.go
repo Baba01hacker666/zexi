@@ -38,12 +38,13 @@ type FnDecl struct {
 	Vis Visibility
 	// Attrs holds `#[...]` attributes spelled with their argument, as in
 	// `inline`, `inline(never)`, `no_mangle`, or `export`.
-	Attrs    []string
-	Unsafe   bool
-	Extern   string // "" unless `extern "C"`, which is stored here
-	Name     string
-	Generics []GenericParam
-	Params   []Param
+	Attrs      []string
+	Unsafe     bool
+	ExternDecl bool   // true when declared with the `extern` keyword
+	Extern     string // ABI name; "C" for `extern "C"`, otherwise ""
+	Name       string
+	Generics   []GenericParam
+	Params     []Param
 	// Variadic marks a trailing `...` in the parameter list. Only `extern`
 	// declarations may be variadic: C variadic functions (printf, ...) have
 	// no fixed arity for their tail.

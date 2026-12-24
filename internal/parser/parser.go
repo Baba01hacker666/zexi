@@ -276,7 +276,7 @@ func (p *parser) parseFn(vis ast.Visibility, attrs []string, start token.Pos, ex
 	if !ok {
 		return nil
 	}
-	fn := &ast.FnDecl{Vis: vis, Attrs: attrs, Name: name, Sp: p.spanFrom(start)}
+	fn := &ast.FnDecl{Vis: vis, Attrs: attrs, Name: name, ExternDecl: extern, Sp: p.spanFrom(start)}
 	fn.Generics = p.parseGenerics()
 	fn.Params, fn.Variadic = p.parseParams()
 	if fn.Variadic && !extern {

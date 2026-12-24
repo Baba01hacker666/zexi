@@ -14,7 +14,7 @@ use sys;
 
 // MAX_BYTES caps a single read or write so a malformed or unexpectedly large
 // file cannot exhaust memory.
-pub const MAX_BYTES: usize = 33554432;
+pub const MAX_BYTES: usize = sys::MAX_BYTES;
 
 // Seek origins for `File::seek`, matching POSIX.
 pub const SEEK_SET: i32 = 0;

@@ -1,0 +1,11 @@
+// Flag parsing must not rewrite argv; later argument helpers still see original spellings.
+use flag;
+
+fn main() -> i32 {
+    flag::int("n", 0, "number");
+    flag::parse();
+    println(flag::get_i64("n"));
+    println(arg_at(1));
+    println(arg_at(2));
+    0
+}

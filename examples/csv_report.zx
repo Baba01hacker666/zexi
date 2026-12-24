@@ -2,11 +2,12 @@
 #
 #     zexic run examples/csv_report.zx sales.csv
 #
-# Exercises the pieces a data-wrangling script reaches for: HashMap grouping,
-# parsed numbers with real error paths, checked Vec access, slice borrowing
-# into the stdlib, and sorting. Every failure is reported rather than swallowed.
+# Exercises the pieces a data-wrangling script reaches for: the standard CSV
+# parser (including quoted commas), HashMap grouping, parsed numbers with real
+# error paths, borrowed map lookups, and sorting. Every failure is reported.
 
 use fs;
+use csv as encoding;
 use text;
 use strconv;
 use fmt;
@@ -20,7 +21,10 @@ struct Sale {
 # parse_line splits one CSV record into a Sale. The header row is skipped by
 # the caller, so an unexpected shape is a real error worth reporting.
 fn parse_line(line: str) -> Result<Sale, String> {
-    let cells = text::split(line, ",");
+    let cells = match encoding::parse_line_strict(line) {
+        Ok(fields) => fields,
+        Err(e) => return Err(e),
+    };
     if cells.len() != 3 {
         return Err(f"expected 3 columns, found {cells.len()}");
     }
@@ -102,9 +106,21 @@ fn main() -> i32 {
     while i < ranked.len() {
         let mut j = i;
         while j > 0 {
-            let a = revenue_by.get_str(ranked[j - 1].as_str()).unwrap();
-            let b = revenue_by.get_str(ranked[j].as_str()).unwrap();
-            if *a >= *b {
+            let a = match revenue_by.get_str(ranked[j - 1].as_str()) {
+                Some(value) => *value,
+                None => {
+                    eprintln("csv_report: internal ranking key missing");
+                    return 3;
+                }
+            };
+            let b = match revenue_by.get_str(ranked[j].as_str()) {
+                Some(value) => *value,
+                None => {
+                    eprintln("csv_report: internal ranking key missing");
+                    return 3;
+                }
+            };
+            if a >= b {
                 break;
             }
             let tmp = ranked[j - 1].clone();
@@ -119,8 +135,20 @@ fn main() -> i32 {
     let mut total_revenue: f64 = 0.0;
     println(fmt::pad_right("region", 10, ' ') + fmt::pad_left("units", 8, ' ') + fmt::pad_left("revenue", 12, ' '));
     for region in &ranked {
-        let u = *units_by.get_str(region.as_str()).unwrap();
-        let r = *revenue_by.get_str(region.as_str()).unwrap();
+        let u = match units_by.get_str(region.as_str()) {
+            Some(value) => *value,
+            None => {
+                eprintln("csv_report: internal units key missing");
+                return 3;
+            }
+        };
+        let r = match revenue_by.get_str(region.as_str()) {
+            Some(value) => *value,
+            None => {
+                eprintln("csv_report: internal revenue key missing");
+                return 3;
+            }
+        };
         total_units += u;
         total_revenue += r;
         println(fmt::pad_right(region.as_str(), 10, ' ') + fmt::pad_left(strconv::itoa(u).as_str(), 8, ' ') + fmt::pad_left(strconv::format_f64(r, 2).as_str(), 12, ' '));

@@ -44,7 +44,9 @@ pub fn get_str(name: str) -> String {
 }
 
 c """
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -130,14 +132,22 @@ void zxf_parse(void) {
         if (!arg || arg[0] != '-' || !arg[1]) break; /* first positional stops parsing */
         char *name = arg + 1;
         if (name[0] == '-') name++;
+        /* Split --name=value without mutating argv, which later consumers such
+         * as arg_at() and positional-argument scanners still need intact. Copy
+         * only the name; the value remains a pointer into the original arg. */
+        const char *eq = strchr(name, '=');
+        size_t name_len = eq ? (size_t)(eq - name) : strlen(name);
+        char name_copy[256];
+        if (name_len >= sizeof(name_copy)) name_len = sizeof(name_copy) - 1;
+        memcpy(name_copy, name, name_len);
+        name_copy[name_len] = '\0';
+        name = name_copy;
         if (strcmp(name, "h") == 0 || strcmp(name, "help") == 0) {
             zxf_usage();
             break;
         }
-        char *eq = strchr(name, '=');
         const char *value = NULL;
         if (eq) {
-            *eq = 0;
             value = eq + 1;
         }
         zxf_flag *f = zxf_find(name);

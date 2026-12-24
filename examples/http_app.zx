@@ -14,47 +14,24 @@
 // without a namespace prefix.
 
 import http.server;
-
-// escape_html encodes the characters that could break out of text context, so
-// a visitor-supplied query value is rendered instead of executed.
-fn escape_html(s: &String) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut i: usize = 0;
-    while i < s.len() {
-        let b = s.byte_at(i);
-        if b == 38 {
-            out.push_str("&amp;");
-        } else if b == 60 {
-            out.push_str("&lt;");
-        } else if b == 62 {
-            out.push_str("&gt;");
-        } else if b == 34 {
-            out.push_str("&quot;");
-        } else if b == 39 {
-            out.push_str("&#39;");
-        } else {
-            out.push_byte(b as u8);
-        }
-        i += 1;
-    }
-    return out;
-}
+use html;
+use json;
 
 fn home(req: &Request) -> Response {
     let name = req.query("name");
     if name.len() == 0 {
-        return Response::html(200, "<h1>Hello from Zexi</h1><p>Try ?name=Ada or /hello/Grace</p>");
+        let body = html::tag("h1", "Hello from Zexi");
+        return Response::html(200, body.as_str());
     }
-    let safe = escape_html(&name);
-    let body = f"<h1>Hello, {safe}!</h1>";
+    // `html::tag` escapes the untrusted query value before adding markup.
+    let body = html::tag("h1", f"Hello, {name}!");
     return Response::html(200, body.as_str());
 }
 
 // user shows a named path parameter: `{name}` captures one segment.
 fn user(req: &Request) -> Response {
-    let raw = req.param("name");
-    let safe = escape_html(&raw);
-    let body = f"<h1>Hello, {safe}!</h1>";
+    let name = req.param("name");
+    let body = html::tag("h1", f"Hello, {name}!");
     return Response::html(200, body.as_str());
 }
 
@@ -63,7 +40,10 @@ fn echo(req: &Request) -> Response {
 }
 
 fn health(req: &Request) -> Response {
-    return Response::json(200, "{\"ok\":true}");
+    let mut doc = json::object();
+    doc.set_bool("ok", true);
+    let body = json::stringify(&doc);
+    return Response::json(200, body.as_str());
 }
 
 fn main() -> i32 {

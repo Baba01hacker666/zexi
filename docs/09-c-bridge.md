@@ -21,7 +21,12 @@ checked as usual, and any further call arguments are passed through with C's
 default argument promotions (`f32` → `double`, narrow integers → `int`), so
 `printf("%d %s\n", 42, "hi")` just works. `...` is only allowed on `extern`
 declarations (E0202 otherwise), and a variadic callee still requires its
-fixed arguments (E0061 if they are missing).
+fixed arguments (E0061 if they are missing). Zexi currently supports only the
+`"C"` foreign ABI; other ABI names and generic extern functions are rejected
+(E0202). A variadic function needs at least one fixed parameter, matching C's
+prototype rules. The variadic tail accepts scalar values, pointers, and `str`;
+pass an owning `String` explicitly as `s.as_str()` rather than relying on an
+implicit conversion at the C varargs boundary.
 
 Or generate the declarations from the library's header:
 
