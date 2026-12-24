@@ -9,22 +9,26 @@ which changes would move the ceiling. It is the companion to
 [`05-roadmap.md`](05-roadmap.md) (which orders work by risk) and to the next
 steps in `NEXT_STEPS.md` (which order it by value per week).
 
-Read the numbers below as *ratios to the C twin in this repository*, from the
-interleaved harness (`bench/run_bench.py`, scale 1, best of 21, one machine).
+Read the numbers below as *ratios to the C twin in this repository*, taken from
+the checked-in `bench/results.md` (best of 15 at scale 1 and 4, one machine).
 They are noisy at the ±10% level; treat 1.0–1.1 as parity and anything above
-1.25 as a real gap.
+1.25 as a real gap. An interleaved run — alternating the two binaries instead
+of running each binary's whole block — lands 10–15% lower on the rows that
+allocate, which is a fairer figure for a single change but not what the
+harness prints.
 
 | benchmark | Zexi / C | what the C twin does differently |
 | --- | --- | --- |
-| codec, bufio, csv | 0.75–0.96 | nothing; these are ahead because of buffering choices |
-| conv, html, sort | 1.03–1.08 | parity |
-| strings | 1.30 | `strlen`-carrying `str` in every call |
-| text | 1.27 | same, plus per-byte loops the C compiler vectorises better |
-| path_url | 1.27 | small strings, dominated by `String` allocation |
-| math_int | 1.38 | no hardware `sqrt`/`clz`/`ctz`; pure Zexi bit loops |
-| math_float | 1.51 | no libm; `powf` within 29 ulp, `hypot` within 2 |
-| hashmap | 1.91 | one probe instead of two, 8-byte slots instead of 32 |
-| json | 2.00 | reads values in place instead of copying 20 times |
+| codec, bufio, csv | 0.76–0.98 | nothing; these are ahead because of buffering choices |
+| conv, sort | 1.05–1.12 | parity |
+| html | 1.18–1.29 | per-template `String` growth |
+| path_url | 1.24 | short strings, dominated by `String` allocation |
+| strings | 1.26–1.29 | `strlen`-carrying `str` in every call |
+| text | 1.34–1.40 | same, plus per-byte loops the C compiler vectorises better |
+| math_int | 1.43 | no hardware `sqrt`/`clz`/`ctz`; pure Zexi bit loops |
+| math_float | 1.75–1.79 | no libm; `powf` within 29 ulp, `hypot` within 2 |
+| hashmap | 2.26–2.28 | one probe per operation instead of two, a cached hash, a 24-byte slot against our 32 |
+| json | 2.19–2.24 | reads values in place instead of copying 20 times |
 
 ## 27.1 The taxes the design imposes
 
@@ -83,9 +87,9 @@ the comparison is C's cost minus zero. The ways forward, cheapest first:
 ### Two probes per hash-map operation
 
 `m.get_str(k)` hashes the key, then `m.insert(k, v)` hashes it again. C's twin
-builds an entry once. The slot is also 32 bytes (hash, key `String`, value
-`i64`) against C's 8-byte `i64` slot, so a lookup touches two cache lines where
-C touches one.
+keeps the hash in the slot and probes once. The slot is also 32 bytes (control
+byte, key `String`, value `i64`) against C's 24, so a probe straddles two cache
+lines where C's does not.
 
 The fix is an entry API (`m.entry(k)` returning a handle that can be filled),
 which is also what makes `insert` amortise: hash once, probe once, write once.
@@ -173,10 +177,12 @@ current setup is weak in three places:
   analysis here is by ablation (per-op microbenchmarks that vary one thing) and
   by reading the generated C. A CI job with `perf stat` and flamegraphs should
   gate every optimisation PR.
-- **No variance control beyond interleaving.** `bench/run_bench.py --reps N`
-  reports the minimum, which hides bimodality — the numbers in this repository
-  swing between two modes (allocation and page-fault behaviour). Report median
-  and minimum, and record the machine (CPU, governor, libc) with the results.
+- **Runs are not interleaved.** `bench/run_bench.py --reps N` runs all of one
+  binary's rounds before the other's, so a change in the machine's state
+  between blocks lands in the ratio; alternating the two binaries per round
+  moves several rows by 10–15% on this hardware. Report median and minimum as
+  well as the best, and record the machine (CPU, governor, libc) with the
+  results.
 - **No regression gate.** `results.json` is written but nothing fails when a
   row doubles. CI should run the suite at one size with `--reps 3` and compare
   against the checked-in numbers with a tolerance, failing only on large

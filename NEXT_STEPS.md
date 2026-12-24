@@ -491,8 +491,9 @@ still open.
 
 ## 9. Beating C, not just catching up
 
-The standard library is now within 1.0–1.5× of the C twin on 10 of 13
-benchmarks (`bench/results.md`), and ahead on four. Closing the rest is a
+The standard library is at or ahead of the C twin on three of its thirteen
+benchmarks and within 1.25× on six more (`bench/results.md`); seven are
+between 1.26× and 2.3× behind. Closing that is a
 sequence of known taxes, not research: `str` as `(ptr, len)` instead of
 `strlen`, borrowed accessors as the default instead of clones, one hash probe
 per operation instead of two, and a bounds-check proof that understands
