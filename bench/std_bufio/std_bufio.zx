@@ -1,0 +1,54 @@
+// bench/std_bufio — write a 100k-line file, then read it line by line with
+// `bufio::Reader`. argv[1] scales the read passes (default 1). The C twin is
+// std_bufio.c (getline); both print the same `std_bufio <scale> <sum>` line.
+use bufio;
+use fs;
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let path = "/tmp/zexi_bench_std_bufio.txt";
+    let mut data = String::new();
+    for i in 0..100000 {
+        data.push_str("line ");
+        data += i * 37;
+        data.push_str(" of the benchmark input file\n");
+    }
+    match fs::write_str(path, data.as_str()) {
+        Ok(n) => {}
+        Err(e) => {
+            println("std_bufio: I/O error");
+            return 1;
+        }
+    }
+    let mut sum: i64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 10 * scale {
+        match fs::open(path) {
+            Ok(f) => {
+                let r = bufio::Reader::from_fd(f.fd());
+                loop {
+                    let line = r.read_line();
+                    if line.len() == 0 {
+                        break;
+                    }
+                    sum += line.len() as i64 + line.byte_at(5);
+                }
+                r.close();
+                match f.close() {
+                    Ok(u) => {}
+                    Err(e) => println("std_bufio: close failed"),
+                }
+            }
+            Err(e) => {
+                println("std_bufio: I/O error");
+                return 1;
+            }
+        }
+        pass += 1;
+    }
+    println("std_bufio", scale, sum);
+    0
+}

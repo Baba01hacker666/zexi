@@ -1,0 +1,55 @@
+// bench/std_codec — `codec::` over 256 KiB of binary data: base64 and hex
+// round trips plus crc32, adler32, fnv1a32 and fnv1a64. argv[1] scales the
+// passes (default 1). The C twin is std_codec.c; both print the same
+// `std_codec <scale> <hash>` line.
+use codec;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 61;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut data = String::new();
+    let mut x: u64 = 12345;
+    for i in 0..262144 {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        data.push_byte((x >> 56) as u8);
+    }
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 8 * scale {
+        let b64 = codec::base64_encode_bytes(data.as_bytes());
+        h = hash_str(h, &b64);
+        match codec::base64_decode_bytes(b64.as_bytes()) {
+            Ok(d) => h = hash_str(h, &d),
+            Err(e) => h = mix(h, 1),
+        }
+        let hx = codec::hex_encode_bytes(data.as_bytes());
+        h = hash_str(h, &hx);
+        match codec::hex_decode_bytes(hx.as_bytes()) {
+            Ok(d) => h = hash_str(h, &d),
+            Err(e) => h = mix(h, 1),
+        }
+        h = mix(h, codec::crc32_bytes(data.as_bytes()) as u64);
+        h = mix(h, codec::adler32_bytes(data.as_bytes()) as u64);
+        h = mix(h, codec::fnv1a32_bytes(data.as_bytes()) as u64);
+        h = mix(h, codec::fnv1a64_bytes(data.as_bytes()));
+        pass += 1;
+    }
+    println("std_codec", scale, h);
+    0
+}

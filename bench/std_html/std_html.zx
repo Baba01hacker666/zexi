@@ -1,0 +1,49 @@
+// bench/std_html — `html::` as a web handler uses it: escape user text,
+// percent-encode query values, and render a {{name}} template per row.
+// argv[1] scales the number of passes (default 1). The C twin is std_html.c;
+// both print the same `std_html <scale> <hash>` line.
+use html;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 7;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let body = "Tom & Jerry's <b>\"great\"</b> adventure through a long, plain sentence of text that needs no escaping at all, followed by more of it.";
+    let query = "name=zexi lang&tags=a,b,c&q=100% sure? yes/no #1";
+    let tpl = "<tr><td>{{id}}</td><td>{{ name }}</td><td>{{note}}</td><td>{{ raw | raw }}</td></tr>\n";
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 500 * scale {
+        for i in 0..100 {
+            let e = html::escape(body);
+            h = hash_str(h, &e);
+            let q = html::url_query(query);
+            h = hash_str(h, &q);
+            let mut v = html::vars();
+            v.set_int("id", i as i64);
+            v.set("name", "<zexi>");
+            v.set("note", "fast & small");
+            v.set("raw", "<i>ok</i>");
+            let row = html::template(tpl, &v);
+            h = hash_str(h, &row);
+        }
+        pass += 1;
+    }
+    println("std_html", scale, h);
+    0
+}

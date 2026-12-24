@@ -1,0 +1,52 @@
+// bench/std_sort — `sort::i64`, `sort::by_i64` (descending) and `sort::str`.
+// argv[1] scales the passes (default 1). The C twin is std_sort.c (qsort);
+// both print the same `std_sort <scale> <hash>` line.
+use sort;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut x: u64 = 12345;
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    let mut a: [i64; 100000] = [0; 100000];
+    while pass < 6 * scale {
+        for i in 0..a.len() {
+            x = x * 6364136223846793005 + 1442695040888963407;
+            a[i] = (x >> 20) as i64;
+        }
+        sort::i64(&mut a[0..a.len()]);
+        h = mix(h, a[0] as u64);
+        h = mix(h, a[50000] as u64);
+        for i in 0..a.len() {
+            x = x * 6364136223846793005 + 1442695040888963407;
+            a[i] = (x >> 20) as i64;
+        }
+        sort::by_i64(&mut a[0..a.len()], |p, q| p > q);
+        h = mix(h, a[0] as u64);
+        h = mix(h, a[50000] as u64);
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..20000 {
+            x = x * 6364136223846793005 + 1442695040888963407;
+            let mut s = String::from("name-");
+            s += (x >> 40) as i64;
+            names.push(s);
+        }
+        sort::str(&mut names);
+        for k in 0..names.len() {
+            if k % 997 == 0 {
+                h = mix(h, names[k].len() as u64);
+                h = mix(h, names[k].byte_at(names[k].len() - 1) as u64);
+            }
+        }
+        pass += 1;
+    }
+    println("std_sort", scale, h);
+    0
+}

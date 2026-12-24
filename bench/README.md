@@ -24,6 +24,26 @@ numbers for the Zexi and C rows.
 | `match` | `match` dispatch in a hot state machine |
 | `bounds` | `for i in 0..len` indexing over a fixed array and a shared slice |
 
+The `std_*` benchmarks measure the standard library itself: the Zexi program
+calls `std` modules, and the C twin does the same work by hand against libc
+(`strstr`, `memchr`, `math.h`, `snprintf`, …).
+
+| name | what it exercises |
+| --- | --- |
+| `std_strings` | `strings::` split, join, replace, case conversion, search |
+| `std_text` | `text::` search, replace, case, words and lines over ~1 MB |
+| `std_codec` | base64 and hex round trips, crc32, adler32, FNV-1a |
+| `std_html` | escaping, URL-query encoding and `{{name}}` templates |
+| `std_math_int` | integer helpers: bit counts, `isqrt`, `gcd`, `pow_mod` |
+| `std_math_float` | `sqrt`, trigonometry, `exp`/`ln`, `powf`, rounding |
+| `std_hashmap` | `HashMap<String, i64>` word counting and lookups |
+| `std_json` | parse, walk and stringify a 2000-record document |
+| `std_csv` | `csv::parse_line` and `csv::write` with quoted fields |
+| `std_conv` | `strconv::` / `fmt::` number formatting and parsing |
+| `std_path_url` | `path::` join/base/clean and `url::` parse/encode/decode |
+| `std_bufio` | reading a 100k-line file with `bufio::Reader` |
+| `std_sort` | `sort::i64`, `sort::f64` and `sort::str` |
+
 Each directory holds `<name>.zx` and `<name>.c`, plus `<name>.rs` when a Rust
 twin exists, with the checksum rule written at the top of the sources.
 
@@ -52,7 +72,7 @@ python3 bench/run_bench.py --exe ./zexic       # a prebuilt compiler
 
 `zexic` is built once with `go build` unless `--exe` is given; the C twins
 are built with `cc -std=gnu11 -O2 -fwrapv`, the flags `zexic` itself passes
-to the C compiler. Rust twins are built with `rustc -O` when `rustc` is on
+to the C compiler (plus `-lm` for the math twins). Rust twins are built with `rustc -O` when `rustc` is on
 `PATH` (or `--rustc` names one); without it those columns stay empty. Results
 land in [`results.md`](results.md) and [`results.json`](results.json), both
 recording the machine's details — compare rows only on the machine they name.

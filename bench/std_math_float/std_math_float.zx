@@ -1,0 +1,29 @@
+// bench/std_math_float — `math::` floating point in a hot loop: sqrt, sin,
+// cos, exp, ln, atan2, hypot, powf, floor and round. argv[1] scales the
+// iterations (default 1). The C twin is std_math_float.c (libm); both print
+// the same `std_math_float <scale> <sums>` line.
+use math;
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut a: f64 = 0.0;
+    let mut b: f64 = 0.0;
+    let mut c: f64 = 0.0;
+    let mut i: i64 = 0;
+    while i < 500000 * scale {
+        let t = (i % 10000) as f64 * 0.001 + 0.001;
+        a += math::sqrt(t * 1000.0);
+        let s = math::sin(t);
+        let co = math::cos(t);
+        a += s * s + co * co;
+        b += math::exp(t * 0.1) + math::ln(t + 1.0);
+        b += math::atan2(t, 2.0) + math::hypot(t, 3.0);
+        c += math::powf(t + 1.0, 1.5) + math::floor(t * 7.3) + math::round(t * 3.7);
+        i += 1;
+    }
+    println("std_math_float", scale, a, b, c);
+    0
+}

@@ -44,7 +44,12 @@ import time
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BENCHES = ["fib", "loops", "sort", "matmul", "strbuild", "match", "bounds"]
+BENCHES = ["fib", "loops", "sort", "matmul", "strbuild", "match", "bounds",
+           "std_strings", "std_text", "std_codec", "std_html", "std_math_int",
+           "std_math_float", "std_hashmap", "std_json", "std_csv", "std_conv",
+           "std_path_url", "std_bufio", "std_sort"]
+# C twins that call into libm.
+CLIBS = {"std_math_int": ["-lm"], "std_math_float": ["-lm"]}
 CFLAGS = ["-std=gnu11", "-O2", "-fwrapv"]  # what zexic passes to cc
 RUSTFLAGS = ["-O", "--edition", "2021"]
 LANGS = ["zexi", "c", "rust"]
@@ -89,7 +94,7 @@ def build_one(name, zexic, cc, rustc, out_dir):
             bins["zexi"] = zbin
     if os.path.exists(csrc):
         cbin = os.path.join(out_dir, name + "_c")
-        p = sh([cc] + CFLAGS + ["-o", cbin, csrc])
+        p = sh([cc] + CFLAGS + ["-o", cbin, csrc] + CLIBS.get(name, []))
         if p.returncode != 0:
             errs["c"] = "cc failed:\n" + p.stderr
         else:
@@ -261,10 +266,11 @@ def main():
         f.write("\nWhole-process wall time and peak RSS (VmHWM sampled while the "
                 "process runs), best of %d timed runs after "
                 "%d warmup run(s). Sizes are scale factors passed as argv[1]. "
-                "`C/zexi` and `Rust/zexi` above 1.0 mean Zexi was faster. Each "
+                "`zexi/C` and `zexi/Rust` are Zexi's time over the other's: above "
+                "1.0 means Zexi was slower. Each "
                 "row's implementations print the same checksum; a row that does "
                 "not is marked, not ranked.\n\n" % (args.reps, args.warmup))
-        f.write("| benchmark | size | zexi | C | Rust | C/zexi | Rust/zexi | zexi RSS | C RSS | Rust RSS | note |\n")
+        f.write("| benchmark | size | zexi | C | Rust | zexi/C | zexi/Rust | zexi RSS | C RSS | Rust RSS | note |\n")
         f.write("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
         for name, size, results, note in report:
             def cell(lang, key, fmt):
