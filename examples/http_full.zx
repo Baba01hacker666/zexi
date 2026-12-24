@@ -105,13 +105,13 @@ fn note_from_json(v: &json::Value) -> Note {
     let list = v.get("tags");
     let mut i: usize = 0;
     while i < list.len() {
-        tags.push(list.item(i).text());
+        tags.push(String::from(list.item(i).text()));
         i += 1;
     }
     return Note {
         id: v.get_int("id", 0),
-        title: v.get_str("title"),
-        body: v.get_str("body"),
+        title: String::from(v.get_str("title")),
+        body: String::from(v.get_str("body")),
         tags: tags,
         created: v.get_int("created", 0),
         updated: v.get_int("updated", 0),
@@ -148,7 +148,7 @@ fn load_store() -> Store {
             let mut i: usize = 0;
             while i < list.len() {
                 let item = list.item(i);
-                st.notes.push(note_from_json(&item));
+                st.notes.push(note_from_json(item));
                 i += 1;
             }
             return st;
@@ -306,17 +306,17 @@ fn check_fields(doc: &json::Value, need_title: bool) -> String {
 // apply_fields copies the fields present in a validated document onto a note.
 fn apply_fields(doc: &json::Value, n: &mut Note) {
     if doc.has("title") {
-        n.title = doc.get_str("title");
+        n.title = String::from(doc.get_str("title"));
     }
     if doc.has("body") {
-        n.body = doc.get_str("body");
+        n.body = String::from(doc.get_str("body"));
     }
     if doc.has("tags") {
         let list = doc.get("tags");
         let mut tags: Vec<String> = Vec::new();
         let mut i: usize = 0;
         while i < list.len() {
-            tags.push(list.item(i).text());
+            tags.push(String::from(list.item(i).text()));
             i += 1;
         }
         n.tags = tags;

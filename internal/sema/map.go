@@ -31,6 +31,8 @@ type mapMethodSig struct {
 	retOptionVal bool
 	// retOptionRef means the result is `Option<&V>`.
 	retOptionRef bool
+	// retOptionRefMut means the result is `Option<&mut V>`.
+	retOptionRefMut bool
 	// retVecKeys / retVecVals mean the result is a fresh `Vec` of every key or
 	// every value, cloned. Without them a map's contents cannot be visited at
 	// all: the table's order is internal and there is no iterator.
@@ -45,7 +47,9 @@ var mapMethods = map[string]mapMethodSig{
 	"is_empty":     {ret: types.BoolT},
 	"insert":       {params: []*types.Type{nil, nil}, isKey: []bool{true, false}, retOptionVal: true, mut: true},
 	"get":          {params: []*types.Type{nil}, isKey: []bool{true}, retOptionRef: true},
+	"get_mut":      {params: []*types.Type{nil}, isKey: []bool{true}, retOptionRefMut: true, mut: true},
 	"get_str":      {params: []*types.Type{types.StrT}, retOptionRef: true},
+	"get_mut_str":  {params: []*types.Type{types.StrT}, retOptionRefMut: true, mut: true},
 	"remove":       {params: []*types.Type{nil}, isKey: []bool{true}, retOptionVal: true, mut: true},
 	"contains_key": {params: []*types.Type{nil}, isKey: []bool{true}, ret: types.BoolT},
 	"contains_str": {params: []*types.Type{types.StrT}, ret: types.BoolT},
@@ -109,6 +113,14 @@ func (c *checker) optionOf(sp token.Span, elem *types.Type, byRef bool) *types.T
 	return &types.Type{Kind: types.Invalid}
 }
 
+// optionOfMutRef instantiates `Option<&mut T>`.
+func (c *checker) optionOfMutRef(sp token.Span, elem *types.Type) *types.Type {
+	if tmpl, ok := c.info.Enums["Option"]; ok {
+		return c.instantiateEnum(sp, tmpl, []*types.Type{types.RefTo(elem, true)})
+	}
+	return &types.Type{Kind: types.Invalid}
+}
+
 // inferMapCtor checks `HashMap::new()`. The key and value types come from the
 // turbofish, or from the expected type when the call appears where one is
 // known (`let m: HashMap<i32, String> = HashMap::new();`).
@@ -159,7 +171,7 @@ func (c *checker) inferMapMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 	// Borrowed-key lookups only make sense for maps keyed by `String`:
 	// `HashMap<str, V>` already stores borrowed keys and `contains_key` /
 	// `get` work without allocation, and integer/char keys are `Copy`.
-	if (x.Name == "get_str" || x.Name == "contains_str") && key.Kind != types.StringKind {
+	if (x.Name == "get_str" || x.Name == "get_mut_str" || x.Name == "contains_str") && key.Kind != types.StringKind {
 		c.errAt(x, "E0599", "no method `%s` on type `%s`", x.Name, recv)
 		for _, a := range x.Args {
 			c.checkExpr(a, nil)
@@ -195,6 +207,8 @@ func (c *checker) inferMapMethod(x *ast.MethodCallExpr, recv *types.Type) *types
 		return c.optionOf(x.Sp, val, false)
 	case sig.retOptionRef:
 		return c.optionOf(x.Sp, val, true)
+	case sig.retOptionRefMut:
+		return c.optionOfMutRef(x.Sp, val)
 	case sig.retVecKeys, sig.retVecVals:
 		// The snapshot clones every element so the map keeps ownership, so a
 		// payload with no clone (an arbitrary owning struct) is rejected here

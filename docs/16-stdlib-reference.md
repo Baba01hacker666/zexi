@@ -409,7 +409,8 @@ input, while `hex_decode_bytes`/`base64_decode_bytes` return
 | `String::from`, `Vec::new`, `HashMap::new` | container constructors |
 | `String::from_bytes(&bytes)` | copy a `&[u8]` / `&Vec<u8>` into an owned `String`; embedded NULs are kept as bytes |
 | `s.push_str(a, b, ...)` | append one or more `str` arguments in order (a `String` argument is borrowed) |
-| `HashMap::get_str(key: str)`, `HashMap::contains_str(key: str)` | borrowed-key lookups on `HashMap<String, V>` (no key allocation) |
+| `HashMap::get(key)`, `HashMap::get_mut(key)` | lookup borrowing the slot (`Option<&V>`) or borrowing it mutably to update in place (`Option<&mut V>`, no clone + reinsert) |
+| `HashMap::get_str(key: str)`, `HashMap::get_mut_str(key: str)`, `HashMap::contains_str(key: str)` | borrowed-key lookups on `HashMap<String, V>` (no key allocation) |
 | `HashMap::keys_vec()`, `HashMap::values_vec()` | snapshot every key or value into a fresh `Vec` (there is no map iterator) |
 | `Vec::get(i)`, `Vec::first()`, `Vec::last()` | `Option<&T>` lookups that borrow the slot instead of panicking like `v[i]` |
 | `Vec::swap(i, j)` | exchange two elements in place (bounds-checked); moves nothing, so it works for `String` elements too |

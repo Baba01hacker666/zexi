@@ -1092,7 +1092,9 @@ func (g *gen) emitDropFunc(d *dropType) {
 		g.w.indent++
 		g.w.line("if (v->ctrl[i]) {")
 		g.w.indent++
-		if t.Key.NeedsDrop() {
+		if t.Key.Kind == types.StringKind {
+			g.w.line("free(v->entries[i].key.ptr);")
+		} else if t.Key.NeedsDrop() {
 			g.w.line("zx_drop_%s(&v->entries[i].key);", typeMangle(t.Key))
 		}
 		if t.Val.NeedsDrop() {

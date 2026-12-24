@@ -19,16 +19,16 @@ harness prints.
 
 | benchmark | Zexi / C | what the C twin does differently |
 | --- | --- | --- |
-| codec, bufio, csv | 0.76–0.98 | nothing; these are ahead because of buffering choices |
-| conv, sort | 1.05–1.12 | parity |
-| html | 1.18–1.29 | per-template `String` growth |
-| path_url | 1.24 | short strings, dominated by `String` allocation |
-| strings | 1.26–1.29 | `strlen`-carrying `str` in every call |
-| text | 1.34–1.40 | same, plus per-byte loops the C compiler vectorises better |
-| math_int | 1.43 | no hardware `sqrt`/`clz`/`ctz`; pure Zexi bit loops |
-| math_float | 1.75–1.79 | no libm; `powf` within 29 ulp, `hypot` within 2 |
-| hashmap | 2.26–2.28 | one probe per operation instead of two, a cached hash, a 24-byte slot against our 32 |
-| json | 2.19–2.24 | reads values in place instead of copying 20 times |
+| codec, bufio, csv | 0.77–1.00 | nothing; buffering puts `bufio`/`csv` ahead and `codec` at parity |
+| conv, sort | 1.07–1.14 | parity |
+| strings | 1.16–1.18 | `strlen`-carrying `str` in every call |
+| html | 1.17–1.18 | per-template `String` growth |
+| hashmap | 1.10–1.15 | one probe per hit through `get_mut_str`; the C twin caches the full hash in its slot |
+| json | 1.23 | C's single-pass parser and serializer build narrower nodes; Zexi still builds an owning tree of wide `Value` records |
+| path_url | 1.30–1.32 | short strings, dominated by `String` allocation |
+| math_int | 1.36–1.37 | no hardware `sqrt`/`clz`/`ctz`; pure Zexi bit loops |
+| text | 1.52–1.54 | same `strlen` tax, plus per-byte loops the C compiler vectorises better |
+| math_float | 1.94–1.96 | no libm; `powf` within 29 ulp, `hypot` within 2 |
 
 ## 27.1 The taxes the design imposes
 
@@ -52,48 +52,77 @@ thread-local scratch buffer for short strings). Expect `strings`, `text`,
 `path_url` and `conv` to move from ~1.3 to ~1.0–1.05 in one step. It touches
 the whole ABI and most of the standard library, so it is a week, not an hour.
 
-### Copies where C would take a pointer
+### Copies where C would take a pointer (mostly fixed)
 
-`Vec::get`, `HashMap::get` and every `json::Value` accessor return owned
-values when the element is owning (`String`, `Value`). A walk over a JSON
-document therefore clones every string it looks at; the C twin reads a
-`(char*, len)` and moves on. `json` is 2.0× because of it, and the `hashmap`
-benchmark pays a clone per insert.
+`json::Value`'s read accessors now borrow by default: `get`, `item` and
+`value_at` return `&Value`, while `get_str`, `text` and `key_at` return `str`
+over the stored bytes, and the parser reads its input as `&[u8]` instead of
+copying it into a `String`. A walk over a document no longer clones nodes or
+strings; call `.clone()` or `String::from(...)` where ownership is actually
+needed. That moved `json` from 2.2× to about 1.2× the C twin.
 
-A borrowed-accessor family exists (`get_str`, `get_ref`, `item`, `key_at`,
-`text`) but is not the default. Making borrowing the default needs the
-user-facing promise that the compiler will catch the mistake — that is what
-the borrow checker (`internal/sema/borrow.go`) now does for locals, within one
-function. The next rung is lifetimes across calls (27.3, item 5).
+`HashMap` now has `get_mut`/`get_mut_str` returning `Option<&mut V>`, so
+updating an existing entry hashes and probes once instead of cloning the value
+and reinserting it. A `String` key is stored as `(ptr, len)` rather than a
+full `String`, shrinking a `HashMap<String, i64>` slot from 32 to 24 bytes
+(matching the C twin) and avoiding capacity bookkeeping in the table.
+`Vec::get` already returned `Option<&T>`. Together that moved `hashmap` from
+2.3× to about 1.1×.
 
-### Bounds checks with a narrow elision rule
+What remains is the insert-or-update path: `insert` still hashes and probes
+even when the key is present, so `match m.get_mut_str(k) { None =>
+m.insert(...) }` pays two probes on a miss. Borrowing a value out of a map
+also still relies on the local borrow checker rather than lifetimes across
+calls (27.5, item 3).
 
-The C backend elides a check when the index is `for i in 0..hi`, `hi` is
-constant, and the receiver is a fixed array of at least `hi` elements. That
-covers a hand-written loop over a constant-sized array and nothing else.
+### Bounds checks with a partial elision rule
+
+The C backend proves a check away when the index is a local loop variable and
+the receiver's length is visible in the loop condition:
+
+- `for i in 0..hi` with a constant `hi` over a fixed array of at least `hi`
+  elements;
+- `for i in 0..s.len()` over a shared slice `s` (a `&[T]` binding, not an
+  owning `Vec`), as long as `s` is not reassigned in the body;
+- `while i < s.len()` (or `i < len(s)`) at the top of the body for a shared
+  slice or fixed array, until `i` or `s` is assigned or borrowed exclusively.
+
+`zexic build --report-bounds` reports how many checks were elided and kept, so
+the proof is inspectable. That covers the idiomatic slice walk, including
+`bench/bounds` (`2 elided, 0 kept`), but not a nonzero lower bound, compound
+conditions, an owning `Vec` receiver, a slice reached through a field or a
+function call, or a range established by an earlier `if` guard.
 
 C's own code reads `p[i]` with no check at all, so on any indexing-heavy loop
-the comparison is C's cost minus zero. The ways forward, cheapest first:
+outside those shapes the comparison is still C's cost plus a branch. The ways
+forward, cheapest first:
 
-1. Teach the loop-range proof about *slices* (`for i in 0..v.len()` over
-   `v: &[T]` with `v` not reassigned in the body) — a day, and it covers the
-   idiomatic loop.
+1. Reuse facts from an earlier guard in the same block (`if i < v.len() {
+   v[i] }`) and handle compound conditions; extend the slice form to owning
+   `Vec` locals while they are not resized or otherwise exclusively borrowed.
 2. Emit `__builtin_unreachable()`-style assumptions from a type invariant
-   (`len <= cap`, `index < len` after a check earlier in the same block) so the
-   C compiler can fold repeated checks — a week.
+   (`len <= cap`, `index < len` after a check) so the C compiler can fold
+   repeated checks — a week.
 3. Offer explicit unchecked accessors (`get_unchecked`) for the few hot spots
    in the standard library — an hour, and it puts the risk in one place.
 
-### Two probes per hash-map operation
+### Hash-map probe and hash costs (narrowed)
 
-`m.get_str(k)` hashes the key, then `m.insert(k, v)` hashes it again. C's twin
-keeps the hash in the slot and probes once. The slot is also 32 bytes (control
-byte, key `String`, value `i64`) against C's 24, so a probe straddles two cache
-lines where C's does not.
+`get_mut_str(k)` now updates an existing value in place: one hash, one probe,
+no clone or reinsert. `String` slots keep only `(ptr, len)`, so an
+`HashMap<String, i64>` slot is 24 bytes like the C twin's instead of 32.
+
+What is left is the insert-or-update path. `insert` hashes and probes
+regardless, and a miss handled as `match m.get_mut_str(k) { None =>
+m.insert(...) }` hashes and probes twice. The C twin also caches the full
+64-bit hash in the slot and scans `String` keys with `strcmp`, while Zexi
+stores only a 1-byte control tag and rehashes keys on resize and backward-shift
+deletion.
 
 The fix is an entry API (`m.entry(k)` returning a handle that can be filled),
-which is also what makes `insert` amortise: hash once, probe once, write once.
-A `HashMap<K, i64>` whose key is short could then keep the key inline.
+which is also what makes `insert` amortise: hash once, probe once, write once
+for both hit and miss. A `HashMap<K, i64>` whose key is short could then keep
+the key inline.
 
 ### Every allocation is a `malloc`
 
@@ -195,14 +224,16 @@ Ordered by value per unit of risk, with the reason:
 1. **`str` as `(ptr, len)`** — removes the largest tax across four benchmarks
    and every C interop call; no semantic change for programs (the NUL
    restriction is already documented).
-2. **Entry API for `HashMap`, borrowed JSON accessors as the default** — the
-   two biggest remaining gaps (1.9× and 2.0×) are API-shaped, not
-   compiler-shaped.
+2. **Entry API for `HashMap`** — borrowed JSON accessors are now the default
+   and `get_mut`/`get_mut_str` handle in-place updates; the remaining API-shaped
+   cost is insert-or-update with one probe (`hashmap` is ~1.1×, `json` ~1.2×).
 3. **Lifetimes across calls** (`docs/04` §4.6: regions on a CFG in MIR) — makes
    item 2 safe to push further, and is the prerequisite for `noalias`.
 4. **`noalias` + niche layouts** — the first two things that make us faster
    than the C twin rather than merely equal.
-5. **Bounds-check elision over slices**, then `assume` from type invariants.
+5. **Broaden bounds-check elision** beyond local slice loops (earlier guards,
+   compound conditions, owning `Vec` receivers), then `assume` from type
+   invariants.
 6. **An arena seam in the allocator and one tree-shaped user** (`json`
    parsing, `html` templating).
 7. **PGO by default in `--release`, and `-march=` passthrough.**

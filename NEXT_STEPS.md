@@ -130,9 +130,17 @@ forward most. Ordered by value per unit of risk, not by ambition.
   of walking byte by byte. The move checker also understands a branch that
   returns: a value returned from an `if` or `match` arm is no longer reported as
   moved on the path that continues past it.
-- **Borrowed map lookups.** `HashMap<String, V>` has `get_str`/`contains_str`
-  that hash and compare over the borrowed bytes, so a template lookup no
-  longer allocates a key for every `{{name}}`.
+- **Borrowed map lookups and in-place updates.** `HashMap<String, V>` has
+  `get_str`/`contains_str` that hash and compare over the borrowed bytes, so a
+  template lookup no longer allocates a key for every `{{name}}`.
+  `get_mut`/`get_mut_str` return `Option<&mut V>` so an existing value is
+  updated without cloning and reinserting, and a `String` key's slot stores
+  only `(ptr, len)` (24 bytes total with an `i64` value, matching the C twin).
+- **JSON reads borrow by default.** `json::Value::get`/`item`/`value_at`
+  return `&Value` and `get_str`/`text`/`key_at` return `str`, so walking a
+  document copies nothing; `json::parse` reads its input as `&[u8]` instead of
+  copying it into a `String`. Call `.clone()` or `String::from(...)` for
+  ownership.
 - **A `match` on a borrowed enum binds a pointer, not a copy.** `match self`
   through `&self` (or any `&T`/`*T` scrutinee, a dereference, or a field of one)
   now matches the referent in place: `ref s` in a pattern borrows the payload
@@ -446,7 +454,7 @@ still open.
 | `Vec` closure helpers (`each`, `count`, `any`, `all`) needed `Copy` elements | **fixed** — a closure may take `&T` and borrow each element in place |
 | `while` conditions could not allocate | **stale claim** — a temporary owner in the condition works (`while (String::from("ab") + "c").len() > 0 && n < 2 {}`); the generated loop drops it per iteration |
 | Matching an enum through a borrow reported `E0507` | **stale claim** for `Copy` payloads — `match s { Shape::Circle(r) => … }` on `s: &Shape` binds by value and works. The real restriction is binding an *owning* payload, listed below |
-| `HashMap::get` allocated a key per lookup | **fixed earlier** — `get_str`/`contains_str` hash the borrowed bytes |
+| `HashMap::get` allocated a key per lookup | **fixed** — `get_str`/`contains_str` hash the borrowed bytes; `get_mut`/`get_mut_str` update in place and `String` keys keep a compact `(ptr, len)` slot |
 | A `Vec` could not be passed where a slice was wanted | **fixed** — `&Vec<T>` / `&mut Vec<T>` unsize to `&[T]` / `&mut [T]` (the headers share `(ptr, len)`), so `sort::i64(&mut v)`, `sort::by_i64(&mut v, …)`, and any `&[T]` parameter accept a `Vec` directly |
 | `sort::by_i64` broke qsort's comparator contract | **fixed** — with a caller `less`, the comparator returned only `-1`/`+1`, so no pair ever compared equal and the result depended on libc internals; it now asks the predicate both ways |
 | Appending a number to a `String` allocated | **fixed** — `String::push_int` / `push_uint` / `push_float` write the digits in place, reusing the receiver's buffer (the runtime already had them; only the method table was missing) |
@@ -492,12 +500,12 @@ still open.
 ## 9. Beating C, not just catching up
 
 The standard library is at or ahead of the C twin on three of its thirteen
-benchmarks and within 1.25× on six more (`bench/results.md`); seven are
-between 1.26× and 2.3× behind. Closing that is a
-sequence of known taxes, not research: `str` as `(ptr, len)` instead of
-`strlen`, borrowed accessors as the default instead of clones, one hash probe
-per operation instead of two, and a bounds-check proof that understands
-slices. `docs/27-surpassing-c.md` prices each of them and gives the order.
+benchmarks and within 1.25× on six more (`bench/results.md`); four are
+between 1.30× and 2.0× behind. Closing that is a sequence of known taxes, not
+research: `str` as `(ptr, len)` instead of `strlen`, an entry API for
+one-probe insert-or-update, and a bounds-check proof that understands more
+slice and `Vec` shapes. `docs/27-surpassing-c.md` prices each of them and
+gives the order.
 
 Beyond parity, four things a safe language can do that C cannot, all of which
 need the work above first:

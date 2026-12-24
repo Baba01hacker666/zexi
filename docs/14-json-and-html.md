@@ -62,17 +62,26 @@ fn main() -> i32 {
 
 `parse` returns `Result<Value, String>`; the error text names the byte offset
 where the document stopped making sense (`json: expected `,` or `]` at byte 5`).
-`json::valid(raw)` is the same check without building a value.
+`json::valid(raw)` is the same check without building a value. Parsing borrows
+the input bytes while it reads and allocates only the value tree.
+
+The read accessors borrow from the document: `get`, `item` and `value_at`
+return `&Value`, while `get_str`, `text` and `key_at` return `str` over the
+stored bytes. Walking a large document therefore copies nothing; call
+`.clone()` or `String::from(...)` when an owned copy is needed. A missing
+member or out-of-range index gives the shared null value (so `.is_null()` is
+true), the empty `str`, or the typed getter's fallback.
 
 | Call | Result |
 | --- | --- |
 | `json::parse(raw)` | `Result<Value, String>` |
 | `json::valid(raw)` | bool |
 | `v.is_null/is_bool/is_int/is_num/is_number/is_str/is_array/is_object()` | kind test |
-| `v.as_i64()`, `v.as_f64()`, `v.as_bool()`, `v.text()` | payload, converted where sensible |
-| `v.len()`, `v.is_empty()`, `v.item(i)` | array/object size and one array element |
-| `v.get(key)`, `v.get_str/get_int/get_f64/get_bool(key, fallback)` | object member, by value |
-| `v.has(key)`, `v.index_of(key)`, `v.key_at(i)`, `v.value_at(i)` | object inspection and iteration |
+| `v.as_i64()`, `v.as_f64()`, `v.as_bool()`, `v.text()` | payload, converted where sensible (`text()` borrows a `str`) |
+| `v.len()`, `v.is_empty()`, `v.item(i)` | array/object size and one borrowed array element (`&Value`; null out of range) |
+| `v.get(key)` | borrowed object member (`&Value`; shared null when absent) |
+| `v.get_str(key)`, `v.get_int/get_f64/get_bool(key, fallback)` | borrowed member string (`str`), or typed value with fallback |
+| `v.has(key)`, `v.index_of(key)`, `v.key_at(i)`, `v.value_at(i)` | object inspection and iteration (`key_at` borrows `str`, `value_at` borrows `&Value`) |
 | `v.clone()` | deep copy |
 
 **Numbers keep their identity.** A JSON integer that fits in `i64` stays an

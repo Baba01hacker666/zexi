@@ -1609,3 +1609,121 @@ fn main() -> i32 {
 `
 	wantOutput(t, "text_search_blocks", src, "63 17 15 15 13 2 0 0 0  0\nABC-XYZ{|}~@_ abc-xyz{|}~@[\n")
 }
+
+// TestHashMapGetMut pins in-place updates through `get_mut`/`get_mut_str`.
+// Updating a value through lookup used to take a clone + reinsert (two probes),
+// and a String key lived in a 24-byte slot instead of the compact 16-byte
+// (ptr, len) storage. Mutating a miss must leave the map untouched.
+func TestHashMapGetMut(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn main() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(String::from("a"), 1);
+    m.insert(String::from("b"), 2);
+    match m.get_mut_str("a") {
+        Some(v) => *v += 10,
+        None => println("missing"),
+    }
+    match m.get_mut_str("a") {
+        Some(v) => *v *= 2,
+        None => println("missing"),
+    }
+    match m.get_str("a") {
+        Some(v) => println(*v),
+        None => println("missing"),
+    }
+    match m.get_mut(String::from("b")) {
+        Some(v) => *v = 7,
+        None => println("missing"),
+    }
+    match m.get_str("b") {
+        Some(v) => println(*v),
+        None => println("missing"),
+    }
+    println(m.get_mut_str("zz").is_none(), m.get_mut(String::from("zz")).is_none());
+    println(m.len());
+    m.remove(String::from("a"));
+    println(m.contains_str("a"), m.len());
+
+    let mut s: HashMap<String, String> = HashMap::new();
+    s.insert(String::from("hello"), String::from("world"));
+    match s.get_mut_str("hello") {
+        Some(v) => v.push_str("!"),
+        None => println("missing"),
+    }
+    match s.get_str("hello") {
+        Some(v) => println(v.as_str()),
+        None => println("missing"),
+    }
+    match s.get_mut_str("hello") {
+        Some(v) => *v = String::from("replaced"),
+        None => println("missing"),
+    }
+    match s.get_str("hello") {
+        Some(v) => println(v.as_str()),
+        None => println("missing"),
+    }
+    let keys = s.keys_vec();
+    let vals = s.values_vec();
+    println(keys.len(), keys[0].as_str(), vals[0].as_str());
+
+    let mut raw: Vec<u8> = Vec::new();
+    raw.push(65); raw.push(0); raw.push(66);
+    let nk = String::from_bytes(&raw);
+    let mut nm: HashMap<String, i64> = HashMap::new();
+    nm.insert(nk.clone(), 4);
+    match nm.get_mut(nk) {
+        Some(v) => *v += 1,
+        None => println("missing"),
+    }
+    match nm.get(nk) {
+        Some(v) => println(*v),
+        None => println("missing"),
+    }
+}
+`
+	want := "22\n7\ntrue true\n2\nfalse 1\nworld!\nreplaced\n1 hello replaced\n5\n"
+	wantOutput(t, "hashmap_get_mut", src, want)
+}
+
+// TestJSONBorrowedAccessors pins the default borrowing API: get/item/value_at
+// hand back `&Value`, get_str/text/key_at hand back `str`, absent lookups yield
+// the shared null or "", and clone gives an independent owned copy.
+func TestJSONBorrowedAccessors(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use json;
+
+fn main() {
+    let raw = "{\"name\":\"zexi\",\"nums\":[10,20],\"n\":null}";
+    let mut doc = match json::parse(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            println(e);
+            return;
+        }
+    };
+    println(doc.get("name").text(), doc.get_str("name"));
+    println(String::from(doc.get_str("name")).len());
+    println(doc.get("missing").is_null(), doc.get_str("missing").len(), doc.key_at(99).len());
+    let nums = doc.get("nums");
+    println(nums.len(), nums.item(0).as_i64(), nums.item(1).as_i64(), nums.item(9).is_null());
+    println(doc.get("n").is_null(), doc.value_at(99).is_null());
+    let mut i: usize = 0;
+    while i < doc.len() {
+        println(doc.key_at(i).len(), doc.value_at(i).is_null());
+        i += 1;
+    }
+    let owned = doc.get("name").clone();
+    doc.set_str("name", "changed");
+    println(owned.text(), doc.get_str("name"));
+}
+`
+	want := "zexi zexi\n4\ntrue 0 0\n2 10 20 true\ntrue true\n4 false\n4 false\n1 true\nzexi changed\n"
+	wantOutput(t, "json_borrowed_accessors", src, want)
+}

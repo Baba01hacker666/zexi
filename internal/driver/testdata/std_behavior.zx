@@ -335,7 +335,7 @@ fn test_json() {
     arr.push_str("two");
     o.set("arr", arr);
     let removed = o.remove("s");
-    show(removed.text());
+    show(String::from(removed.text()));
     show(json::stringify(&o));
 }
 

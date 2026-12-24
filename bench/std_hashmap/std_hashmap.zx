@@ -1,5 +1,6 @@
 // bench/std_hashmap — `HashMap<String, i64>` word counting: 2M updates per
-// size unit over 20k distinct keys, looked up with get_str, then a sweep of
+// size unit over 20k distinct keys, updated in place through get_mut_str (the
+// C twin's find-and-increment) and inserted on a miss, then a sweep of
 // lookups. argv[1] scales the updates (default 1). The C twin is
 // std_hashmap.c; both print the same `std_hashmap <scale> <sum>` line.
 
@@ -21,11 +22,12 @@ fn main() -> i32 {
         x = x * 6364136223846793005 + 1442695040888963407;
         let k = ((x >> 33) % 20000) as usize;
         let w = words[k].as_str();
-        let cur = match m.get_str(w) {
-            Some(v) => *v,
-            None => 0,
-        };
-        m.insert(words[k].clone(), cur + 1);
+        match m.get_mut_str(w) {
+            Some(v) => *v += 1,
+            None => {
+                m.insert(words[k].clone(), 1);
+            }
+        }
         n += 1;
     }
     let mut sum: i64 = m.len() as i64;

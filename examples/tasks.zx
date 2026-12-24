@@ -41,7 +41,7 @@ fn load() -> Vec<Task> {
     while i < items.items.len() {
         let item = &items.items[i];
         tasks.push(Task {
-            text: item.get_str("text"),
+            text: String::from(item.get_str("text")),
             done: item.get_bool("done"),
         });
         i += 1;

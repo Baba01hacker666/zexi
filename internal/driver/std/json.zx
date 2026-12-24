@@ -64,6 +64,11 @@ pub struct Value {
     pub fields: Vec<Field>,
 }
 
+// The shared null value a borrowed accessor returns when a member or element
+// is absent. It lives in the module's C block below; `null()` can build fresh
+// values, this is the one a `&Value` can point at.
+extern "C" fn zxj_null_value() -> &Value;
+
 // --- constructors ----------------------------------------------------------
 
 // null makes the JSON `null` value.
@@ -193,12 +198,13 @@ impl Value {
         return 0.0;
     }
 
-    // text is the string payload ("" for every other kind).
-    pub fn text(&self) -> String {
+    // text borrows the string payload ("" for every other kind). Use
+    // `String::from(v.text())` when an owned copy is needed.
+    pub fn text(&self) -> str {
         if self.kind == STR {
-            return self.s.clone();
+            return self.s.as_str();
         }
-        return String::new();
+        return "";
     }
 
     // len is the number of array items or object members (0 otherwise).
@@ -216,17 +222,14 @@ impl Value {
         return self.len() == 0;
     }
 
-    // item is element i of an array (null when out of range).
-    //
-    // `item`, `get` and `value_at` return deep copies. A hot loop over a big
-    // document can borrow through the public fields instead
-    // (`let it = &doc.items[i];`), as long as `doc` is not modified while the
-    // borrow is in use: the compiler does not check that yet.
-    pub fn item(&self, i: usize) -> Value {
+    // item borrows element i of an array (the shared null value when out of
+    // range), so walking a document copies nothing. Call `.clone()` for an
+    // owned deep copy.
+    pub fn item(&self, i: usize) -> &Value {
         if self.kind != ARR || i >= self.items.len() {
-            return null();
+            return zxj_null_value();
         }
-        return self.items[i].clone();
+        return &self.items[i];
     }
 
     // index_of is the position of `key` in an object, or -1.
@@ -257,38 +260,38 @@ impl Value {
     //         println(doc.key_at(i), doc.value_at(i).as_i64());
     //         i += 1;
     //     }
-    pub fn key_at(&self, i: usize) -> String {
+    pub fn key_at(&self, i: usize) -> str {
         if self.kind != OBJ || i >= self.fields.len() {
-            return String::new();
+            return "";
         }
-        return self.fields[i].key.clone();
+        return self.fields[i].key.as_str();
     }
 
-    // value_at is a copy of member i's value (null when out of range).
-    pub fn value_at(&self, i: usize) -> Value {
+    // value_at borrows member i's value (the shared null when out of range).
+    pub fn value_at(&self, i: usize) -> &Value {
         if self.kind != OBJ || i >= self.fields.len() {
-            return null();
+            return zxj_null_value();
         }
-        return self.fields[i].value.clone();
+        return &self.fields[i].value;
     }
 
-    // get is the member named `key` (null when absent).
-    pub fn get(&self, key: str) -> Value {
+    // get borrows the member named `key` (the shared null when absent).
+    pub fn get(&self, key: str) -> &Value {
         let i = self.index_of(key);
         if i < 0 {
-            return null();
+            return zxj_null_value();
         }
-        return self.fields[i as usize].value.clone();
+        return &self.fields[i as usize].value;
     }
 
-    // get_str is `get(key).text()` -- the usual way to read a JSON string.
-    // The typed getters read the member in place instead of copying it.
-    pub fn get_str(&self, key: str) -> String {
+    // get_str borrows the member's string payload ("" when absent or not a
+    // string). The typed getters read the member in place too.
+    pub fn get_str(&self, key: str) -> str {
         let i = self.index_of(key);
         if i < 0 || self.fields[i as usize].value.kind != STR {
-            return String::new();
+            return "";
         }
-        return self.fields[i as usize].value.s.clone();
+        return self.fields[i as usize].value.s.as_str();
     }
 
     // get_int reads a member as an integer, with `fallback` when it is absent
@@ -580,7 +583,7 @@ pub fn pretty(v: &Value, indent: i32 = 2) -> String {
 // --- parsing ---------------------------------------------------------------
 
 struct Parser {
-    raw: String,
+    raw: &[u8],
     pos: usize,
     depth: i32,
 }
@@ -598,7 +601,7 @@ impl Parser {
         if self.pos >= self.raw.len() {
             return -1;
         }
-        return self.raw.byte_at(self.pos);
+        return self.raw[self.pos] as i64;
     }
 
     fn bump(&mut self) -> i64 {
@@ -664,7 +667,7 @@ impl Parser {
         let w = word.as_bytes();
         let mut i: usize = 0;
         while i < w.len() {
-            if self.raw.byte_at(self.pos + i) != w[i] as i64 {
+            if self.pos + i >= self.raw.len() || self.raw[self.pos + i] != w[i] {
                 return Err(err_at(self.pos, "unknown literal"));
             }
             i += 1;
@@ -683,14 +686,14 @@ impl Parser {
             let start = self.pos;
             let mut end = start;
             while end < self.raw.len() {
-                let b = self.raw.byte_at(end);
+                let b = self.raw[end];
                 if b == 34 || b == 92 || b < 32 {
                     break;
                 }
                 end += 1;
             }
             if end > start {
-                let raw = self.raw.as_bytes();
+                let raw = self.raw;
                 out.push_bytes(&raw[start..end]);
                 self.pos = end;
             }
@@ -822,7 +825,7 @@ impl Parser {
         if digits == 0 {
             return Err(err_at(start, "expected a value"));
         }
-        let raw = self.raw.as_bytes();
+        let raw = self.raw;
         let end = self.pos;
         if is_int {
             let mut iv: i64 = 0;
@@ -920,7 +923,8 @@ fn hex_value(c: i64) -> i64 {
 // parse turns JSON text into a Value. Errors carry the byte offset where the
 // document stopped making sense.
 pub fn parse(raw: str) -> Result<Value, String> {
-    let mut p = Parser { raw: String::from(raw), pos: 0, depth: 0 };
+    let bytes = raw.as_bytes();
+    let mut p = Parser { raw: bytes, pos: 0, depth: 0 };
     let mut v = null();
     p.value(&mut v)?;
     p.skip_ws();
@@ -950,6 +954,11 @@ c """
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The shared null a borrowed accessor points at when a member is absent.
+   Zero-initialised, which is JSON null (kind == 0 in json.zx). */
+static zx_Value zxj_null_value_storage = {0};
+zx_Value *zxj_null_value(void) { return &zxj_null_value_storage; }
 
 /* Significant digits in a %g rendering: leading and trailing zeros and the
  * exponent do not count. */
