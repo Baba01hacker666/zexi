@@ -292,6 +292,16 @@ func (g *gen) emitPrefix() {
 		g.seedByteSlice()
 	}
 	g.collectDropTypes()
+	// The collectors above walk maps, so the order they recorded array, slice,
+	// Vec and HashMap types in is random in Go — the generated C then differed
+	// between two runs of the same compiler. Sorting the orders here (after all
+	// four collectors have run, before anything is emitted) makes the output
+	// reproducible without changing what is emitted: every type definition's
+	// dependencies are resolved by name at emission, not by list position.
+	sort.Strings(g.arrayOrder)
+	sort.Strings(g.sliceOrder)
+	sort.Strings(g.vecOrder)
+	sort.Strings(g.mapOrder)
 	g.runtime()
 	g.typeDefs()
 	g.sliceRuntime()
@@ -980,6 +990,11 @@ func (g *gen) collectDropTypes() {
 	for _, t := range g.info.DeclTypes {
 		walk(t)
 	}
+	// The walk above visits maps, so the order it recorded the types in is
+	// random in Go. Emitting in that order made the generated C differ between
+	// two runs of the same compiler on the same input; sorting by the mangled
+	// name makes the output reproducible.
+	sort.Slice(g.dropTypes, func(i, j int) bool { return g.dropTypes[i].name < g.dropTypes[j].name })
 }
 
 // dropFuncs emits forward declarations and definitions for the destructor and
@@ -1856,8 +1871,10 @@ func (g *gen) jumpStmt(x *ast.JumpExpr) {
 		}
 		if x.Val != nil && res != "" {
 			// Move the value out before the body's destructors run, so a break
-			// value that is itself a body local is not freed first.
-			g.w.line("%s = %s;", res, g.consume(x.Val))
+			// value that is itself a body local is not freed first. A temporary
+			// the value borrows from is hoisted into the body and freed by the
+			// destructors that follow.
+			g.w.line("%s = %s;", res, g.scopedValue(x.Val, g.info.TypeOf(x.Val)))
 		} else if x.Val != nil {
 			g.w.line("%s;", g.value(x.Val))
 		}
@@ -4400,9 +4417,19 @@ func (g *gen) matchValue(x *ast.MatchExpr) string {
 	g.w = sub
 	g.subExpr++
 	g.pushScope()
+	// The match block owns a drop frame from the start: a temporary the
+	// scrutinee borrows from (`match f(make().as_str()) { .. }`, which is also
+	// how `?` is lowered) is hoisted into this block, so its destructor has to
+	// run here too rather than outside the block, where the variable it names
+	// is out of scope.
+	g.openDropFrame()
+	saveSub := g.subExpr
+	g.subExpr = 0
 	st, m, sep, owned := g.bindMatchScrutinee(x.Scrutinee, sub)
+	g.subExpr = saveSub
 	if owned {
-		g.openDropFrame()
+		// Registered after the scrutinee's own temporaries, so the moved value
+		// is released before the buffer it may point into.
 		g.registerDrop(m, st)
 	}
 	result := ""
@@ -4413,9 +4440,7 @@ func (g *gen) matchValue(x *ast.MatchExpr) string {
 		sub.line("%s %s = %s;", ctype(t), result, zeroValue(t))
 	}
 	g.emitMatchArms(x, st, m, sep, result, sub)
-	if owned {
-		g.closeDropFrame()
-	}
+	g.closeDropFrame()
 	if result != "" {
 		sub.line("%s;", result)
 	}
@@ -4592,7 +4617,13 @@ func (g *gen) emitGuardedArms(x *ast.MatchExpr, st *types.Type, m, sep, result s
 			g.registerDrop(pm.name, pm.ty)
 		}
 		if result != "" && !g.exprDiverges(arm.Body) {
-			w.line("%s = %s;", result, g.consume(arm.Body))
+			// The arm's temporaries belong to the arm block, so they are freed
+			// on the way out of it (right below) instead of leaking.
+			saveW := g.w
+			g.w = w
+			v := g.scopedValue(arm.Body, g.info.TypeOf(arm.Body))
+			g.w = saveW
+			w.line("%s = %s;", result, v)
 		} else {
 			save := g.w
 			g.w = w
@@ -4677,7 +4708,14 @@ func (g *gen) emitSwitch(x *ast.MatchExpr, st *types.Type, m, sep, result string
 		g.bindArm(w, arm.Pat, st, m, sep, isEnum, false)
 		g.trapDepth++
 		if result != "" && !g.exprDiverges(arm.Body) {
-			w.line("%s = %s;", result, g.consume(arm.Body))
+			// The arm's own temporaries are freed by its drop frame, so they
+			// are hoisted into the arm block rather than leaking inside the
+			// expression.
+			save := g.w
+			g.w = w
+			v := g.scopedValue(arm.Body, g.info.TypeOf(arm.Body))
+			g.w = save
+			w.line("%s = %s;", result, v)
 		} else {
 			save := g.w
 			g.w = w
@@ -5299,6 +5337,25 @@ func (g *gen) condValue(e ast.Expr) string {
 		v = "({ " + sub.b.String() + " })"
 	}
 	g.w, g.subExpr, g.borrowOutlives, g.freeTemps = save, saveSub, saveEscape, saveFree
+	return v
+}
+
+// scopedValue lowers e where its value is stored into a place that outlives the
+// expression: a `match` arm's result, a `break` value, or an assignment.
+//
+// Temporaries e borrows from (`f(make().as_str())`) are hoisted into the
+// enclosing block and dropped with it, instead of being bound inside the
+// expression, where nothing could free them. That is only correct when the
+// stored type cannot hold a borrow; when it can (`let s = ... as_str()`), the
+// temporary stays inside the expression and leaks rather than dangle.
+func (g *gen) scopedValue(e ast.Expr, want *types.Type) string {
+	if mayBorrow(want, map[any]bool{}) {
+		return g.consume(e)
+	}
+	saveSub, saveFree, saveBorrow := g.subExpr, g.freeTemps, g.borrowOutlives
+	g.subExpr, g.freeTemps, g.borrowOutlives = 0, true, 0
+	v := g.consume(e)
+	g.subExpr, g.freeTemps, g.borrowOutlives = saveSub, saveFree, saveBorrow
 	return v
 }
 

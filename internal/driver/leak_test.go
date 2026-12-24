@@ -543,3 +543,28 @@ fn main() -> i32 {
 }
 `, "abcdef\nabcdef\n", "ASAN_OPTIONS=detect_leaks=0")
 }
+
+// TestClosureReturnDropsLocals: a `return` inside a closure body leaves the
+// closure, so its locals (and any temporary in the returned expression) must be
+// dropped on that path, and `return` must not escape into the enclosing
+// function.
+func TestClosureReturnDropsLocals(t *testing.T) {
+	t.Parallel()
+	compileLeakCase(t, `fn applys(f: fn(i32) -> String) -> String { f(1) }
+
+fn main() {
+    let s = applys(|n| {
+        let a = String::from("x");
+        if n > 0 { return String::from("early"); }
+        a
+    });
+    println(s.as_str());
+    let t = applys(|n| {
+        let a = String::from("y");
+        if n > 0 { return a; }
+        String::from("late")
+    });
+    println(t.as_str());
+}
+`, "early\ny\n")
+}
