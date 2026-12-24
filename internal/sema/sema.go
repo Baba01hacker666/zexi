@@ -308,7 +308,8 @@ type checker struct {
 // lambdaFrame is one closure being checked.
 type lambdaFrame struct {
 	node     *ast.LambdaExpr
-	base     int // scope depth of the enclosing function at the `|`
+	base     int         // scope depth of the enclosing function at the `|`
+	ret      *types.Type // the closure's return type; `return` and `?` target it
 	captures []Capture
 }
 
@@ -1953,7 +1954,7 @@ func (c *checker) inferLambda(x *ast.LambdaExpr, expected *types.Type) *types.Ty
 	}
 
 	cl := &Closure{Params: params, Ret: expected.Ret}
-	frame := &lambdaFrame{node: x, base: len(c.scope)}
+	frame := &lambdaFrame{node: x, base: len(c.scope), ret: expected.Ret}
 
 	// Parameters are bindings like any other, so the body resolves them
 	// normally; `base` is above them, which keeps them out of the captures.
@@ -4667,7 +4668,7 @@ func (c *checker) inferPreludeMethod(x *ast.MethodCallExpr, base *types.Type) (*
 }
 
 func (c *checker) inferTry(x *ast.TryExpr, expected *types.Type) *types.Type {
-	ret := c.cur.Ret
+	ret := c.returnType()
 	retBase := ""
 	if ret != nil && ret.Kind == types.EnumKind && ret.En != nil {
 		retBase = nominalBaseName(ret)
@@ -5716,30 +5717,44 @@ func (c *checker) inferFor(x *ast.LoopExpr) *types.Type {
 	return types.UnitT
 }
 
+// returnType is the type `return` and `?` produce in the body being checked:
+// the innermost closure's return type inside a closure, since a `return` there
+// leaves the closure rather than the enclosing function.
+func (c *checker) returnType() *types.Type {
+	if n := len(c.lambdas); n > 0 {
+		return c.lambdas[n-1].ret
+	}
+	if c.cur == nil {
+		return nil
+	}
+	return c.cur.Ret
+}
+
 func (c *checker) inferJump(x *ast.JumpExpr) *types.Type {
 	switch x.Kind {
 	case token.KindReturn:
-		if c.cur == nil {
+		if c.returnType() == nil {
 			return types.NeverT
 		}
+		ret := c.returnType()
 		if x.Val == nil {
-			if c.cur.Ret.Kind != types.Unit {
-				c.errf(x.Sp, "E0308", "this function must return a value of type `%s`", c.cur.Ret)
+			if ret.Kind != types.Unit {
+				c.errf(x.Sp, "E0308", "this function must return a value of type `%s`", ret)
 			}
 			return types.NeverT
 		}
-		vt := c.checkExpr(x.Val, c.cur.Ret)
-		if c.cur.Ret.Kind == types.Invalid || (vt != nil && vt.Kind == types.Invalid) {
+		vt := c.checkExpr(x.Val, ret)
+		if ret.Kind == types.Invalid || (vt != nil && vt.Kind == types.Invalid) {
 			// The return type did not resolve (already reported); do not pile a
 			// mismatch on top of it.
 			return types.NeverT
 		}
-		if c.cur.Ret.Kind == types.Unit {
+		if ret.Kind == types.Unit {
 			if vt != nil && vt.Kind != types.Unit && vt.Kind != types.Never {
 				c.errAt(x.Val, "E0308", "this function returns `()`, so `return` cannot take a value")
 			}
-		} else if !c.assignable(c.cur.Ret, vt) {
-			c.errAt(x.Val, "E0308", "mismatched types: expected `%s`, found `%s`", c.cur.Ret, vt)
+		} else if !c.assignable(ret, vt) {
+			c.errAt(x.Val, "E0308", "mismatched types: expected `%s`, found `%s`", ret, vt)
 		}
 		return types.NeverT
 	case token.KindBreak:

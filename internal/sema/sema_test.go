@@ -2322,3 +2322,208 @@ func TestVecFoldElementMustBeBorrowed(t *testing.T) {
 		t.Fatalf("borrowed owning fold rejected: %v", codes)
 	}
 }
+
+// TestClosureReturnTargetsTheClosure pins that `return` and `?` inside a
+// closure leave the closure, not the enclosing function: they used to be
+// checked against the *function's* return type, so a closure returning a value
+// from `main` was rejected as "this function returns `()`".
+func TestClosureReturnTargetsTheClosure(t *testing.T) {
+	t.Parallel()
+	ok, codes := check(t, `fn apply(f: fn(i32) -> i32) -> i32 { f(0) }
+fn main() {
+    println(apply(|n| {
+        if n > 1 { return n * 2; }
+        n + 1
+    }));
+}`)
+	if !ok {
+		t.Fatalf("`return` in a closure rejected: %v", codes)
+	}
+
+	ok, codes = check(t, `fn apply(f: fn(i32) -> Result<i32, String>) -> Result<i32, String> { f(0) }
+fn get(n: i32) -> Result<i32, String> { Ok(n) }
+fn main() {
+    let r = apply(|n| {
+        let v = get(n)?;
+        Ok(v + 1)
+    });
+    println(r.unwrap());
+}`)
+	if !ok {
+		t.Fatalf("`?` in a closure rejected: %v", codes)
+	}
+
+	// The closure's own return type still has to match what it returns, and
+	// the enclosing function's does not leak into the diagnostic.
+	ok, codes = check(t, `fn apply(f: fn(i32) -> i32) -> i32 { f(0) }
+fn main() {
+    println(apply(|n| {
+        if n > 1 { return "s"; }
+        n
+    }));
+}`)
+	if ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 for a wrong closure return, got %v", codes)
+	}
+
+	// A `return` with no value inside a value-returning closure is an error.
+	ok, codes = check(t, `fn apply(f: fn(i32) -> i32) -> i32 { f(0) }
+fn main() {
+    println(apply(|n| {
+        if n > 1 { return; }
+        n
+    }));
+}`)
+	if ok || !has(codes, "E0308") {
+		t.Fatalf("expected E0308 for a bare return in a value closure, got %v", codes)
+	}
+}
+
+// TestBorrowCheckerRejects covers the three mistakes the borrow checker
+// diagnoses: a reference returned to a local, a reference stored where it
+// outlives its lender, and a write to a value while a reference into it is
+// still read. Each case ran as a use-after-free before the pass existed.
+func TestBorrowCheckerRejects(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, src, want string
+	}{
+		{"return local", `fn f() -> &i64 {
+    let n: i64 = 7;
+    &n
+}
+fn main() { println(f()); }`, "E0515"},
+		{"return local field", `struct S { n: i64 }
+fn f() -> &i64 {
+    let s = S { n: 7 };
+    &s.n
+}
+fn main() { println(f()); }`, "E0515"},
+		{"explicit return of a local", `fn f() -> &S {
+    let s = S { n: 1 };
+    return &s;
+}
+struct S { n: i64 }
+fn main() { println(f().n); }`, "E0515"},
+		{"outer binding borrows an inner local", `struct S { n: i64 }
+fn main() {
+    let mut r: &S = &S { n: 0 };
+    {
+        let n = S { n: 2 };
+        r = &n;
+    }
+    println(r.n);
+}`, "E0597"},
+		{"block value borrows its own local", `struct S { n: i64 }
+fn main() {
+    let r = {
+        let n = S { n: 2 };
+        &n
+    };
+    println(r.n);
+}`, "E0597"},
+		{"break value borrows a loop local", `struct S { n: i64 }
+fn main() {
+    let r = loop {
+        let n = S { n: 2 };
+        break &n;
+    };
+    println(r.n);
+}`, "E0597"},
+		{"mutation while borrowed", `fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    let first = &v[0];
+    v.push(2);
+    println(*first);
+}`, "E0499"},
+		{"method borrow then mutation", `struct Node { id: i64, kids: Vec<Node> }
+impl Node {
+    fn find(&self, id: i64) -> Option<&Node> {
+        if self.id == id { return Some(self); }
+        None
+    }
+}
+fn main() {
+    let mut root = Node { id: 0, kids: Vec::new() };
+    let found = root.find(0);
+    root.kids = Vec::new();
+    println(found.is_some());
+}`, "E0499"},
+	}
+	for _, tc := range cases {
+		ok, codes := check(t, tc.src)
+		if ok {
+			t.Errorf("%s: type-checked clean, want %s", tc.name, tc.want)
+			continue
+		}
+		if !has(codes, tc.want) {
+			t.Errorf("%s: produced %v, want %s", tc.name, codes, tc.want)
+		}
+	}
+}
+
+// TestBorrowCheckerAccepts pins the programs the pass must not reject: a borrow
+// that ends before the write, a borrow of a temporary, a reference into a
+// parameter, and a call that copies out of its receiver.
+func TestBorrowCheckerAccepts(t *testing.T) {
+	t.Parallel()
+	srcs := map[string]string{
+		"borrow out of scope before the write": `fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    {
+        let first = &v[0];
+        println(*first);
+    }
+    v.push(2);
+    println(v.len());
+}`,
+		"last use before the write": `fn main() {
+    let mut s = String::from("a");
+    let t = s.as_str();
+    println(t.len());
+    s.push_str("b");
+    println(s);
+}`,
+		"borrow of a temporary": `fn n(s: str) -> usize { s.len() }
+fn mk() -> String { String::from("abcdef") }
+fn main() { println(n(mk().as_str())); }`,
+		"reference into a parameter": `fn first(v: &Vec<i64>) -> &i64 { &v[0] }
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    println(*first(&v));
+}`,
+		"method that copies out of its receiver": `struct P { name: String }
+impl P {
+    fn name(&self) -> String { return self.name.clone(); }
+}
+fn main() {
+    let mut p = P { name: String::from("a") };
+    let n = p.name();
+    p.name = String::from("b");
+    println(n);
+}`,
+		"mutation through a &mut borrow": `fn main() {
+    let mut s = String::from("zexi");
+    let m = &mut s;
+    m.push('!');
+    println(s);
+}`,
+		"clone of a Vec of function values": `fn main() {
+    let n = 9;
+    let f: fn() -> i64 = || n;
+    let mut v: Vec<fn() -> i64> = Vec::new();
+    v.push(f);
+    let w = v.clone();
+    v.clear();
+    println(w[0]());
+}`,
+	}
+	for name, src := range srcs {
+		if ok, codes := check(t, src); !ok {
+			t.Errorf("%s: rejected with %v", name, codes)
+		}
+	}
+}
