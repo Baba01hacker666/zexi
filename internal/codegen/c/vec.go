@@ -364,7 +364,12 @@ func (g *gen) vecCtorValue(x *ast.CallExpr, name string) string {
 // receiver (`&Vec<T>` or `&mut Vec<T>`, as in a parameter) is a `Vec<T> *` in
 // C, so it is dereferenced once per reference level.
 func (g *gen) vecReceiverValue(e ast.Expr) string {
-	recv := g.value(e)
+	return g.derefReceiver(g.value(e), e)
+}
+
+// derefReceiver wraps an already lowered receiver `recv` of expression e in one
+// dereference per reference or pointer layer.
+func (g *gen) derefReceiver(recv string, e ast.Expr) string {
 	for t := g.info.TypeOf(e); t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr); t = t.Elem {
 		recv = "(*" + recv + ")"
 	}
@@ -376,6 +381,22 @@ func (g *gen) vecReceiverValue(e ast.Expr) string {
 // materialized and dropped.
 func vecBorrowedReceiver(t *types.Type) bool {
 	return t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr)
+}
+
+// methodReceiver lowers the receiver of a builtin `Vec`/`HashMap` method,
+// evaluating it exactly once. A temporary is hoisted to a local where
+// possible; otherwise `prologue` binds it inside the expression and `epilogue`
+// drops it there.
+func (g *gen) methodReceiver(e ast.Expr, t *types.Type) (recv, prologue, epilogue string) {
+	if ast.IsPlace(e) || vecBorrowedReceiver(g.info.TypeOf(e)) {
+		return g.vecReceiverValue(e), "", ""
+	}
+	if tm, ok := g.hoistRecv(e); ok {
+		return tm, "", ""
+	}
+	tm := g.tmpName()
+	prologue = ctype(t) + " " + tm + " = " + g.vecReceiverValue(e) + "; "
+	return tm, prologue, " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
 }
 
 // hoistRecv binds an owning receiver expression to a local in the enclosing
@@ -417,18 +438,7 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	}
 	vn := vecTypeName(t)
 	rt := g.info.TypeOf(x)
-	recv := g.vecReceiverValue(x.Recv)
-	var prologue, epilogue string
-	if !ast.IsPlace(x.Recv) && !vecBorrowedReceiver(g.info.TypeOf(x.Recv)) {
-		if tm, ok := g.hoistRecv(x.Recv); ok {
-			recv = tm
-		} else {
-			tm := g.tmpName()
-			prologue = ctype(t) + " " + tm + " = " + recv + "; "
-			recv = tm
-			epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
-		}
-	}
+	recv, prologue, epilogue := g.methodReceiver(x.Recv, t)
 	// expr is the call's value; a void method uses "(void)0".
 	var expr string
 	switch x.Name {

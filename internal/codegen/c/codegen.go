@@ -117,13 +117,16 @@ type gen struct {
 	// borrow stay bound inside the expression instead of being hoisted.
 	subExpr int
 	// borrowOutlives counts the contexts where a produced borrow escapes the
-	// function (a return value). A temporary receiver of `as_str`/`as_bytes`
-	// must not be dropped at scope exit there: the borrow would dangle, so it
-	// stays bound inside the expression (leaking, as before lifetimes are
-	// tracked). A `let` binding or an assignment to a local keeps the borrow
-	// in the same scope, so the temporary is materialized and dropped at
-	// scope exit instead.
+	// function or block (a return value, an assignment). A temporary receiver
+	// of `as_str`/`as_bytes` must not be dropped at scope exit there: the
+	// borrow would dangle, so it stays bound inside the expression (leaking,
+	// as before lifetimes are tracked). A `let` binding keeps the borrow in
+	// the same scope, so the temporary is materialized and dropped at scope
+	// exit instead.
 	borrowOutlives int
+	// freeTemps is set while lowering an escaping expression whose result
+	// cannot hold a borrow, so its temporaries can still be dropped.
+	freeTemps bool
 	// lambdas maps each closure to its emission index, in source order.
 	lambdas map[*ast.LambdaExpr]int
 	// ret is the declared return type of the function being emitted, used to
@@ -649,8 +652,7 @@ func (g *gen) sliceRuntime() {
 
 // zxSliceStringRuntime bridges the owning `String` and a borrowed `&[u8]`.
 const zxSliceStringRuntime = `
-static void zx_string_push_bytes(zx_String *s, zx_slice_u8 v) {
-    if (v.len == 0) return;
+static void zx_string_grow_bytes(zx_String *s, zx_slice_u8 v) {
     /* v may point into this string's own buffer (s.push_bytes(s.as_bytes()));
        remember its offset and re-derive it after the reserve may realloc. */
     const uint8_t *src = v.ptr;
@@ -664,6 +666,18 @@ static void zx_string_push_bytes(zx_String *s, zx_slice_u8 v) {
     memmove(s->ptr + s->len, src, v.len);
     s->len += v.len;
     s->ptr[s->len] = 0;
+}
+
+static inline void zx_string_push_bytes(zx_String *s, zx_slice_u8 v) {
+    if (v.len == 0) return;
+    size_t len = s->len;
+    if (s->cap > len + v.len) {
+        memmove(s->ptr + len, v.ptr, v.len);
+        s->ptr[len + v.len] = 0;
+        s->len = len + v.len;
+        return;
+    }
+    zx_string_grow_bytes(s, v);
 }
 
 static zx_slice_u8 zx_string_as_bytes(const zx_String *s) {
@@ -1061,7 +1075,7 @@ func (g *gen) emitDropFunc(d *dropType) {
 		g.w.indent++
 		g.w.line("for (size_t i = 0; i < v->cap; i++) {")
 		g.w.indent++
-		g.w.line("if (v->entries[i].used) {")
+		g.w.line("if (v->ctrl[i]) {")
 		g.w.indent++
 		if t.Key.NeedsDrop() {
 			g.w.line("zx_drop_%s(&v->entries[i].key);", typeMangle(t.Key))
@@ -1075,6 +1089,7 @@ func (g *gen) emitDropFunc(d *dropType) {
 		g.w.line("}")
 		g.w.line("free(v->entries);")
 		g.w.line("v->entries = NULL;")
+		g.w.line("v->ctrl = NULL;")
 		g.w.indent--
 		g.w.line("}")
 		g.w.line("v->len = 0;")
@@ -1619,7 +1634,7 @@ func (g *gen) ifStmt(x *ast.IfExpr) {
 	cur := x
 	for cur.Else != nil {
 		if elif, ok := cur.Else.(*ast.IfExpr); ok {
-			g.w.write("} else if (%s) {\n", g.value(elif.Cond))
+			g.w.write("} else if (%s) {\n", g.condValue(elif.Cond))
 			g.w.indent++
 			g.openDropFrame()
 			g.blockStmts(elif.Then, nil)
@@ -1659,7 +1674,7 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 		g.endLoopBreak(l)
 		return res
 	case token.KindWhile, token.KindUntil:
-		cond := g.value(x.Cond)
+		cond := g.condValue(x.Cond)
 		if x.Kind == token.KindUntil {
 			cond = "!(" + cond + ")"
 		}
@@ -2045,6 +2060,9 @@ func (g *gen) lambdaParamDecls(cl *sema.Closure) string {
 // lambdaBody emits a closure's body with its parameters bound as locals and
 // each captured name bound to the environment slot it lives in.
 func (g *gen) lambdaBody(l *ast.LambdaExpr, cl *sema.Closure) {
+	savedRet := g.ret
+	g.ret = cl.Ret
+	defer func() { g.ret = savedRet }()
 	g.counts = map[string]int{}
 	g.pushScope()
 	g.openDropFrame()
@@ -2073,7 +2091,14 @@ func (g *gen) lambdaBody(l *ast.LambdaExpr, cl *sema.Closure) {
 		// The body's captured places live in the environment. Moving out of
 		// one must clear its slot, or the environment's drop frees a buffer
 		// the caller already owns (and a `fn` result must take a reference).
-		g.w.line("return %s;", g.consume(l.Body))
+		if mayBorrow(cl.Ret, map[any]bool{}) {
+			// Dropping a parameter or temporary first could leave the result
+			// dangling, so they are not dropped here (they leak).
+			g.w.line("return %s;", g.consume(l.Body))
+		} else {
+			// Drop the parameters and temporaries before returning.
+			g.emitReturn(l.Body)
+		}
 	} else {
 		g.w.line("%s;", g.value(l.Body))
 	}
@@ -2724,6 +2749,10 @@ func (g *gen) binValue(x *ast.BinExpr) string {
 	}
 	if g.checkedInt(x) {
 		return g.checkedBinOp(x)
+	}
+	if x.Op == token.KindAmpAmp || x.Op == token.KindPipePipe {
+		// C skips the right side when the left decides the result.
+		return "(" + g.value(x.L) + " " + x.Op.String() + " " + g.condValue(x.R) + ")"
 	}
 	value := "(" + g.value(x.L) + " " + x.Op.String() + " " + g.value(x.R) + ")"
 	// C integer promotions otherwise leave narrow results as int, changing
@@ -3709,10 +3738,12 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 		default:
 			t := g.tmpName()
 			call := fn + "(&" + t + rest + ")"
-			prologue := "zx_String " + t + " = " + g.value(x.Recv) + "; "
+			// Each branch evaluates the receiver once: emitting it also
+			// hoists its own temporaries.
+			bind := func() string { return "zx_String " + t + " = " + g.value(x.Recv) + "; " }
 			switch {
 			case rt == nil || rt.Kind == types.Unit || rt.Kind == types.Never:
-				core = "({ " + prologue + call + "; zx_drop_String(&" + t + "); (void)0; })"
+				core = "({ " + bind() + call + "; zx_drop_String(&" + t + "); (void)0; })"
 			case x.Name == "as_str" || x.Name == "as_bytes":
 				// The result borrows the temporary's buffer, so the buffer must
 				// outlive the enclosing statement. In statement position the
@@ -3722,15 +3753,25 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 				// outlive it, so the receiver stays bound inside the
 				// expression, as before. Print positions are handled in
 				// printOne, which binds and drops the temporary directly.
-				if g.subExpr == 0 && g.borrowOutlives == 0 {
+				switch {
+				case g.subExpr == 0 && g.borrowOutlives == 0:
 					tm := g.materialize(x.Recv)
 					core = fn + "(&" + tm + rest + ")"
-				} else {
-					core = "({ " + prologue + call + "; })"
+				case g.subExpr == 0 && g.freeTemps:
+					// The result cannot keep the borrow (`return
+					// f(make().as_str())` yielding a count): declare the
+					// temporary now, fill it where the expression evaluates
+					// it and drop it at scope exit.
+					tm := g.tmpName()
+					g.w.line("zx_String %s = {0};", tm)
+					g.registerDrop(tm, g.info.TypeOf(x.Recv))
+					core = "({ " + tm + " = " + g.consume(x.Recv) + "; " + fn + "(&" + tm + rest + "); })"
+				default:
+					core = "({ " + bind() + call + "; })"
 				}
 			default:
 				r := g.tmpName()
-				core = "({ " + prologue + ctype(rt) + " " + r + " = " + call + "; zx_drop_String(&" + t + "); " + r + "; })"
+				core = "({ " + bind() + ctype(rt) + " " + r + " = " + call + "; zx_drop_String(&" + t + "); " + r + "; })"
 			}
 		}
 	}
@@ -3939,7 +3980,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 	}
 	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
 		g.noteBounds(false)
-		vec := g.vecReceiverValue(x.Recv)
+		vec := g.derefReceiver(recv, x.Recv)
 		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
 			// An owning Vec temporary: same as the array case above.
 			return g.ownedIndexTemp(rt, base.Elem, vec, func(tm string) string {
@@ -4417,18 +4458,18 @@ func matchHasGuard(x *ast.MatchExpr) bool {
 // point at; reads still observe the borrowed buffer.
 func (g *gen) matchScrutineePlan(scrutinee ast.Expr, w *writer) (*types.Type, string, string, bool) {
 	orig := g.info.TypeOf(scrutinee)
-	scrutVal := g.value(scrutinee)
 	if !g.info.PlaceThroughBorrow(scrutinee) {
 		// A by-value match consumes its scrutinee: owned payloads are moved
 		// into the bindings, and the remaining value is dropped once at the
 		// match end.
 		st := orig
-		owned := st != nil && st.NeedsDrop()
-		if owned {
-			scrutVal = g.consume(scrutinee)
+		if st != nil && st.NeedsDrop() {
+			return st, g.consume(scrutinee), ".", true
 		}
-		return st, scrutVal, ".", owned
+		return st, g.value(scrutinee), ".", false
 	}
+	// Lowered once: lowering also hoists any temporaries of the scrutinee.
+	scrutVal := g.value(scrutinee)
 	st := types.Deref(orig)
 	if orig != nil && (orig.Kind == types.Ref || orig.Kind == types.Ptr) {
 		// `&(*e)` is always an lvalue, even when `e` is a temporary.
@@ -4542,7 +4583,7 @@ func (g *gen) emitGuardedArms(x *ast.MatchExpr, st *types.Type, m, sep, result s
 		g.pendingMoves = nil
 		g.trapDepth++
 		if arm.Guard != nil {
-			w.line("if (%s) {", g.value(arm.Guard))
+			w.line("if (%s) {", g.condValue(arm.Guard))
 			w.indent++
 		}
 		// The guard passed: take ownership of any payloads copied for it.
@@ -4755,6 +4796,13 @@ func (g *gen) bindPatTo(w *writer, p ast.Pattern, cExpr string, ty *types.Type, 
 		name := g.bind(pt.Name)
 		if pt.Ref {
 			g.bindRef(w, pt, ty, cExpr, name)
+			return
+		}
+		if ctype(ty) == "void" {
+			// A unit payload (`Ok(u)` on a `Result<(), E>`) has no value in C;
+			// the union stores it as a `char`, so bind that.
+			w.line("char %s = %s;", name, cExpr)
+			w.line("(void)%s;", name)
 			return
 		}
 		if ty != nil && ty.NeedsDrop() {
@@ -5201,7 +5249,12 @@ func (g *gen) closeDropFrame() {
 // declared in the scope.
 func (g *gen) emitFrameExit(f *dropFrame) {
 	for i := len(f.defers) - 1; i >= 0; i-- {
+		// Temporaries of a deferred expression get a frame of their own.
+		// Registered on the innermost frame instead, their drops could be
+		// emitted after an early `return`, or out of their C scope.
+		g.openDropFrame()
 		g.discard(f.defers[i])
+		g.closeDropFrame()
 	}
 	g.emitDrops(f)
 }
@@ -5222,6 +5275,31 @@ func (g *gen) emitDropsFrom(start int) {
 	for i := len(g.dropFrames) - 1; i >= start; i-- {
 		g.emitFrameExit(g.dropFrames[i])
 	}
+}
+
+// condValue lowers a `bool` that C evaluates where no statement can be put
+// before it: a loop condition (evaluated on every iteration), the right side
+// of `&&`/`||` (only when the left side does not decide), an `else if`
+// condition and a match guard. Temporaries it borrows from
+// (`f(make().as_str())`) are bound and dropped inside the expression rather
+// than hoisted before the statement.
+func (g *gen) condValue(e ast.Expr) string {
+	save, saveSub, saveEscape, saveFree := g.w, g.subExpr, g.borrowOutlives, g.freeTemps
+	sub := &writer{indent: g.w.indent + 1}
+	g.w, g.subExpr, g.borrowOutlives, g.freeTemps = sub, 0, 0, false
+	g.openDropFrame()
+	v := g.value(e)
+	if sub.b.Len() == 0 && len(g.dropFrames[len(g.dropFrames)-1].vars) == 0 {
+		g.dropFrames = g.dropFrames[:len(g.dropFrames)-1]
+	} else {
+		res := g.tmpName()
+		sub.line("bool %s = %s;", res, v)
+		g.closeDropFrame()
+		sub.line("%s;", res)
+		v = "({ " + sub.b.String() + " })"
+	}
+	g.w, g.subExpr, g.borrowOutlives, g.freeTemps = save, saveSub, saveEscape, saveFree
+	return v
 }
 
 // materialize binds an rvalue expression to a temporary in the current block so
@@ -5369,14 +5447,71 @@ func (g *gen) emitReturn(val ast.Expr) {
 }
 
 // escaping lowers e in a context where a borrow it produces escapes the
-// function (a return value). Temporaries borrowed by `as_str`/`as_bytes` are
-// kept alive inside the expression there rather than dropped at scope exit,
-// which would leave the returned borrow dangling.
+// function or block (a return value, an assignment). Temporaries borrowed by
+// `as_str`/`as_bytes` are kept alive inside the expression there (and leak)
+// rather than dropped at scope exit, which would leave the borrow dangling. A
+// result that cannot hold a borrow lets them be dropped after all.
 func (g *gen) escaping(e ast.Expr, want *types.Type) string {
+	save := g.freeTemps
+	g.freeTemps = !mayBorrow(want, map[any]bool{})
 	g.borrowOutlives++
 	v := g.coerce(e, want)
 	g.borrowOutlives--
+	g.freeTemps = save
 	return v
+}
+
+// mayBorrow reports whether a value of type t can hold a borrow: a reference,
+// pointer, slice, `str` or `fn`, directly or inside it.
+func mayBorrow(t *types.Type, seen map[any]bool) bool {
+	if t == nil {
+		return true
+	}
+	var parts []*types.Type
+	switch t.Kind {
+	case types.Unit, types.Never, types.Bool, types.Char, types.StringKind,
+		types.I8, types.I16, types.I32, types.I64, types.Isize,
+		types.U8, types.U16, types.U32, types.U64, types.Usize, types.F32, types.F64:
+		return false
+	case types.Array, types.VecKind:
+		parts = []*types.Type{t.Elem}
+	case types.MapKind:
+		parts = []*types.Type{t.Key, t.Val}
+	case types.Tuple:
+		parts = t.Elems
+	case types.StructKind:
+		if t.St == nil {
+			return true
+		}
+		if seen[t.St] {
+			return false
+		}
+		seen[t.St] = true
+		for _, f := range t.St.Fields {
+			parts = append(parts, f.Ty)
+		}
+	case types.EnumKind:
+		if t.En == nil {
+			return true
+		}
+		if seen[t.En] {
+			return false
+		}
+		seen[t.En] = true
+		for _, v := range t.En.Variants {
+			for _, f := range v.Fields {
+				parts = append(parts, f.Ty)
+			}
+		}
+	default:
+		return true
+	}
+	for _, p := range parts {
+		if mayBorrow(p, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 // assignValue emits an assignment; for resource-owning targets the old value is
@@ -5434,13 +5569,12 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 		return "(" + g.value(x.Lhs) + " " + x.Op.String() + " " + g.value(x.Rhs) + ")"
 	}
 	lt := g.info.TypeOf(x.Lhs)
-	// An assignment to a plain local keeps any borrow the RHS produces in
-	// this scope, so a temporary behind `as_str`/`as_bytes` is materialized
-	// and dropped at scope exit. A field, element, or dereferenced target
-	// may outlive the scope, so there the temporary is kept alive inside the
-	// expression (leaking) rather than dropped and left dangling.
+	// The target may outlive the current block (a local declared outside it,
+	// a field, an element), so a borrow the RHS produces must not point at a
+	// temporary dropped with this block. A plain local that cannot hold a
+	// borrow takes the ordinary path.
 	var rhs string
-	if _, local := x.Lhs.(*ast.IdentExpr); local {
+	if _, local := x.Lhs.(*ast.IdentExpr); local && !mayBorrow(lt, map[any]bool{}) {
 		rhs = g.coerce(x.Rhs, lt)
 	} else {
 		rhs = g.escaping(x.Rhs, lt)
@@ -5654,6 +5788,7 @@ typedef struct { char *ptr; size_t len; size_t cap; } zx_String;
    allocation; it may be stale on a value built by a compound literal, so it is
    only trusted as a hint and never used to shrink an allocation. */
 static void zx_string_reserve(zx_String *s, size_t extra) {
+    if (extra >= PTRDIFF_MAX - s->len) zx_panicf("capacity overflow");
     size_t need = s->len + extra + 1;
     if (s->cap >= need) return;
     size_t nc = s->cap >= s->len ? s->cap * 2 : s->len + 1;
@@ -5685,6 +5820,7 @@ static zx_String zx_arg_at(int i) {
 }
 
 static zx_String zx_string_with_capacity(size_t n) {
+    if (n >= PTRDIFF_MAX) zx_panicf("capacity overflow");
     zx_String s;
     s.len = 0;
     s.ptr = (char *)malloc(n + 1);
@@ -5737,9 +5873,7 @@ static const char *zx_string_as_str(const zx_String *s) { return s->ptr ? s->ptr
 /* Clear keeps the buffer, so a cleared string can be refilled for free. */
 static void zx_string_clear(zx_String *s) { if (s->ptr) s->ptr[0] = 0; s->len = 0; }
 
-static void zx_string_push_str(zx_String *s, const char *p) {
-    if (!p) return;
-    size_t n = strlen(p);
+static void zx_string_grow_str(zx_String *s, const char *p, size_t n) {
     /* p may point into this string's own buffer (e.g. s.push_str(s.as_str())
        or s += s); remember its offset and re-derive it after realloc, which
        may move the buffer. */
@@ -5756,23 +5890,46 @@ static void zx_string_push_str(zx_String *s, const char *p) {
     s->len += n;
 }
 
+/* Appending is hot (interpolation, builders), so the common case where the
+   buffer already has room is inline. Without a reallocation p stays valid
+   even if it points into s. */
+static inline void zx_string_push_str(zx_String *s, const char *p) {
+    if (!p) return;
+    size_t n = strlen(p), len = s->len;
+    if (s->cap > len + n) {
+        memmove(s->ptr + len, p, n);
+        s->ptr[len + n] = 0;
+        s->len = len + n;
+        return;
+    }
+    zx_string_grow_str(s, p, n);
+}
+
+/* Append n bytes that do not point into s's own buffer. */
+static inline void zx_string_push_mem(zx_String *s, const char *p, size_t n) {
+    size_t len = s->len;
+    if (s->cap < len + n + 1) zx_string_reserve(s, n);
+    char *d = s->ptr;
+    memcpy(d + len, p, n);
+    d[len + n] = 0;
+    s->len = len + n;
+}
+
 /* Decimal conversion without printf: the append path is hot enough that
    snprintf shows up in profiles (see bench/strbuild). */
 static void zx_string_push_i64(zx_String *s, int64_t v) {
     char buf[32];
-    char *p = buf + sizeof buf;
+    char *end = buf + sizeof buf, *p = end;
     uint64_t u = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
-    *--p = 0;
     do { *--p = (char)('0' + (int)(u % 10)); u /= 10; } while (u != 0);
     if (v < 0) *--p = '-';
-    zx_string_push_str(s, p);
+    zx_string_push_mem(s, p, (size_t)(end - p));
 }
 static void zx_string_push_u64(zx_String *s, uint64_t v) {
     char buf[32];
-    char *p = buf + sizeof buf;
-    *--p = 0;
+    char *end = buf + sizeof buf, *p = end;
     do { *--p = (char)('0' + (int)(v % 10)); v /= 10; } while (v != 0);
-    zx_string_push_str(s, p);
+    zx_string_push_mem(s, p, (size_t)(end - p));
 }
 static void zx_string_push_f64(zx_String *s, double v) {
     char buf[64];
@@ -5787,7 +5944,7 @@ static int zx_utf8_encode(unsigned int c, char *out) {
     out[0] = (char)(0xF0 | (c >> 18)); out[1] = (char)(0x80 | ((c >> 12) & 0x3F)); out[2] = (char)(0x80 | ((c >> 6) & 0x3F)); out[3] = (char)(0x80 | (c & 0x3F)); return 4;
 }
 
-static void zx_string_push(zx_String *s, uint32_t c) {
+static void zx_string_push_utf8(zx_String *s, uint32_t c) {
     char buf[4];
     int n = zx_utf8_encode(c, buf);
     zx_string_reserve(s, (size_t)n);
@@ -5795,17 +5952,32 @@ static void zx_string_push(zx_String *s, uint32_t c) {
     s->len += (size_t)n;
     s->ptr[s->len] = 0;
 }
+static inline void zx_string_push(zx_String *s, uint32_t c) {
+    size_t len = s->len;
+    if (c < 0x80 && s->cap > len + 1) {
+        char *p = s->ptr;
+        p[len] = (char)c;
+        p[len + 1] = 0;
+        s->len = len + 1;
+        return;
+    }
+    zx_string_push_utf8(s, c);
+}
 
 // Append one raw byte (no UTF-8 encoding), used when copying binary or
 // already-encoded data into a String (e.g. a socket read).
-static void zx_string_push_byte(zx_String *s, uint8_t b) {
-    zx_string_reserve(s, 1);
-    s->ptr[s->len] = (char)b;
-    s->len += 1;
-    s->ptr[s->len] = 0;
+static inline void zx_string_push_byte(zx_String *s, uint8_t b) {
+    /* A char store may alias s->len, so keep the length in a local. */
+    size_t len = s->len;
+    if (s->cap < len + 2) zx_string_reserve(s, 1);
+    char *p = s->ptr;
+    p[len] = (char)b;
+    p[len + 1] = 0;
+    s->len = len + 1;
 }
 
 static zx_String zx_string_clone(const zx_String *s) {
+    if (s->len == 0) return zx_string_new(); /* nothing to allocate */
     zx_String r;
     r.len = s->len;
     r.ptr = (char *)malloc(r.len + 1);
@@ -5820,13 +5992,21 @@ static int64_t zx_string_byte_at(const zx_String *s, size_t i) {
     return (int64_t)(unsigned char)s->ptr[i];
 }
 
+/* An empty String may have no buffer (ptr == NULL); the length checks below
+   return before reading it, so it behaves like any other empty string. */
 static int64_t zx_string_find(const zx_String *s, const char *needle) {
-    if (!s->ptr || !needle) return -1;
+    if (!needle) return -1;
     size_t nl = strlen(needle);
     if (nl == 0) return 0;
     if (nl > s->len) return -1;
-    for (size_t i = 0; i + nl <= s->len; i++) {
-        if (memcmp(s->ptr + i, needle, nl) == 0) return (int64_t)i;
+    /* Jump between first-byte candidates with memchr; a String may hold
+       NULs, so strstr does not apply. */
+    const char *p = s->ptr, *last = s->ptr + (s->len - nl);
+    while (p <= last) {
+        p = (const char *)memchr(p, (unsigned char)needle[0], (size_t)(last - p) + 1);
+        if (!p) return -1;
+        if (memcmp(p, needle, nl) == 0) return (int64_t)(p - s->ptr);
+        p++;
     }
     return -1;
 }
@@ -5836,17 +6016,17 @@ static bool zx_string_contains(const zx_String *s, const char *needle) {
 }
 
 static bool zx_string_starts_with(const zx_String *s, const char *prefix) {
-    if (!s->ptr || !prefix) return false;
+    if (!prefix) return false;
     size_t pl = strlen(prefix);
     if (pl > s->len) return false;
-    return memcmp(s->ptr, prefix, pl) == 0;
+    return pl == 0 || memcmp(s->ptr, prefix, pl) == 0;
 }
 
 static bool zx_string_ends_with(const zx_String *s, const char *suffix) {
-    if (!s->ptr || !suffix) return false;
+    if (!suffix) return false;
     size_t sl = strlen(suffix);
     if (sl > s->len) return false;
-    return memcmp(s->ptr + (s->len - sl), suffix, sl) == 0;
+    return sl == 0 || memcmp(s->ptr + (s->len - sl), suffix, sl) == 0;
 }
 
 static zx_String zx_string_substr(const zx_String *s, size_t start, size_t n) {
