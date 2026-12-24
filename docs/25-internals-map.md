@@ -57,7 +57,7 @@ consumer is the LLVM backend. That is the largest design/code gap; see
 | `internal/diag` | Diagnostic codes, spans, human/JSON rendering. | `diag.go` |
 | `internal/types` | Semantic types and shared predicates (`Deref`, `SliceElem`, `BorrowIterElem`, attributes). | `types.go` |
 | `internal/driver` | Orchestration, module loader, C toolchain invocation, project entry resolution, stdlib embedding, run cache lives in `cmd/zexic`. | `driver.go`, `modules.go`, `isolate.go` |
-| `internal/sema` | Checker, `Info` (the typed program), monomorphization, move/borrow checks, reachability. | `sema.go`, `vec.go`, `map.go`, `own.go`, `reach.go` |
+| `internal/sema` | Checker, `Info` (the typed program), monomorphization, move and borrow checks, reachability. | `sema.go`, `vec.go`, `map.go`, `own.go`, `borrow.go`, `reach.go` |
 | `internal/mir` | CFG IR, lowering from `sema.Info`, validator, interpreter. | `mir.go`, `lower.go` |
 | `internal/layout` | Size/alignment/offset/tag computation for non-C backends. Not used by the C backend (it lets `cc` decide). | `layout.go` |
 | `internal/codegen/c` | Default backend: typed AST -> C11. Also split-unit generation and bounds-check counters. | `codegen.go`, `vec.go`, `map.go` |

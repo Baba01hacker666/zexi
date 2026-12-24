@@ -14,6 +14,13 @@ use text;
 // form to use on a body read as bytes.
 pub fn escape_bytes(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len() + 8);
+    escape_into(&mut out, data);
+    return out;
+}
+
+// escape_into appends data to out, escaped. Runs of plain bytes are copied
+// whole.
+fn escape_into(out: &mut String, data: &[u8]) {
     let mut i: usize = 0;
     while i < data.len() {
         let c = data[i];
@@ -32,7 +39,6 @@ pub fn escape_bytes(data: &[u8]) -> String {
         }
         i += 1;
     }
-    return out;
 }
 
 // escape makes text safe for HTML content (`& < > " '`).
@@ -47,7 +53,7 @@ pub fn attr(s: str) -> String {
 
 // url_query_bytes percent-encodes bytes for a query string or path segment.
 pub fn url_query_bytes(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len());
+    let mut out = String::with_capacity(data.len() * 3);
     let mut i: usize = 0;
     while i < data.len() {
         let c = data[i] as i64;
@@ -271,7 +277,7 @@ impl Vars {
     pub fn set_int(&mut self, key: str, n: i64) {
         let mut text = String::new();
         text += n;
-        self.set(key, text);
+        self.map.insert(String::from(key), text);
     }
 
     // set_bool stores "true" or "false".
@@ -335,36 +341,56 @@ pub fn template_map(tpl: str, values: &HashMap<String, String>) -> String {
             let close = text::find_bytes(src, close_tok, i + 2);
             if close >= 0 {
                 let name_end = close as usize;
-                let mut inner = String::with_capacity(name_end - (i + 2));
-                inner.push_bytes(src[i + 2..name_end]);
-                let mut name = inner.trim();
-                let mut raw = false;
+                // The placeholder is src[i + 2..name_end]; a..b trims it.
+                let mut a = i + 2;
+                let mut b = name_end;
+                while a < b && src[a] <= 32 {
+                    a += 1;
+                }
+                while b > a && src[b - 1] <= 32 {
+                    b -= 1;
+                }
                 // A placeholder whose name starts with "@@" is not a value: it is
                 // a slot the engine leaves verbatim, so a layout can spell a
                 // named insertion point such as `{{@@content@@}}` that `page_text`
                 // fills afterwards. Nothing extra is parsed — the same `{{...}}`
                 // scanner just recognises the prefix.
-                if name.starts_with("@@") {
+                if b - a >= 2 && src[a] == 64 && src[a + 1] == 64 {
                     out.push_str("{{");
-                    out.push_str(inner.as_str());
+                    out.push_bytes(src[i + 2..name_end]);
                     out.push_str("}}");
                     i = name_end + 2;
                     continue;
                 }
-                let bar = name.find("|");
-                if bar >= 0 {
-                    let flag = name.substr((bar + 1) as usize, 4294967295).trim();
-                    if flag.as_str() == "raw" {
-                        raw = true;
-                    }
-                    name = name.substr(0, bar as usize).trim();
+                let mut raw = false;
+                let mut bar = a;
+                while bar < b && src[bar] != 124 {
+                    bar += 1;
                 }
+                if bar < b {
+                    let mut f = bar + 1;
+                    let mut g = b;
+                    while f < g && src[f] <= 32 {
+                        f += 1;
+                    }
+                    while g > f && src[g - 1] <= 32 {
+                        g -= 1;
+                    }
+                    raw = g - f == 3 && src[f] == 114 && src[f + 1] == 97 && src[f + 2] == 119;
+                    b = bar;
+                    while b > a && src[b - 1] <= 32 {
+                        b -= 1;
+                    }
+                }
+                let name = String::from_bytes(src[a..b]);
                 match values.get_str(name.as_str()) {
                     Some(v) => {
                         if raw {
                             out.push_str(v.as_str());
                         } else {
-                            out.push_str(escape(v.as_str()));
+                            // Like a `str`, the value ends at its first NUL, so it
+                            // cannot cut off the rest of the page.
+                            escape_into(&mut out, v.as_str().as_bytes());
                         }
                     }
                     None => {}

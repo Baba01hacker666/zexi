@@ -1,0 +1,72 @@
+// bench/std_strings — `strings::` on short log lines (trim, to_upper,
+// replace, contains, has_prefix, index) plus split/join of a 1000-field line.
+// argv[1] scales the number of passes (default 1). The C twin is
+// std_strings.c; both print the same `std_strings <scale> <hash>` line.
+use strings;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 7;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..64 {
+        let mut s = String::from("   2026-12-22 GET /api/v1/items/");
+        s += i;
+        if i % 3 == 0 {
+            s.push_str(" status=200 ok   ");
+        } elif i % 3 == 1 {
+            s.push_str(" status=404 missing   ");
+        } else {
+            s.push_str(" status=500 error   ");
+        }
+        lines.push(s);
+    }
+    let mut long = String::new();
+    for i in 0..1000 {
+        if i > 0 {
+            long.push_str(",");
+        }
+        long.push_str("field-");
+        long += i;
+    }
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 1000 * scale {
+        for i in 0..lines.len() {
+            let t = strings::trim(lines[i].as_str());
+            let u = strings::to_upper(t.as_str());
+            let r = strings::replace(t.as_str(), "status=", "code:");
+            h = hash_str(h, &u);
+            h = hash_str(h, &r);
+            if strings::contains(t.as_str(), "error") {
+                h = mix(h, 1);
+            }
+            if strings::has_prefix(t.as_str(), "2026") {
+                h = mix(h, 2);
+            }
+            h = mix(h, (strings::index(t.as_str(), "status") + 2) as u64);
+        }
+        let parts = strings::split(long.as_str(), ",");
+        let joined = strings::join(&parts, ";");
+        h = mix(h, parts.len() as u64);
+        h = hash_str(h, &joined);
+        pass += 1;
+    }
+    println("std_strings", scale, h);
+    0
+}

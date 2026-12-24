@@ -15,6 +15,13 @@ import (
 // output. A clean run exits zero; any leak or sanitizer error fails the test.
 func compileLeakCase(t *testing.T, prog, want string) {
 	t.Helper()
+	compileASanCase(t, prog, want)
+}
+
+// compileASanCase is compileLeakCase with extra environment variables for the
+// run, such as ASAN_OPTIONS=detect_leaks=0 to check only for memory errors.
+func compileASanCase(t *testing.T, prog, want string, env ...string) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping sanitizer build in short mode")
 	}
@@ -49,6 +56,7 @@ func compileLeakCase(t *testing.T, prog, want string) {
 		t.Fatalf("cc: %v\n%s", err, out)
 	}
 	cmd := exec.Command(bin)
+	cmd.Env = append(os.Environ(), env...)
 	raw, err := cmd.Output()
 	if err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
@@ -374,4 +382,189 @@ func TestLeakCorpus(t *testing.T) {
 			compileLeakCase(t, string(src), "")
 		})
 	}
+}
+
+// TestTemporariesInConditions covers `as_str` on a temporary where no
+// statement can be put before the expression: a loop condition, the right side
+// of `&&`/`||`, an `else if` condition and a match guard. The temporary used to
+// be hoisted before the whole statement, so a `while` computed it once (and
+// could loop forever), `&&` ran the right side anyway and `else if` produced C
+// that did not compile. A guard or a `defer` also leaked it.
+func TestTemporariesInConditions(t *testing.T) {
+	t.Parallel()
+	compileLeakCase(t, `struct Counter { n: i64 }
+
+impl Counter {
+    fn next(&mut self) -> String {
+        self.n += 1;
+        println("next", self.n);
+        let mut s = String::new();
+        let mut i = self.n;
+        while i < 3 {
+            s.push('x');
+            i += 1;
+        }
+        return s;
+    }
+}
+
+fn f(s: str) -> usize { return s.len(); }
+fn mk() -> String { return String::from("abcdefgh"); }
+
+fn pick(k: i32) -> i32 {
+    if k == 0 {
+        return 0;
+    } elif f(mk().as_str()) > 100 {
+        return 1;
+    } elif f(mk().as_str()) > 1 {
+        return 2;
+    }
+    3
+}
+
+fn guard(k: i32) {
+    match k {
+        0 if f(mk().as_str()) > 100 => println("big"),
+        0 if f(mk().as_str()) > 1 => println("small"),
+        _ => println("none"),
+    }
+}
+
+fn deferred(k: i32) -> i32 {
+    defer println("deferred", f(mk().as_str()));
+    if k > 0 {
+        return 1;
+    }
+    0
+}
+
+fn main() -> i32 {
+    let mut c = Counter { n: 0 };
+    let mut rounds = 0;
+    while f(c.next().as_str()) > 0 && rounds < 10 {
+        rounds += 1;
+    }
+    println("rounds", rounds);
+    let no = false;
+    if no && f(c.next().as_str()) > 0 {
+        println("not reached");
+    }
+    if !no || f(c.next().as_str()) > 0 {
+        println("short-circuited");
+    }
+    let both = !no && f(c.next().as_str()) == 0;
+    println("both", both, pick(0), pick(1));
+    guard(0);
+    println(deferred(1), deferred(0));
+    0
+}
+`, "next 1\nnext 2\nnext 3\nrounds 2\nshort-circuited\nnext 4\nboth true 0 2\nsmall\ndeferred 8\n1 deferred 8\n0\n")
+}
+
+// TestTemporaryEvaluatedOnce checks that a temporary behind a method call,
+// index or `match` is evaluated once even when it borrows from a temporary of
+// its own. Each of these used to call `mk` twice.
+func TestTemporaryEvaluatedOnce(t *testing.T) {
+	t.Parallel()
+	compileLeakCase(t, `enum E { A(String), B }
+
+fn mk() -> String { println("mk"); return String::from("abc"); }
+fn wrap(s: str) -> String { return String::from(s); }
+fn ints(s: str) -> Vec<i64> { let mut v: Vec<i64> = Vec::new(); v.push(s.len() as i64); v }
+fn map_of(s: str) -> HashMap<String, i64> {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    let _old = m.insert(String::from(s), 1);
+    m
+}
+fn e_of(s: str) -> E { E::A(String::from(s)) }
+
+fn main() -> i32 {
+    println(wrap(mk().as_str()).as_str().len());
+    println(ints(mk().as_str()).len());
+    println(ints(mk().as_str())[0]);
+    println(map_of(mk().as_str()).len());
+    match e_of(mk().as_str()) {
+        E::A(s) => println(s),
+        E::B => println("b"),
+    }
+    0
+}
+`, "mk\n3\nmk\n1\nmk\n3\nmk\n1\nmk\nabc\n")
+}
+
+// TestTemporariesDroppedOnReturn checks that a temporary borrowed by a result
+// that cannot hold a borrow (a `return`, a closure body, a field assignment)
+// is freed, along with a closure's by-value parameters.
+func TestTemporariesDroppedOnReturn(t *testing.T) {
+	t.Parallel()
+	compileLeakCase(t, `struct C { total: usize }
+
+fn mk() -> String { println("mk"); return String::from("abc"); }
+fn n(s: str) -> usize { return s.len(); }
+fn ret() -> usize { return n(mk().as_str()) + 1; }
+fn tail() -> String { String::from(mk().as_str()) }
+fn apply(f: fn(String) -> usize) -> usize { f(String::from("hello")) }
+fn apply_u(f: fn(usize) -> usize) -> usize { f(3) }
+
+fn main() -> i32 {
+    println(ret());
+    println(tail());
+    println(apply(|s| s.len()));
+    println(apply_u(|x| x + n(mk().as_str())));
+    let mut c = C { total: 0 };
+    c.total = n(mk().as_str());
+    println(c.total);
+    0
+}
+`, "mk\n4\nmk\nabc\n5\nmk\n6\nmk\n3\n")
+}
+
+// TestAssignedTemporaryBorrowOutlivesBlock: a `str` local declared outside a
+// block keeps the borrow of a temporary assigned inside it, so the temporary
+// must not be dropped with the block (a use-after-free). It is leaked instead,
+// so only memory errors are checked here.
+func TestAssignedTemporaryBorrowOutlivesBlock(t *testing.T) {
+	t.Parallel()
+	compileASanCase(t, `fn mk() -> String { return String::from("abcdef"); }
+
+fn main() -> i32 {
+    let mut last: str = "";
+    {
+        last = mk().as_str();
+    }
+    println(last);
+    let mut i = 0;
+    while i < 3 {
+        last = mk().as_str();
+        i += 1;
+    }
+    println(last);
+    0
+}
+`, "abcdef\nabcdef\n", "ASAN_OPTIONS=detect_leaks=0")
+}
+
+// TestClosureReturnDropsLocals: a `return` inside a closure body leaves the
+// closure, so its locals (and any temporary in the returned expression) must be
+// dropped on that path, and `return` must not escape into the enclosing
+// function.
+func TestClosureReturnDropsLocals(t *testing.T) {
+	t.Parallel()
+	compileLeakCase(t, `fn applys(f: fn(i32) -> String) -> String { f(1) }
+
+fn main() {
+    let s = applys(|n| {
+        let a = String::from("x");
+        if n > 0 { return String::from("early"); }
+        a
+    });
+    println(s.as_str());
+    let t = applys(|n| {
+        let a = String::from("y");
+        if n > 0 { return a; }
+        String::from("late")
+    });
+    println(t.as_str());
+}
+`, "early\ny\n")
 }

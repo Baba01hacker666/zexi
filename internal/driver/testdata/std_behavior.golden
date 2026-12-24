@@ -1,0 +1,347 @@
+0 8 64 2
+64 0 3 63
+64 63 53 0
+0 0 9 10 true false
+0 0 1 3 4 4 3037000499
+3037000498 3037000499 999999999 1000000000 0
+6 0 5 12 9223372036854775807
+24 2 1 0 0 81 0
+4 1.41421 0 0 1e-150 1e+150
+inf true 5 inf
+2 -3 3 -2 3 -3 -2
+1e+300 -1e+300 0 0.25
+0.841471 0.540302 1.55741 -0.506366 0.346635
+true true
+1 2.71828 0.082085 1.79769e+308 0
+0 1 0 0 3 3 4 0
+1024 1.41421 64 0 0 1 1024
+0.785398 1.5708 -2.35619 0 2.35619 0.523599 1.0472 0
+1.1752 1.54308 0.462117 1
+3 -2 2 -3 0 0
+5 0.15625 3
+18 <HELLO, WöRLD! 123>
+18 <hello, wÖrld! 123>
+0 <>
+6 <padded>
+0 <>
+1 <x>
+2 <bb>
+11 <hell0 w0rld>
+3 <abc>
+3 <abc>
+0 <>
+0 <>
+5 :[a][b][][c][]
+1 :[]
+0
+4 :[a][b][][c]
+6 <a+b++c>
+true true false
+true false true false
+2 -1 0
+6
+hellohello 10 3 0 0 -1 true false
+true true 101 -1 lohe lo
+hellohello world!é!-42-9223372036854775808182.5 48
+-123abc -123
+25 0 false 300
+3 0 1 -1 true 6
+6 10
+2 0 0 1
+2 <bb>
+3 <abc>
+7 <a::b::c>
+0 <>
+0 2 -1 4 3 -1
+3 :[a][][b]
+1 :[]
+1 :[abc]
+3 :[x][y][]
+4 :[one][two][][three]
+3 1 2 0
+0 1 4 0
+23 <MIXED CASE üNïCODE 42>
+23 <mixed case ÜnÏcode 42>
+4 <both>
+5 <lead >
+6 < trail>
+true true false false
+-1 1 1 0
+true true false false
+2 <el>
+1 <o>
+0 <>
+3 <007>
+4 <ab..>
+6 <ababab>
+2 6 3 -1
+3 -1 -1 -1 -1
+10 <48690a095a>
+10 <48690A095A>
+3 <Hi
+>
+0 <>
+0 <>
+error: odd number of hex digits
+error: invalid hex digit
+0 <>
+4 <Zg==>
+4 <Zm8=>
+4 <Zm9v>
+8 <Zm9vYmFy>
+8 <z7_Pvj8->
+6 <foobar>
+5 <fooba>
+1 <f>
+2 <fo>
+error: truncated base64 input
+error: invalid base64 character
+3421780262 0 b74574de
+300286872 00000001 1335831723 4f9f2cab
+11831194018420276491 cbf29ce484222325 210714636441 000000017ca1b345
+344 512 3272327013 1230614398 2918612865
+256 true
+256 true
+50 <&lt;a href=&#39;x&#39;&gt;&amp;&quot;&lt;/a&gt; é>
+0 <>
+26 <a%20b%26c%3dd%2f%c3%a9~-._>
+58 <&lt;b&gt;|&lt;b&gt;|<i>x</i>|<i>x</i>|&lt;i&gt;x&lt;/i&gt;>
+49 <-5 true . {{literal}} {{@@slot@@}} {{unterminated>
+6 <x{y}z{>
+202 <<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T&lt;1&gt;</title>
+
+</head>
+<body>
+<p>body</p>
+</body>
+</html>
+>
+14 <A &lt;b B <b C>
+3 :[a][b][c]
+5 <a,b,c>
+2 :[b,c][d]
+7 <"b,c",d>
+2 :[he said "hi"][x]
+18 <"he said ""hi""",x>
+4 :[a][][b][]
+5 <a,,b,>
+2 :[][a]
+2 <,a>
+1 :[unterminated]
+12 <unterminated>
+2 :[x"y][z]
+8 <"x""y",z>
+0 :
+0 <>
+3 :[a][b][c]
+5 <a,b,c>
+3 :[][][]
+2 <,,>
+1 :[]
+0 <>
+2 :[ spaced ][ x ]
+16 <" spaced "," x ">
+61 <"has,comma","has""quote","line
+break"," lead","trail ",,plain>
+3 10000 tail 0 true
+4 http|example.com| 8080 |/a/b|x=1&y=2|frag
+5 https|example.com| -1 |||
+0 |example.com| -1 |/path||
+4 http|h:99999| -1 |/p||
+4 http|h:| -1 |/p||
+0 || -1 ||a=1|
+4 http|h| -1 ||q|
+4 http|h| -1 |||/not-a-path
+0 || -1 |||
+29 <a%20b%26c%3Dd%2F%C3%A9~-._%2B>
+0 <>
+12 <a b c%zz%4A%>
+3 <€>
+9 <two words>
+1 <&>
+0 <>
+0 <>
+1 <2>
+0 <>
+3 <a/b>
+3 <a/b>
+2 </b>
+2 </b>
+2 <a/>
+2 </x>
+1 <.>
+1 <.>
+0 <>
+1 <.>
+1 </>
+1 </>
+0 <>
+1 </>
+1 <b>
+1 <a>
+0 <>
+3 <a/b>
+1 <a>
+1 <.>
+0 <>
+1 <a>
+5 <b.txt>
+2 </a>
+4 <.txt>
+8 </a/b.txt>
+8 <b.tar.gz>
+1 <a>
+3 <.gz>
+10 <a/b.tar.gz>
+7 <.hidden>
+2 </a>
+0 <>
+10 </a/.hidden>
+1 <c>
+3 <a.b>
+0 <>
+5 <a.b/c>
+0 <>
+7 <//x//y/>
+0 <>
+4 </x/y>
+1 <c>
+8 <a/./b/..>
+0 <>
+3 <a/c>
+2 <..>
+1 </>
+1 <.>
+1 </>
+1 <b>
+7 <a/../..>
+0 <>
+1 <b>
+1 <.>
+1 <.>
+0 <>
+1 <.>
+1 <d>
+12 </a/b/c/../..>
+0 <>
+4 </a/d>
+148 <{"a":[1,-2,3.5,1e+03,100.5,true,false,null,"sé😀\n"],"b":{"c":"d","c":"e"},"e":{},"f":[],"big":9223372036854775807,"huge":1.8446744073709552e+19}>
+236 <{
+  "a": [
+    1,
+    -2,
+    3.5,
+    1e+03,
+    100.5,
+    true,
+    false,
+    null,
+    "sé😀\n"
+  ],
+  "b": {
+    "c": "d",
+    "c": "e"
+  },
+  "e": {},
+  "f": [],
+  "big": 9223372036854775807,
+  "huge": 1.8446744073709552e+19
+}>
+6 true false 1 d 9223372036854775807 7 1.84467e+19 true
+9 1 3.5 8 true b true
+error: json: unexpected end of input at byte 0
+error: json: expected a value at byte 3
+error: json: expected `:` at byte 5
+error: json: unknown literal at byte 0
+1 <1>
+1 <1>
+error: json: expected a value at byte 0
+error: json: unknown escape at byte 3
+error: json: trailing data after the document at byte 4
+error: json: unterminated string at byte 4
+error: json: expected a string at byte 2
+30 <"q\"u\\o\u0001te\t\r\n\b\fé/">
+1 <v>
+62 <{"i":4,"x":0.1,"y":-2.5e-07,"b":true,"z":null,"arr":[1,"two"]}>
+2 <ff>
+3 <-FF>
+4 <1010>
+10 <-1,234,567>
+3 <123>
+14 <-1y2p0ij32e8e8>
+4 <00ff>
+5 <-3.14>
+5 <25.6%>
+6 <1.5 KB>
+8 <1h 1m 1s>
+5 <112th>
+6 <    42>
+7 <**ab***>
+3 <abc>
+1 <0>
+20 <-9223372036854775808>
+19 <9223372036854775807>
+20 <18446744073709551615>
+3 <-42>
+8 <3.141590>
+1 <2>
+6 <-0.000>
+42 <0.3333333333333333148296162562473909929395>
+122 <999999999999999980003468347394201181668805192897008518188648311830772414627428725464789434929992439754776075181077037056.0>
+243 <-149999999999999995459968331876554248921175491318253543972362626425520272653331113301294507607059377802041268623960823612273203601552417726959077561570859816806535386600184972716772719959250693282332672.0000000000000000000000000000000000000000>
+some -9223372036854775808
+none
+some 17
+none
+none
+none
+some -2500
+some inf
+some 16
+none
+none
+3 <abc>
+3 <abc>
+8 <*****abc>
+8 <éééé>
+9 <€héllo>
+1 <0>
+3 <999>
+6 <-1,000>
+26 <-9,223,372,036,854,775,808>
+9 <1 234 567>
+3 <-ff>
+4 <BEEF>
+51 <aé€𝄞zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz!>
+wrote 9068
+5 <first>
+6 <second>
+0 <>
+39 <fourth without newline then a long one:>
+long 9000 12
+6 <mixed>
+4 <tail>
+0 <>
+0 <>
+0 <>
+wrote 36393
+0 <>
+0 <>
+2 <ab>
+long 8185 121 121
+long 8192 122 122
+0 <>
+5 <after>
+long 20000 119 119
+true 0 0
+removed
+3 out err
+3 8192 8192
+0 4 0
+-1 0 0
+-1

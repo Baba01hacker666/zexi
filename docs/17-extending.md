@@ -8,7 +8,7 @@ There are five rungs on the ladder. Take the lowest one that works.
 
 | Rung | Tool | Use when |
 | --- | --- | --- |
-| 1 | a plain `.zx` module | the job can be done in Zexi (`math`, `text`, `fmt`, `html`, `json` are all pure Zexi) |
+| 1 | a plain `.zx` module | the job can be done in Zexi (`math`, `codec`, `fmt` and `html` are pure Zexi; `text` and `json` add only a little C for byte search, case conversion and number formatting) |
 | 2 | `extern "C"` declaration + `#[link("name")]` | the operating system or a system library already does it (`libm`, `libc`, `libsqlite3`) |
 | 3 | `c """ ... """` | you need a few lines of C: a syscall wrapper, a struct the ABI fixes, a vendored helper |
 | 4 | `#[no_mangle]` | C needs to call back into Zexi |

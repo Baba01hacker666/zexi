@@ -1,0 +1,48 @@
+// bench/std_csv — `csv::parse_line` and `csv::write` over records with quoted
+// fields. argv[1] scales the passes (default 1). The C twin is std_csv.c;
+// both print the same `std_csv <scale> <hash>` line.
+use csv;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 7;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..100 {
+        let mut s = String::new();
+        s += i;
+        s.push_str(",widget,\"a, quoted \"\"name\"\"\",12.50,in stock,");
+        s += i * 17;
+        s.push_str(",\"multi word description of the item\",blue,");
+        lines.push(s);
+    }
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 1000 * scale {
+        for i in 0..lines.len() {
+            let fields = csv::parse_line(lines[i].as_str());
+            h = mix(h, fields.len() as u64);
+            h = hash_str(h, &fields[2]);
+            let out = csv::write(&fields);
+            h = hash_str(h, &out);
+        }
+        pass += 1;
+    }
+    println("std_csv", scale, h);
+    0
+}

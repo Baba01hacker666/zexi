@@ -1,0 +1,54 @@
+// bench/std_conv — number formatting and parsing through `strconv::` and
+// `fmt::`. argv[1] scales the iterations (default 1). The C twin is
+// std_conv.c; both print the same `std_conv <scale> <hash>` line.
+use fmt;
+use strconv;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 1;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut h: u64 = 0;
+    let mut x: u64 = 12345;
+    let mut i: i64 = 0;
+    while i < 200000 * scale {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        let n = (x >> 20) as i64 - 8000000000000;
+        let d = strconv::format_i64(n);
+        h = hash_str(h, &d);
+        match strconv::parse_i64(d.as_str()) {
+            Some(v) => h = mix(h, v as u64),
+            None => h = mix(h, 1),
+        }
+        let t = fmt::thousands(n);
+        h = hash_str(h, &t);
+        let hx = fmt::hex_lower(n);
+        h = hash_str(h, &hx);
+        let f = strconv::format_f64((x >> 40) as f64 / 128.0, 3);
+        h = hash_str(h, &f);
+        match strconv::parse_f64(f.as_str()) {
+            Some(v) => h = mix(h, (v * 1000.0) as u64),
+            None => h = mix(h, 1),
+        }
+        let p = fmt::pad_left(d.as_str(), 24, '*');
+        h = hash_str(h, &p);
+        i += 1;
+    }
+    println("std_conv", scale, h);
+    0
+}

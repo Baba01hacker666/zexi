@@ -1,0 +1,40 @@
+// bench/std_hashmap — `HashMap<String, i64>` word counting: 2M updates per
+// size unit over 20k distinct keys, looked up with get_str, then a sweep of
+// lookups. argv[1] scales the updates (default 1). The C twin is
+// std_hashmap.c; both print the same `std_hashmap <scale> <sum>` line.
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut words: Vec<String> = Vec::new();
+    for i in 0..20000 {
+        let mut w = String::from("word-");
+        w += i * 7919;
+        words.push(w);
+    }
+    let mut m: HashMap<String, i64> = HashMap::new();
+    let mut x: u64 = 12345;
+    let mut n: i64 = 0;
+    while n < 2000000 * scale {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        let k = ((x >> 33) % 20000) as usize;
+        let w = words[k].as_str();
+        let cur = match m.get_str(w) {
+            Some(v) => *v,
+            None => 0,
+        };
+        m.insert(words[k].clone(), cur + 1);
+        n += 1;
+    }
+    let mut sum: i64 = m.len() as i64;
+    for i in 0..20000 {
+        match m.get_str(words[i].as_str()) {
+            Some(v) => sum = sum * 31 + *v,
+            None => sum = sum * 31 + 7,
+        }
+    }
+    println("std_hashmap", scale, sum);
+    0
+}

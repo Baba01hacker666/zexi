@@ -11,12 +11,16 @@ import (
 // This file lowers the builtin `HashMap<K, V>` to C. A map is a small handle
 //
 //	struct zx_hashmap_<K>_<V> {
-//	    zx_hashpair_<K>_<V> *entries; // { K key; V value; int used; }
+//	    zx_hashpair_<K>_<V> *entries; // { K key; V value; }
+//	    uint8_t *ctrl;                // one byte per slot
 //	    size_t len;
 //	    size_t cap;
 //	};
 //
-// with open addressing (linear probing). Hashing is built in for the key types
+// with open addressing (linear probing). A control byte is 0 for an empty slot
+// and otherwise holds 7 bits of the key's hash, so a probe usually rejects a
+// mismatch without touching the entry. Entries and control bytes share one
+// allocation (freed through `entries`). Hashing is built in for the key types
 // `isHashableKey` accepts; the generated `zx_hash_*`/`zx_mkey_eq_*` helpers
 // mirror that closed set.
 
@@ -139,6 +143,7 @@ func (g *gen) mapDefs() {
 		g.w.line("struct %s {", mn)
 		g.w.indent++
 		g.w.line("%s *entries;", pn)
+		g.w.line("uint8_t *ctrl;")
 		g.w.line("size_t len;")
 		g.w.line("size_t cap;")
 		g.w.indent--
@@ -160,7 +165,6 @@ func (g *gen) mapPairDefs() {
 		g.w.indent++
 		g.w.line("%s key;", ctype(t.Key))
 		g.w.line("%s value;", ctype(t.Val))
-		g.w.line("int used;")
 		g.w.indent--
 		g.w.line("};")
 	}
@@ -190,6 +194,14 @@ func (g *gen) mapRuntime() {
 	g.w.line("x ^= x >> 27; x *= 0x94D049BB133111EBULL;")
 	g.w.line("x ^= x >> 31;")
 	g.w.line("return x;")
+	g.w.indent--
+	g.w.line("}")
+	// The control byte of a full slot. The multiply spreads every bit of the
+	// hash into the top ones: FNV-1a alone barely changes them between keys
+	// that differ in their last byte.
+	g.w.line("static inline uint8_t zx_hash_tag(size_t h) {")
+	g.w.indent++
+	g.w.line("return (uint8_t)(0x80 | (((uint64_t)h * 0x9E3779B97F4A7C15ULL) >> 57));")
 	g.w.indent--
 	g.w.line("}")
 	if hasStrKey || hasStringKey {
@@ -253,20 +265,21 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	// want) cap <<= 1;` here first.
 	g.w.line("static void zx_hashmap_reserve_%s(%s *m, size_t want) {", mn, mn)
 	g.w.line("    if (want <= m->cap) return;")
-	g.w.line("    if (want > SIZE_MAX / sizeof(%s)) zx_panicf(\"capacity overflow\");", pn)
 	g.w.line("    size_t cap = m->cap ? m->cap : 4;")
 	g.w.line("    while (cap < want) cap = (cap > SIZE_MAX / 2) ? want : cap * 2;")
-	g.w.line("    %s *np = (%s *)malloc(cap * sizeof(%s));", pn, pn, pn)
+	g.w.line("    if (cap > SIZE_MAX / (sizeof(%s) + 1)) zx_panicf(\"capacity overflow\");", pn)
+	g.w.line("    %s *np = (%s *)calloc(cap, sizeof(%s) + 1);", pn, pn, pn)
 	g.w.line(`    if (!np) zx_panicf("out of memory");`)
-	g.w.line("    for (size_t i = 0; i < cap; i++) memset(&np[i], 0, sizeof(np[i]));")
+	g.w.line("    uint8_t *nc = (uint8_t *)(np + cap);")
 	g.w.line("    if (m->entries) {")
 	g.w.indent++
 	g.w.line("for (size_t i = 0; i < m->cap; i++) {")
 	g.w.indent++
-	g.w.line("if (m->entries[i].used) {")
+	g.w.line("if (m->ctrl[i]) {")
 	g.w.indent++
 	g.w.line("size_t idx = %s(m->entries[i].key) %% cap;", hk)
-	g.w.line("while (np[idx].used) idx = (idx + 1) %% cap;")
+	g.w.line("while (nc[idx]) idx = (idx + 1) %% cap;")
+	g.w.line("nc[idx] = m->ctrl[i];")
 	g.w.line("np[idx] = m->entries[i];")
 	g.w.indent--
 	g.w.line("}")
@@ -276,8 +289,18 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.indent--
 	g.w.line("    }")
 	g.w.line("    m->entries = np;")
+	g.w.line("    m->ctrl = nc;")
 	g.w.line("    m->cap = cap;")
 	g.w.line("}")
+
+	// probe emits the lookup of `key`: idx ends on its slot, or on the empty
+	// slot that ends its run.
+	probe := func() {
+		g.w.line("    size_t h = %s(key);", hk)
+		g.w.line("    uint8_t tag = zx_hash_tag(h);")
+		g.w.line("    size_t idx = h & (m->cap - 1);")
+		g.w.line("    while (m->ctrl[idx] && !(m->ctrl[idx] == tag && %s(m->entries[idx].key, key))) idx = (idx + 1) & (m->cap - 1);", eq)
+	}
 
 	g.w.line("static int zx_hashmap_insert_%s(%s *m, %s key, %s value, %s *out) {", mn, mn, kt, vt, vt)
 	g.w.line("    if (m->cap == 0) {")
@@ -285,9 +308,8 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("    } else if (m->len * 10 >= m->cap * 7) {")
 	g.w.line("        zx_hashmap_reserve_%s(m, m->cap * 2);", mn)
 	g.w.line("    }")
-	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
-	g.w.line("    if (m->entries[idx].used) {")
+	probe()
+	g.w.line("    if (m->ctrl[idx]) {")
 	g.w.indent++
 	g.w.line("%s zx_old = m->entries[idx].value;", vt)
 	g.w.line("m->entries[idx].value = value;")
@@ -304,7 +326,7 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("return 1;")
 	g.w.indent--
 	g.w.line("    }")
-	g.w.line("    m->entries[idx].used = 1;")
+	g.w.line("    m->ctrl[idx] = tag;")
 	g.w.line("    m->entries[idx].key = key;")
 	if !keyCopy {
 		g.w.line("    memset(&key, 0, sizeof(key));")
@@ -319,32 +341,32 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 
 	g.w.line("static int zx_hashmap_get_%s(%s *m, %s key, %s **out) {", mn, mn, kt, vt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
-	g.w.line("    if (!m->entries[idx].used) return 0;")
+	probe()
+	g.w.line("    if (!m->ctrl[idx]) return 0;")
 	g.w.line("    *out = &m->entries[idx].value;")
 	g.w.line("    return 1;")
 	g.w.line("}")
 
 	g.w.line("static int zx_hashmap_remove_%s(%s *m, %s key, %s *out) {", mn, mn, kt, vt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
-	g.w.line("    if (!m->entries[idx].used) return 0;")
+	probe()
+	g.w.line("    if (!m->ctrl[idx]) return 0;")
 	g.w.line("    *out = m->entries[idx].value;")
 	if t.Key.NeedsDrop() {
 		g.w.line("    zx_drop_%s(&m->entries[idx].key);", typeMangle(t.Key))
 	}
 	g.w.line("    memset(&m->entries[idx].value, 0, sizeof(%s));", vt)
 	g.w.line("    memset(&m->entries[idx].key, 0, sizeof(%s));", kt)
-	g.w.line("    m->entries[idx].used = 0;")
+	g.w.line("    m->ctrl[idx] = 0;")
 	g.w.line("    m->len--;")
 	g.w.line("    size_t hole = idx, j = (idx + 1) & (m->cap - 1);")
-	g.w.line("    while (m->entries[j].used) {")
+	g.w.line("    while (m->ctrl[j]) {")
 	g.w.line("        size_t home = %s(m->entries[j].key) & (m->cap - 1);", hk)
 	g.w.line("        if ((j > hole && (home <= hole || home > j)) || (j < hole && home <= hole && home > j)) {")
 	g.w.line("            m->entries[hole] = m->entries[j];")
+	g.w.line("            m->ctrl[hole] = m->ctrl[j];")
 	g.w.line("            memset(&m->entries[j], 0, sizeof(m->entries[j]));")
+	g.w.line("            m->ctrl[j] = 0;")
 	g.w.line("            hole = j;")
 	g.w.line("        }")
 	g.w.line("        j = (j + 1) & (m->cap - 1);")
@@ -354,9 +376,8 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 
 	g.w.line("static int zx_hashmap_contains_%s(%s *m, %s key) {", mn, mn, kt)
 	g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-	g.w.line("    size_t idx = %s(key) & (m->cap - 1);", hk)
-	g.w.line("    while (m->entries[idx].used && !%s(m->entries[idx].key, key)) idx = (idx + 1) & (m->cap - 1);", eq)
-	g.w.line("    return m->entries[idx].used;")
+	probe()
+	g.w.line("    return m->ctrl[idx] != 0;")
 	g.w.line("}")
 
 	g.w.line("static void zx_hashmap_clear_%s(%s *m) {", mn, mn)
@@ -364,7 +385,7 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.indent++
 	g.w.line("        for (size_t i = 0; i < m->cap; i++) {")
 	g.w.indent++
-	g.w.line("            if (m->entries[i].used) {")
+	g.w.line("            if (m->ctrl[i]) {")
 	g.w.indent++
 	if t.Key.NeedsDrop() {
 		g.w.line("zx_drop_%s(&m->entries[i].key);", typeMangle(t.Key))
@@ -380,6 +401,7 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 	g.w.line("        }")
 	g.w.line("        free(m->entries);")
 	g.w.line("        m->entries = NULL;")
+	g.w.line("        m->ctrl = NULL;")
 	g.w.indent--
 	g.w.line("    }")
 	g.w.line("    m->len = 0;")
@@ -406,7 +428,7 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		g.w.line(`    if (m->cap == 0 || m->entries == NULL) return out;`)
 		g.w.line("    zx_vec_reserve_%s(&out, m->len);", vn)
 		g.w.line("    for (size_t i = 0; i < m->cap; i++) {")
-		g.w.line("        if (m->entries[i].used) {")
+		g.w.line("        if (m->ctrl[i]) {")
 		switch {
 		case part.t.IsCopy():
 			g.w.line("            %s v = m->entries[i].%s;", ct, part.field)
@@ -432,29 +454,28 @@ func (g *gen) emitMapRuntime(t *types.Type) {
 		// length instead of calling strcmp, which would measure the stored key
 		// on every probe. A length mismatch settles most mismatches without
 		// touching memory.
+		strProbe := func() {
+			g.w.line("    size_t keylen = strlen(key);")
+			g.w.line("    size_t h = (size_t)zx_hash_fnv((const unsigned char *)key, keylen);")
+			g.w.line("    uint8_t tag = zx_hash_tag(h);")
+			g.w.line("    size_t idx = h & (m->cap - 1);")
+			g.w.line("    while (m->ctrl[idx]) {")
+			g.w.line("        const zx_String *k = &m->entries[idx].key;")
+			g.w.line("        if (m->ctrl[idx] == tag && k->len == keylen && (keylen == 0 || memcmp(k->ptr, key, keylen) == 0)) break;")
+			g.w.line("        idx = (idx + 1) & (m->cap - 1);")
+			g.w.line("    }")
+		}
 		g.w.line("static int zx_hashmap_get_strkey_%s(%s *m, const char *key, %s **out) {", mn, mn, vt)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t keylen = strlen(key);")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, keylen) & (m->cap - 1);")
-		g.w.line("    while (m->entries[idx].used) {")
-		g.w.line("        const zx_String *k = &m->entries[idx].key;")
-		g.w.line("        if (k->len == keylen && memcmp(k->ptr, key, keylen) == 0) break;")
-		g.w.line("        idx = (idx + 1) & (m->cap - 1);")
-		g.w.line("    }")
-		g.w.line("    if (!m->entries[idx].used) return 0;")
+		strProbe()
+		g.w.line("    if (!m->ctrl[idx]) return 0;")
 		g.w.line("    *out = &m->entries[idx].value;")
 		g.w.line("    return 1;")
 		g.w.line("}")
 		g.w.line("static int zx_hashmap_contains_strkey_%s(%s *m, const char *key) {", mn, mn)
 		g.w.line("    if (m->cap == 0 || m->entries == NULL) return 0;")
-		g.w.line("    size_t keylen = strlen(key);")
-		g.w.line("    size_t idx = zx_hash_fnv((const unsigned char *)key, keylen) & (m->cap - 1);")
-		g.w.line("    while (m->entries[idx].used) {")
-		g.w.line("        const zx_String *k = &m->entries[idx].key;")
-		g.w.line("        if (k->len == keylen && memcmp(k->ptr, key, keylen) == 0) break;")
-		g.w.line("        idx = (idx + 1) & (m->cap - 1);")
-		g.w.line("    }")
-		g.w.line("    return m->entries[idx].used;")
+		strProbe()
+		g.w.line("    return m->ctrl[idx] != 0;")
 		g.w.line("}")
 	}
 }
@@ -538,19 +559,7 @@ func (g *gen) mapMethodCall(x *ast.MethodCallExpr) string {
 	}
 	mn := mapTypeName(t)
 	rt := g.info.TypeOf(x)
-	recv := g.vecReceiverValue(x.Recv)
-	borrowed := vecBorrowedReceiver(g.info.TypeOf(x.Recv))
-	var prologue, epilogue string
-	if !ast.IsPlace(x.Recv) && !borrowed {
-		if tm, ok := g.hoistRecv(x.Recv); ok {
-			recv = tm
-		} else {
-			tm := g.tmpName()
-			prologue = ctype(t) + " " + tm + " = " + recv + "; "
-			recv = tm
-			epilogue = " zx_drop_" + typeMangle(t) + "(&" + tm + ");"
-		}
-	}
+	recv, prologue, epilogue := g.methodReceiver(x.Recv, t)
 	switch x.Name {
 	case "len":
 		return g.tempRecv(prologue, "", "("+recv+").len", epilogue, rt)

@@ -1,37 +1,37 @@
 // bufio — buffered I/O, modeled on Go's bufio package.
 //
-// The stdlib's `io::read_line` issues one read(2) per byte, which is fine for
-// a terminal and terrible for a file or a socket. A `Reader` keeps an 8 KiB
-// window in C and hands out whole lines from it; the kernel is consulted only
-// when the window runs dry. Modeled on Go's bufio.Reader:
-// https://pkg.go.dev/bufio#Reader
+// The stdlib's `io::read_line` reads standard input only, a byte at a time. A
+// `Reader` buffers any file descriptor: it keeps an 8 KiB window in C and the
+// kernel is consulted only when the window runs dry. Modeled on Go's
+// bufio.Reader: https://pkg.go.dev/bufio#Reader
 //
 //     use bufio;
-//     use io;
+//     use sys;
 //
 //     fn main() -> i32 {
-//         let f = io::open_read("names.txt");
-//         match f {
+//         match sys::open_read("names.txt") {
 //             Ok(fd) => {
 //                 let r = Reader::from_fd(fd);
 //                 loop {
-//                     let line = r.read_line();
-//                     if line.len() == 0 { break; }
-//                     println(line);
+//                     match r.next_line() {
+//                         Some(line) => println(line),
+//                         None => break,
+//                     }
 //                 }
 //                 r.close();
-//             },
-//             Err(e) => println(e.message()),
+//                 sys::close_fd(fd);
+//             }
+//             Err(e) => println("cannot open names.txt"),
 //         }
 //         0
 //     }
 //
-// `read_line` strips the trailing '\n' and a preceding '\r', and returns an
-// empty String only at end of file. A line longer than the 8 KiB buffer is
-// returned in pieces; use `read_bytes` if that matters.
+// Lines come back whole, however long, without the trailing '\n' or "\r\n".
+// `next_line` returns None at end of file; `read_line` returns an empty String
+// there, which an empty line also does.
 
 extern "C" fn zxbr_new(fd: i32) -> i64;
-extern "C" fn zxbr_line(handle: i64, out: &mut [u8; 8192], cap: i32) -> i64;
+extern "C" fn zxbr_line(handle: i64, line: &mut String) -> i32;
 extern "C" fn zxbr_read(handle: i64, out: &mut [u8; 8192], cap: i32) -> i64;
 extern "C" fn zxbr_buffered(handle: i64) -> i64;
 extern "C" fn zxbr_close(handle: i64);
@@ -45,21 +45,28 @@ impl Reader {
         return Reader { h: zxbr_new(fd) };
     }
 
-    // read_line returns the next line without its line ending, or an empty
-    // String at end of file.
-    pub fn read_line(&self) -> String {
-        let mut buf: [u8; 8192] = [0; 8192];
-        let n = zxbr_line(self.h, &mut buf, 8192);
-        if n <= 0 {
-            return String::from("");
+    // next_line returns the next line without its line ending, or None at end
+    // of file (or on a read error).
+    pub fn next_line(&self) -> Option<String> {
+        let mut line = String::new();
+        if zxbr_line(self.h, &mut line) == 0 {
+            return None;
         }
-        let mut s = String::new();
-        s.push_bytes(buf[0..n as usize]);
-        return s;
+        return Some(line);
     }
 
-    // read_bytes reads up to buf.len() bytes, using buffered data first. It
-    // returns the number of bytes placed in buf, or 0 at end of file.
+    // read_line is next_line with end of file returned as an empty String. An
+    // empty line is also an empty String, so loop on next_line to read a whole
+    // file.
+    pub fn read_line(&self) -> String {
+        let mut line = String::new();
+        zxbr_line(self.h, &mut line);
+        return line;
+    }
+
+    // read_bytes reads up to `cap` bytes into buf: what is buffered if
+    // anything is, otherwise the result of one read. It returns the number of
+    // bytes placed in buf, 0 at end of file, or a negative value on error.
     pub fn read_bytes(&self, buf: &mut [u8; 8192], cap: i32) -> i64 {
         return zxbr_read(self.h, buf, cap);
     }
@@ -83,6 +90,7 @@ impl Reader {
 // links it with no driver-side changes. One read(2) fills at most 8192 bytes.
 c """
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,64 +116,57 @@ int64_t zxbr_new(int32_t fd) {
 static int zxbr_fill(zxbr_t *r) {
     if (r->pos < r->end) return 1;
     r->pos = r->end = 0;
-    ssize_t n = read(r->fd, r->buf, ZXBR_CAP);
+    ssize_t n;
+    do {
+        n = read(r->fd, r->buf, ZXBR_CAP);
+    } while (n < 0 && errno == EINTR);
     if (n < 0) return -1;
     if (n == 0) return 0;
     r->end = (size_t)n;
     return 1;
 }
 
-/* Read one line without its terminator. Returns its length, 0 for an empty
- * line, -1 at EOF with no data, -2 on error. */
-int64_t zxbr_line(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
+/* Append the next line, without its "\n" or "\r\n", to *line. Returns 0 at
+ * end of file (or on a read error) when nothing was read, else 1. */
+int32_t zxbr_line(int64_t h, zx_String *line) {
     zxbr_t *r = (zxbr_t *)(uintptr_t)h;
-    if (!r || !out || cap <= 0) return -2;
-    /* `out` is a fixed 8192-byte array whatever the caller asks for; a larger
-     * cap used to be honoured and wrote past the end (a stack-buffer-overflow
-     * ASAN catches immediately). */
-    if (cap > ZXBR_CAP) cap = ZXBR_CAP;
-    size_t n = 0;
+    if (!r) return 0;
+    int32_t got = 0;
     for (;;) {
-        if (r->pos >= r->end) {
-            int rc = zxbr_fill(r);
-            if (rc <= 0) return rc == 0 && n > 0 ? (int64_t)n : (rc == 0 ? -1 : -2);
-        }
-        char *nl = (char *)memchr(r->buf + r->pos, '\n', r->end - r->pos);
-        size_t take = nl ? (size_t)(nl - (r->buf + r->pos)) : r->end - r->pos;
-        /* Clamp against what is left of `cap` at offset `n`, not against `cap`
-         * itself: the copy lands at `out + n`. */
-        if (take > (size_t)cap - n) take = (size_t)cap - n;
-        memcpy(ZXBR_BYTES(out) + n, r->buf + r->pos, take);
+        if (r->pos >= r->end && zxbr_fill(r) <= 0) return got;
+        const char *at = r->buf + r->pos;
+        size_t avail = r->end - r->pos;
+        const char *nl = (const char *)memchr(at, '\n', avail);
+        size_t take = nl ? (size_t)(nl - at) : avail;
+        if (take) zx_string_push_mem(line, at, take);
         r->pos += take;
-        n += take;
+        got = 1;
         if (nl) {
             r->pos++; /* consume the newline */
-            if (n > 0 && ZXBR_BYTES(out)[n - 1] == '\r') n--;
-            return (int64_t)n;
+            if (line->len && line->ptr[line->len - 1] == '\r') line->ptr[--line->len] = 0;
+            return 1;
         }
-        if ((int64_t)n >= cap) return (int64_t)n; /* line longer than the caller's buffer */
     }
 }
 
-/* Copy buffered bytes first, then read directly for the remainder. */
+/* Hand out what is buffered; only read the descriptor when nothing is, so a
+ * pipe or socket never blocks while data is already here. */
 int64_t zxbr_read(int64_t h, zx_arr8192_u8 *out, int32_t cap) {
     zxbr_t *r = (zxbr_t *)(uintptr_t)h;
     if (!r || !out || cap <= 0) return -2;
     if (cap > ZXBR_CAP) cap = ZXBR_CAP; /* `out` is exactly ZXBR_CAP bytes */
-    size_t n = 0;
     if (r->pos < r->end) {
         size_t avail = r->end - r->pos;
         size_t take = avail < (size_t)cap ? avail : (size_t)cap;
         memcpy(ZXBR_BYTES(out), r->buf + r->pos, take);
         r->pos += take;
-        n = take;
+        return (int64_t)take;
     }
-    if ((int64_t)n < cap) {
-        ssize_t got = read(r->fd, ZXBR_BYTES(out) + n, (size_t)cap - n);
-        if (got > 0) n += (size_t)got;
-        else if (got < 0 && n == 0) return -2;
-    }
-    return (int64_t)n;
+    ssize_t got;
+    do {
+        got = read(r->fd, ZXBR_BYTES(out), (size_t)cap);
+    } while (got < 0 && errno == EINTR);
+    return got < 0 ? -2 : (int64_t)got;
 }
 
 int64_t zxbr_buffered(int64_t h) {

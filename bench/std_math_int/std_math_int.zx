@@ -1,0 +1,31 @@
+// bench/std_math_int — `math::` integer and bit helpers in a hot loop:
+// popcount, trailing/leading zeros, isqrt, gcd, pow_mod and log2_floor.
+// argv[1] scales the iterations (default 1). The C twin is std_math_int.c;
+// both print the same `std_math_int <scale> <sum>` line.
+use math;
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut x: u64 = 12345;
+    let mut acc: i64 = 0;
+    let mut i: i64 = 0;
+    while i < 1000000 * scale {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        let y = x >> (i % 60) as u64;
+        acc += math::popcount(x) as i64;
+        acc += math::trailing_zeros(y) as i64;
+        acc += math::leading_zeros(y) as i64;
+        acc += math::log2_floor(y) as i64;
+        acc += math::isqrt((x >> 24) as i64);
+        acc += math::gcd((x >> 40) as i64, (x >> 48) as i64);
+        if i % 16 == 0 {
+            acc += math::pow_mod((x >> 32) as i64, 65537, 1000000007);
+        }
+        i += 1;
+    }
+    println("std_math_int", scale, acc);
+    0
+}

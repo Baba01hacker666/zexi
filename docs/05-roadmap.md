@@ -117,10 +117,16 @@ M1/M2 are additive.
   `struct`, `enum` variant, or array containing a `String` is itself an owning
   value and gets a generated destructor; dropping it drops each
   field/element/payload.
-- **Known M0 gaps (documented, not yet closed):** a `str` borrowed from a
-  temporary `String` prolongs that
-  temporary until the end of the statement; bound `&`/`*` aliases are not tracked
-  across moves (no lifetime analysis). Full handling arrives with M1/M2.
+- **Borrows to locals are checked** (`internal/sema/borrow.go`): returning a
+  reference to a local (`E0515`), storing one in a place that outlives its lender
+  (`E0597`), and writing to a local while a reference derived from it is still
+  read (`E0499`). A loan ends at its holder's last use, so `let t = s.as_str();
+  use(t); s.push(..)` is accepted.
+- **Known gaps (documented, not yet closed):** a `str` borrowed from a temporary
+  `String` prolongs that temporary for the rest of the statement (or leaks it
+  where the value escapes); a borrow stored in a container, passed to a function
+  that keeps it, or derived from a parameter is not tracked; a reference captured
+  by a closure is not followed. Lifetimes proper arrive with M1.
 - Explicit heap only via built-in heap types (`String` now, `Box<T>`/`Vec<T>` at
   M1).
 

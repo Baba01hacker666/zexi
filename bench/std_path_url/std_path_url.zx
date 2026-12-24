@@ -1,0 +1,58 @@
+// bench/std_path_url — `path::` and `url::` as a request router uses them:
+// join/clean/base/dir/ext, then parse, query_get, encode and decode. argv[1]
+// scales the iterations (default 1). The C twin is std_path_url.c; both print
+// the same `std_path_url <scale> <hash>` line.
+use path;
+use url;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 3;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let target = "http://user.example.com:8080/api/v2/search?q=hello+zexi%21&page=3&sort=desc#results";
+    let mut h: u64 = 0;
+    let mut i: i64 = 0;
+    while i < 20000 * scale {
+        let joined = path::join("/srv/www", "static/../img/./logo.tar.gz");
+        h = hash_str(h, &joined);
+        let c = path::clean(joined.as_str());
+        h = hash_str(h, &c);
+        let b = path::base(c.as_str());
+        h = hash_str(h, &b);
+        let d = path::dir(c.as_str());
+        h = hash_str(h, &d);
+        let e = path::ext(c.as_str());
+        h = hash_str(h, &e);
+        let u = url::parse(target);
+        h = hash_str(h, &u.scheme);
+        h = hash_str(h, &u.host);
+        h = mix(h, u.port as u64);
+        h = hash_str(h, &u.path);
+        h = hash_str(h, &u.query);
+        h = hash_str(h, &u.fragment);
+        let q = url::query_get(u.query.as_str(), "q");
+        h = hash_str(h, &q);
+        let en = url::encode(q.as_str());
+        h = hash_str(h, &en);
+        let de = url::decode(en.as_str());
+        h = hash_str(h, &de);
+        i += 1;
+    }
+    println("std_path_url", scale, h);
+    0
+}

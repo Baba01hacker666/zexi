@@ -79,15 +79,26 @@ At any program point, for a given memory location:
 - Exactly one `&mut T` borrow **and no `&T`**.
 
 "Live" is computed by **non-lexical lifetimes (NLL)**: a borrow ends at its last
-use, not at the closing brace. M0 ships a conservative lexical approximation;
-M1 ships real NLL.
+use, not at the closing brace. The checker in `internal/sema/borrow.go` is a
+lexical approximation with one NLL refinement: a loan whose holder is read for
+the last time before a write to the lender is not a conflict. It runs inside a
+single function body, and it diagnoses three mistakes:
+
+- `E0515` returning a reference to a local (or a field or element of one);
+- `E0597` storing a reference in a place that outlives what it borrows — an
+  outer local, a field, an element, or a `break`/block value;
+- `E0499` writing to a local while a reference derived from it is still read.
+
+What it does **not** see is listed in §3.4; the short version is that a borrow
+stored in a container or handed to a function that keeps it is not tracked, and
+a borrow derived from a *parameter* is not tied to that parameter.
 
 Borrows may not outlive their referent:
 
 ```zexi
 fn dangling() -> &i32 {
     let x = 5;
-    &x            // ERROR: `x` does not live long enough
+    &x            // error: `x` does not live long enough (E0515)
 }
 ```
 

@@ -1,31 +1,49 @@
 # Zexi benchmarks
 
-generated 2026-11-22 12:43 · Linux x86_64 · 4.15.0-213-generic
-cc: cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
-rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+generated 2026-12-24 11:33 · Linux x86_64 · 6.1.158+
+cc: cc (Debian 12.2.0-14+deb12u1) 12.2.0
 
-Whole-process wall time and peak RSS (VmHWM sampled while the process runs), best of 3 timed runs after 1 warmup run(s). Sizes are scale factors passed as argv[1]. `C/zexi` and `Rust/zexi` above 1.0 mean Zexi was faster. Each row's implementations print the same checksum; a row that does not is marked, not ranked.
+Whole-process wall time and peak RSS (VmHWM sampled while the process runs), best of 15 timed runs after 1 warmup run(s). Sizes are scale factors passed as argv[1]. `zexi/C` and `zexi/Rust` are Zexi's time over the other's: above 1.0 means Zexi was slower. Each row's implementations print the same checksum; a row that does not is marked, not ranked.
 
-| benchmark | size | zexi | C | Rust | C/zexi | Rust/zexi | zexi RSS | C RSS | Rust RSS | note |
+| benchmark | size | zexi | C | Rust | zexi/C | zexi/Rust | zexi RSS | C RSS | Rust RSS | note |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| fib | 1 | 297.4 ms | 276.7 ms | — | 1.07 | — | 1064 KiB | 1060 KiB | — |  |
-| fib | 2 | 402.9 ms | 376.7 ms | — | 1.07 | — | 1076 KiB | 1060 KiB | — |  |
-| fib | 4 | 814.0 ms | 748.5 ms | — | 1.09 | — | 1076 KiB | 1084 KiB | — |  |
-| loops | 1 | 81.7 ms | 81.8 ms | 85.3 ms | 1.00 | 0.96 | 1100 KiB | 1168 KiB | 1172 KiB |  |
-| loops | 2 | 162.9 ms | 167.4 ms | 170.2 ms | 0.97 | 0.96 | 1084 KiB | 1088 KiB | 1260 KiB |  |
-| loops | 4 | 330.4 ms | 327.2 ms | 337.2 ms | 1.01 | 0.98 | 1168 KiB | 1104 KiB | 1196 KiB |  |
-| sort | 1 | 149.0 ms | 134.7 ms | 126.8 ms | 1.11 | 1.17 | 4072 KiB | 4240 KiB | 5116 KiB |  |
-| sort | 2 | 298.2 ms | 268.8 ms | 251.9 ms | 1.11 | 1.18 | 4092 KiB | 4204 KiB | 5120 KiB |  |
-| sort | 4 | 595.7 ms | 543.2 ms | 500.0 ms | 1.10 | 1.19 | 4124 KiB | 4180 KiB | 5196 KiB |  |
-| matmul | 1 | 101.0 ms | 99.5 ms | 90.7 ms | 1.01 | 1.11 | 2524 KiB | 2752 KiB | 3628 KiB |  |
-| matmul | 2 | 199.9 ms | 201.3 ms | 181.6 ms | 0.99 | 1.10 | 3056 KiB | 2756 KiB | 3624 KiB |  |
-| matmul | 4 | 407.8 ms | 401.4 ms | 367.3 ms | 1.02 | 1.11 | 2520 KiB | 2760 KiB | 3608 KiB |  |
-| strbuild | 1 | 194.6 ms | 160.9 ms | 112.7 ms | 1.21 | 1.73 | 10728 KiB | 10904 KiB | 11492 KiB |  |
-| strbuild | 2 | 385.0 ms | 343.9 ms | 228.9 ms | 1.12 | 1.68 | 20808 KiB | 20692 KiB | 21260 KiB |  |
-| strbuild | 4 | 682.9 ms | 663.0 ms | 414.7 ms | 1.03 | 1.65 | 40988 KiB | 41036 KiB | 41564 KiB |  |
-| match | 1 | 399.3 ms | 410.3 ms | 389.6 ms | 0.97 | 1.02 | 1084 KiB | 1072 KiB | 1176 KiB |  |
-| match | 2 | 671.4 ms | 805.1 ms | 725.9 ms | 0.83 | 0.92 | 1096 KiB | 1160 KiB | 1180 KiB |  |
-| match | 4 | 1461.3 ms | 1410.4 ms | 1611.2 ms | 1.04 | 0.91 | 1160 KiB | 1080 KiB | 1196 KiB |  |
-| bounds | 1 | 12.1 ms | 9.9 ms | — | 1.22 | — | 5132 KiB | 5276 KiB | — |  |
-| bounds | 2 | 22.1 ms | 17.9 ms | — | 1.23 | — | 5176 KiB | 5268 KiB | — |  |
-| bounds | 4 | 41.4 ms | 32.0 ms | — | 1.30 | — | 5156 KiB | 5252 KiB | — |  |
+| fib | 1 | 223.0 ms | 207.3 ms | — | 1.08 | — | 896 KiB | 916 KiB | — |  |
+| fib | 4 | 558.2 ms | 531.9 ms | — | 1.05 | — | 916 KiB | 924 KiB | — |  |
+| loops | 1 | 95.4 ms | 95.1 ms | — | 1.00 | — | 924 KiB | 924 KiB | — |  |
+| loops | 4 | 375.7 ms | 378.0 ms | — | 0.99 | — | 920 KiB | 1588 KiB | — |  |
+| sort | 1 | 151.3 ms | 138.5 ms | — | 1.09 | — | 4068 KiB | 4608 KiB | — |  |
+| sort | 4 | 594.8 ms | 538.7 ms | — | 1.10 | — | 4136 KiB | 4060 KiB | — |  |
+| matmul | 1 | 98.0 ms | 98.8 ms | — | 0.99 | — | 2552 KiB | 2628 KiB | — |  |
+| matmul | 4 | 404.9 ms | 392.2 ms | — | 1.03 | — | 3024 KiB | 2624 KiB | — |  |
+| strbuild | 1 | 60.1 ms | 101.0 ms | — | 0.59 | — | 10420 KiB | 10832 KiB | — |  |
+| strbuild | 4 | 243.7 ms | 404.9 ms | — | 0.60 | — | 40732 KiB | 40944 KiB | — |  |
+| match | 1 | 104.5 ms | 100.3 ms | — | 1.04 | — | 916 KiB | 924 KiB | — |  |
+| match | 4 | 405.2 ms | 410.6 ms | — | 0.99 | — | 920 KiB | 920 KiB | — |  |
+| bounds | 1 | 12.8 ms | 12.7 ms | — | 1.01 | — | 5196 KiB | 5128 KiB | — |  |
+| bounds | 4 | 41.1 ms | 40.9 ms | — | 1.00 | — | 5196 KiB | 5136 KiB | — |  |
+| std_strings | 1 | 44.2 ms | 35.2 ms | — | 1.26 | — | 896 KiB | 928 KiB | — |  |
+| std_strings | 4 | 166.8 ms | 129.6 ms | — | 1.29 | — | 912 KiB | 908 KiB | — |  |
+| std_text | 1 | 178.4 ms | 127.1 ms | — | 1.40 | — | 5940 KiB | 3600 KiB | — |  |
+| std_text | 4 | 682.7 ms | 508.2 ms | — | 1.34 | — | 5936 KiB | 3604 KiB | — |  |
+| std_codec | 1 | 30.4 ms | 31.2 ms | — | 0.98 | — | 2576 KiB | 2788 KiB | — |  |
+| std_codec | 4 | 113.0 ms | 122.3 ms | — | 0.92 | — | 2580 KiB | 2784 KiB | — |  |
+| std_html | 1 | 62.5 ms | 52.9 ms | — | 1.18 | — | 928 KiB | 920 KiB | — |  |
+| std_html | 4 | 264.9 ms | 204.7 ms | — | 1.29 | — | 924 KiB | 924 KiB | — |  |
+| std_math_int | 1 | 66.5 ms | 46.4 ms | — | 1.43 | — | 924 KiB | 1200 KiB | — |  |
+| std_math_int | 4 | 264.7 ms | 184.7 ms | — | 1.43 | — | 920 KiB | 1204 KiB | — |  |
+| std_math_float | 1 | 62.9 ms | 36.0 ms | — | 1.75 | — | 924 KiB | 2268 KiB | — |  |
+| std_math_float | 4 | 246.4 ms | 137.7 ms | — | 1.79 | — | 924 KiB | 1204 KiB | — |  |
+| std_hashmap | 1 | 244.4 ms | 107.2 ms | — | 2.28 | — | 4104 KiB | 3616 KiB | — |  |
+| std_hashmap | 4 | 897.5 ms | 397.6 ms | — | 2.26 | — | 4100 KiB | 3616 KiB | — |  |
+| std_json | 1 | 173.0 ms | 77.3 ms | — | 2.24 | — | 9384 KiB | 5524 KiB | — |  |
+| std_json | 4 | 659.8 ms | 301.2 ms | — | 2.19 | — | 9380 KiB | 5524 KiB | — |  |
+| std_csv | 1 | 58.1 ms | 64.4 ms | — | 0.90 | — | 924 KiB | 908 KiB | — |  |
+| std_csv | 4 | 227.3 ms | 255.4 ms | — | 0.89 | — | 924 KiB | 920 KiB | — |  |
+| std_conv | 1 | 195.4 ms | 186.1 ms | — | 1.05 | — | 920 KiB | 928 KiB | — |  |
+| std_conv | 4 | 790.7 ms | 740.0 ms | — | 1.07 | — | 900 KiB | 924 KiB | — |  |
+| std_path_url | 1 | 10.4 ms | 8.3 ms | — | 1.24 | — | 924 KiB | 924 KiB | — |  |
+| std_path_url | 4 | 36.8 ms | 29.6 ms | — | 1.24 | — | 1492 KiB | 924 KiB | — |  |
+| std_bufio | 1 | 40.0 ms | 52.4 ms | — | 0.76 | — | 5244 KiB | 908 KiB | — |  |
+| std_bufio | 4 | 125.0 ms | 157.8 ms | — | 0.79 | — | 5244 KiB | 916 KiB | — |  |
+| std_sort | 1 | 188.8 ms | 168.8 ms | — | 1.12 | — | 4412 KiB | 3612 KiB | — |  |
+| std_sort | 4 | 747.1 ms | 671.6 ms | — | 1.11 | — | 4484 KiB | 3932 KiB | — |  |

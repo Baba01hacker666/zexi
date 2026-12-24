@@ -17,8 +17,11 @@ import (
 	"testing"
 	"time"
 
+	zenc "zexi/internal/codegen/c"
 	"zexi/internal/diag"
 	"zexi/internal/driver"
+	"zexi/internal/parser"
+	"zexi/internal/sema"
 )
 
 // TestTypeCheckExamples ensures every shipped example that targets the
@@ -5300,6 +5303,88 @@ fn main() {
 			if strings.Contains(line, "zx_a") || strings.Contains(line, "zx_b") {
 				t.Errorf("parameters were mangled in %q; a C body refers to them by their source names", line)
 			}
+		}
+	}
+}
+
+// TestEmittedCIsReproducible pins that the C backend is a function of its
+// input. The type, drop, slice, Vec and HashMap collectors used to record what
+// they found by walking Go maps, so two runs of the same compiler on the same
+// source produced C that differed in typedef order — which made `--emit=c`
+// diffs (and any byte-level comparison of a build) useless.
+//
+// Go randomises map iteration per range, so a regression can slip past a run
+// that happens to repeat an order; this test can miss a bug but never fails
+// spuriously.
+func TestEmittedCIsReproducible(t *testing.T) {
+	t.Parallel()
+	src := `struct P { name: String, vals: [i64; 3] }
+
+enum E {
+    A(i64),
+    B(String),
+}
+
+fn describe(e: &E) -> String {
+    match e {
+        E::A(n) => return String::from("a"),
+        E::B(ref s) => return String::from("b"),
+    }
+}
+
+fn main() {
+    let mut v: Vec<P> = Vec::new();
+    v.push(P { name: String::from("one"), vals: [1, 2, 3] });
+    v.push(P { name: String::from("two"), vals: [4, 5, 6] });
+    let mut m: HashMap<String, Vec<E>> = HashMap::new();
+    let mut inner: Vec<E> = Vec::new();
+    inner.push(E::A(7));
+    inner.push(E::B(String::from("x")));
+    m.insert(String::from("k"), inner);
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..v.len() {
+        names.push(v[i].name.clone());
+    }
+    let mut bytes: [u8; 8] = [0; 8];
+    bytes[0] = 65;
+    let sl: &[u8] = &bytes;
+    let e = E::A(1);
+    println(describe(&e));
+    println(names[0]);
+    println(bytes[0]);
+    println(sl.len());
+    println(m.len());
+    println(v[1].vals[2]);
+}
+`
+	emit := func() string {
+		file, pd := parser.Parse(0, 0, []byte(src))
+		if file == nil || len(pd) > 0 {
+			t.Fatalf("parse diagnostics: %v", pd)
+		}
+		info, ds := sema.Check(file)
+		if len(ds) > 0 {
+			t.Fatalf("sema diagnostics: %v", ds)
+		}
+		out, err := zenc.Generate(info, zenc.Options{})
+		if err != nil {
+			t.Fatalf("generate: %v", err)
+		}
+		return out
+	}
+	first := emit()
+	for i := 0; i < 8; i++ {
+		if got := emit(); got != first {
+			// Point at the first differing line, which is enough to find the
+			// collector that lost its ordering.
+			a := strings.Split(first, "\n")
+			b := strings.Split(got, "\n")
+			for i := 0; i < len(a) && i < len(b); i++ {
+				if a[i] != b[i] {
+					t.Fatalf("emit %d differs at line %d:\n  first: %s\n  again: %s", i+2, i+1, a[i], b[i])
+				}
+			}
+			t.Fatalf("emit %d differs in length: %d vs %d lines", i+2, len(a), len(b))
 		}
 	}
 }

@@ -1291,3 +1291,321 @@ func TestVecFoldOwning(t *testing.T) {
 	want := "abcdef\na bc def\ndef\nz\n12\n"
 	wantOutput(t, "vec_fold_owning", src, want)
 }
+
+// TestBindUnitPayload is a regression test: binding the `()` payload of a
+// Result (in a `match` arm or `if let`) declared a `void` C variable, which cc
+// rejected.
+func TestBindUnitPayload(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn f(x: i32) -> Result<(), i32> {
+    if x > 0 { return Err(x); }
+    Ok(())
+}
+
+fn main() -> i32 {
+    match f(0) {
+        Ok(u) => println("ok"),
+        Err(e) => println("err", e),
+    }
+    let v = f(0);
+    if let Ok(w) = v {
+        println("again");
+    }
+    match f(3) {
+        Ok(u) => println("ok"),
+        Err(e) => println("err", e),
+    }
+    0
+}
+`
+	wantOutput(t, "bind_unit_payload", src, "ok\nagain\nerr 3\n")
+}
+
+// TestEmptyStringMethods: a String with no buffer yet (String::new(), or a
+// clone of an empty one, which does not allocate) must answer like any other
+// empty string. find(""), contains(""), starts_with("") and ends_with("") used
+// to fail for String::new().
+func TestEmptyStringMethods(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `fn show(s: &String) {
+    println(s.len(), s.find(""), s.find("a"), s.contains(""), s.starts_with(""), s.ends_with(""), s.starts_with("a"));
+}
+
+fn main() -> i32 {
+    let a = String::new();
+    let b = String::from("");
+    let c = b.clone();
+    show(&a);
+    show(&b);
+    show(&c);
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert(c.clone(), 1);
+    println(m.contains_str(""), m.len(), c.trim().len(), c.substr(0, 1).len());
+    let mut d = c.clone();
+    d.push_byte(120);
+    println(d, d.find("x"), c == a);
+    0
+}
+`
+	line := "0 0 -1 true true true false\n"
+	wantOutput(t, "empty_string_methods", src, line+line+line+"true 1 0 0\nx 0 true\n")
+}
+
+// TestJSONStringifyEdgeValues: non-finite numbers have no JSON spelling and
+// must print as null (they printed as `inf`/`nan`), and a string containing
+// U+0000 must keep the bytes after it instead of being cut off there.
+func TestJSONStringifyEdgeValues(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use json;
+
+fn show(x: f64) {
+    let v = json::of_num(x);
+    println(json::stringify(&v));
+}
+
+fn main() -> i32 {
+    let inf = 1.0e308 * 10.0;
+    show(inf);
+    show(0.0 - inf);
+    show(inf - inf);
+    show(100.0);
+    show(0.1);
+    match json::parse("{\"k\\u0000y\": \"a\\u0000b\"}") {
+        Ok(v) => println(json::stringify(&v)),
+        Err(e) => println(e),
+    }
+    0
+}
+`
+	wantOutput(t, "json_edge_values", src,
+		"null\nnull\nnull\n1e+02\n0.1\n{\"k\\u0000y\":\"a\\u0000b\"}\n")
+}
+
+// TestStringsLongResults: strings results are owned Strings of any length; they
+// were silently cut to 8191 bytes by a fixed C scratch buffer.
+func TestStringsLongResults(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use strings;
+
+fn main() -> i32 {
+    let mut s = String::new();
+    for i in 0..5000 {
+        s.push_str("ab,");
+    }
+    println(strings::to_upper(s.as_str()).len(), strings::to_lower(s.as_str()).len(),
+        strings::trim(s.as_str()).len(), strings::replace(s.as_str(), ",", ", ").len());
+    let parts = strings::split(s.as_str(), ",");
+    println(parts.len(), strings::join(&parts, "::").len());
+    0
+}
+`
+	wantOutput(t, "strings_long_results", src, "15000 15000 15000 20000\n5001 20000\n")
+}
+
+// TestPathAndURLLongInputs: path::clean overflowed a stack buffer on a path
+// over 8 KiB, and url::parse read past the end of its input when a `?` came
+// after the `#`. Results are no longer capped, and "://" inside a path or
+// query is no longer taken for the end of a scheme.
+func TestPathAndURLLongInputs(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use path;
+use url;
+
+fn show(s: str) {
+    let u = url::parse(s);
+    println(u.scheme.len(), "[" + u.scheme.as_str() + "|" + u.host.as_str() + "|" + u.path.as_str() + "|" + u.query.as_str() + "|" + u.fragment.as_str() + "]", u.port);
+}
+
+fn main() -> i32 {
+    let mut long = String::from("/");
+    for i in 0..8190 {
+        long.push_str("a");
+    }
+    long.push_str("/");
+    for i in 0..810 {
+        long.push_str("a");
+    }
+    println(path::clean(long.as_str()).len(), path::base(long.as_str()).len(), path::dir(long.as_str()).len());
+    println(path::join(long.as_str(), "b").len(), url::encode(long.as_str()).len());
+    let mut q = String::from("h/p?k=");
+    q.push_str(long.as_str());
+    println(url::parse(q.as_str()).query.len(), url::query_get(url::parse(q.as_str()).query.as_str(), "k").len());
+    show("http://h/p#frag?x");
+    show("http://h:80#?");
+    show("/login?next=http://x:1/y");
+    0
+}
+`
+	wantOutput(t, "path_url_long_inputs", src,
+		"9002 810 8191\n9004 9006\n9004 9002\n"+
+			"4 [http|h|/p||frag?x] -1\n"+
+			"4 [http|h|||?] 80\n"+
+			"0 [||/login|next=http://x:1/y|] -1\n")
+}
+
+// TestNestedSortAndWalkCallbacks: sort::by_i64 and path::walk kept their
+// callback in a C global, so a sort or walk started from inside a callback
+// cleared it and the outer call crashed.
+func TestNestedSortAndWalkCallbacks(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := `use path;
+use sort;
+
+fn count(p: str, is_dir: i32) -> i32 {
+    println("inner", path::base(p));
+    0
+}
+
+fn visit(p: str, is_dir: i32) -> i32 {
+    println("outer", path::base(p));
+    if path::base(p) == String::from("a") {
+        path::walk(p, count);
+    }
+    0
+}
+
+fn main() -> i32 {
+    let mut v: [i64; 5] = [23, 11, 42, 30, 4];
+    sort::by_i64(&mut v[0..5], |a, b| {
+        let mut w: [i64; 3] = [1, 3, 2];
+        sort::by_i64(&mut w[0..3], |x, y| x > y);
+        a % (w[0] + 7) < b % (w[0] + 7)
+    });
+    println(v[0], v[1], v[2], v[3], v[4]);
+    println(path::walk("` + filepath.Join(dir, "a") + `", visit));
+    0
+}
+`
+	wantOutput(t, "nested_callbacks", src, "30 11 42 23 4\nouter a\ninner a\ninner b\nouter b\n0\n")
+}
+
+// TestCodecLongInputs checks codec against zlib and Python's base64 on inputs
+// long enough to cross Adler-32's block boundary, including the all-0xFF input
+// that grows its sums fastest.
+func TestCodecLongInputs(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use codec;
+
+fn main() -> i32 {
+    let mut a = String::new();
+    let mut b = String::new();
+    for i in 0..100000 {
+        a.push_byte(((i * 7 + 3) % 256) as u8);
+        b.push_byte(255);
+    }
+    println(codec::crc32_bytes(a.as_bytes()), codec::adler32_bytes(a.as_bytes()));
+    println(codec::crc32_bytes(b.as_bytes()), codec::adler32_bytes(b.as_bytes()));
+    println(codec::crc32(""), codec::adler32(""));
+    let e = codec::base64_encode_bytes(a.as_bytes());
+    let h = codec::hex_encode_bytes(a.as_bytes());
+    println(e.len(), codec::crc32_bytes(e.as_bytes()), codec::crc32_bytes(h.as_bytes()));
+    let d = codec::base64_decode(e.as_str());
+    let u = codec::hex_decode(h.as_str());
+    println(d == a, u == a, codec::hex_decode(" 4A\t4b\r\n") == String::from("JK"));
+    0
+}
+`
+	wantOutput(t, "codec_long_inputs", src,
+		"4147169960 771462159\n1757859524 345649196\n0 1\n133336 4097312280 2620621347\ntrue true true\n")
+}
+
+// TestExactLogarithms: log2 is exact for powers of two and log10 for powers of
+// ten, so floor(log10(1000.0)) is 3 rather than 2.
+func TestExactLogarithms(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use math;
+
+fn main() -> i32 {
+    let mut bad: i32 = 0;
+    let mut p = 1.0;
+    for k in 0..23 {
+        if math::log10(p) != k as f64 { bad += 1; }
+        p *= 10.0;
+    }
+    let mut q = 1.0;
+    for k in 0..1023 {
+        if math::log2(q) != k as f64 { bad += 1; }
+        q *= 2.0;
+    }
+    println(bad, math::log10(0.001) == -3.0, math::log10(1e-15) == -15.0, math::log2(0.125) == -3.0);
+    0
+}
+`
+	wantOutput(t, "exact_logarithms", src, "0 true true true\n")
+}
+
+// TestTextSearchBlocks checks text searching around the 16-byte block boundary
+// used by its vectorised search, on needles that overlap and repeat.
+func TestTextSearchBlocks(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping end-to-end build in short mode")
+	}
+	src := `use text;
+
+fn naive(s: str, sub: str, from: usize) -> i64 {
+    let h = s.as_bytes();
+    let n = sub.as_bytes();
+    let mut i = from;
+    while i + n.len() <= h.len() {
+        if text::match_at(h, n, i) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn main() -> i32 {
+    let mut s = String::new();
+    for i in 0..80 {
+        s.push_byte(if i % 7 == 3 || i % 11 == 5 { 98 } else { 97 }); // 'b' or 'a'
+    }
+    let subs = ["a", "b", "ab", "ba", "aab", "abaaab", "aaaaaaaaaaaaaaaaaaaab", "bbbb", ""];
+    let mut bad: i32 = 0;
+    for k in 0..len(subs) {
+        let mut from: usize = 0;
+        while from <= s.len() {
+            let h = s.as_str().as_bytes();
+            if text::find_bytes(h, subs[k].as_bytes(), from) != naive(s.as_str(), subs[k], from) {
+                bad += 1;
+            }
+            from += 1;
+        }
+        print(text::count_occurrences(s.as_str(), subs[k]), "");
+    }
+    println("", bad);
+    println(text::to_upper("abc-XYZ{|}~@_"), text::to_lower("ABC-xyz{|}~@["));
+    0
+}
+`
+	wantOutput(t, "text_search_blocks", src, "63 17 15 15 13 2 0 0 0  0\nABC-XYZ{|}~@_ abc-xyz{|}~@[\n")
+}

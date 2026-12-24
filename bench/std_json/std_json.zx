@@ -1,0 +1,72 @@
+// bench/std_json — `json::` over a document of 2000 records: parse, walk the
+// records through item()/get_*(), then stringify the whole tree. argv[1]
+// scales the number of passes (default 1). The C twin is std_json.c; both
+// print the same `std_json <scale> <hash>` line.
+use json;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 61;
+    }
+    return x;
+}
+
+fn build_doc() -> String {
+    let mut d = String::from("{\"items\": [");
+    for i in 0..2000 {
+        if i > 0 {
+            d.push_str(",\n");
+        }
+        d.push_str("{\"id\": ");
+        d += i;
+        d.push_str(", \"name\": \"item-");
+        d += i;
+        d.push_str("\", \"note\": \"line\\none\\t\\\"two\\\"\", \"score\": ");
+        d += i;
+        d.push_str(".25, \"tags\": [\"alpha\", \"beta\", null], \"active\": true}");
+    }
+    d.push_str("], \"total\": 2000}");
+    return d;
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let doc = build_doc();
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 20 * scale {
+        match json::parse(doc.as_str()) {
+            Ok(v) => {
+                let items = v.get("items");
+                let mut i: usize = 0;
+                while i < items.len() {
+                    let it = items.item(i);
+                    h = mix(h, it.get_int("id") as u64);
+                    h = mix(h, it.get_str("name").len() as u64);
+                    h = mix(h, (it.get_f64("score") * 4.0) as u64);
+                    h = mix(h, it.get("tags").len() as u64);
+                    if it.get_bool("active") {
+                        h = mix(h, 1);
+                    }
+                    i += 1;
+                }
+                let out = json::stringify(&v);
+                h = hash_str(h, &out);
+            }
+            Err(e) => println(e),
+        }
+        pass += 1;
+    }
+    println("std_json", scale, h);
+    0
+}

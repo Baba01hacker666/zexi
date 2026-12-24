@@ -545,7 +545,7 @@ Rules:
 | Drop | yes for `String`, and for `struct`/array values that contain one | user-defined `Drop`, drop flags, drop elision |
 | Heap types | `String`, `Vec<T>`, `HashMap<K, V>` | `Box<T>`, user-defined collections |
 | Enum payloads | owning payloads work: a match through a borrow binds in place (`ref`), and by-value matching moves the payload with generated drop glue | user-defined `Drop`, drop flags |
-| Borrows | `&`/`&mut self` param passing; no lifetime tracking | full NLL borrow checker, lifetimes |
+| Borrows | `&`/`&mut self` param passing; an intra-function borrow checker rejects returning a reference to a local (`E0515`), storing one where it outlives its lender (`E0597`), and writing to a local while a reference into it is still read (`E0499`); a loan ends at its holder's last use | full NLL borrow checker with lifetimes, and borrows that cross function boundaries |
 | Slices | `[T]` / `&[T]` / `&mut [T]` as a `(ptr, len)` value; `a[lo..hi]`, `len`, indexing, and `for x in slice`; `&[T; N]` and `&Vec<T>` both unsize to `&[T]` | explicit lifetimes; unsizing from `String` without a method call |
 | Borrowed iteration | `for s in &v` / `for s in &arr` binds `&T` to each live element, so an owning element type is visited without a copy or move; mutable (`&mut`) iteration is rejected with `E0900` | a borrow-checked iterator protocol; `for s in &mut v` |
 

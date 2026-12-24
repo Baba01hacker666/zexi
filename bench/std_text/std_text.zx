@@ -1,0 +1,70 @@
+// bench/std_text — `text::` searching and rewriting over a ~1 MB corpus:
+// count_occurrences, replace_all, to_upper, index_of, count_words,
+// count_lines and lines(). argv[1] scales the passes (default 1). The C twin
+// is std_text.c; both print the same `std_text <scale> <hash>` line.
+use text;
+
+fn mix(h: u64, v: u64) -> u64 {
+    h * 1000003 + v
+}
+
+fn hash_str(h: u64, s: &String) -> u64 {
+    let mut x = mix(h, s.len() as u64);
+    let mut i: usize = 0;
+    while i < s.len() {
+        x = mix(x, s.byte_at(i) as u64);
+        i += 61;
+    }
+    return x;
+}
+
+fn word(k: u64) -> str {
+    match k {
+        0 => "the",
+        1 => "quick",
+        2 => "brown",
+        3 => "fox",
+        4 => "jumps",
+        5 => "over",
+        6 => "lazy",
+        7 => "dog",
+        _ => "and",
+    }
+}
+
+fn main() -> i32 {
+    let mut scale: i64 = if arg_count() > 1 { arg_at(1).parse_i64() } else { 1 };
+    if scale < 1 {
+        scale = 1;
+    }
+    let mut corpus = String::new();
+    let mut x: u64 = 12345;
+    for i in 0..200000 {
+        x = x * 6364136223846793005 + 1442695040888963407;
+        corpus.push_str(word(x >> 60));
+        if i % 11 == 10 {
+            corpus.push('\n');
+        } else {
+            corpus.push(' ');
+        }
+    }
+    let mut h: u64 = 0;
+    let mut pass: i64 = 0;
+    while pass < 30 * scale {
+        let s = corpus.as_str();
+        h = mix(h, text::count_occurrences(s, "fox") as u64);
+        let r = text::replace_all(s, "dog", "wolf");
+        h = hash_str(h, &r);
+        let u = text::to_upper(s);
+        h = hash_str(h, &u);
+        h = mix(h, (text::index_of(s, "zebra!") + 2) as u64);
+        h = mix(h, text::count_words(s) as u64);
+        h = mix(h, text::count_lines(s) as u64);
+        let ls = text::lines(s);
+        h = mix(h, ls.len() as u64);
+        h = hash_str(h, &ls[ls.len() / 2]);
+        pass += 1;
+    }
+    println("std_text", scale, h);
+    0
+}

@@ -15,13 +15,13 @@
 //         0
 //     }
 //
-// Captured stdout and stderr are capped at 8192 bytes each (the rest is
-// discarded). At most 63 arguments are kept. `output()` returns status -1 when
-// the program could not be started.
+// Captured stdout and stderr are capped at 8192 bytes each (the rest is read
+// and discarded). At most 63 arguments are kept. `output()` returns status -1
+// when the program could not be started or was killed by a signal.
 
 extern "C" fn zxp_cmd_new(prog: str) -> i64;
 extern "C" fn zxp_cmd_arg(handle: i64, arg: str);
-extern "C" fn zxp_cmd_output(handle: i64, stdout: &mut [u8; 8192], stderr: &mut [u8; 8192]) -> i32;
+extern "C" fn zxp_cmd_output(handle: i64, stdout: &mut String, stderr: &mut String) -> i32;
 extern "C" fn zxp_cmd_free(handle: i64);
 
 // Output is the captured result of a command.
@@ -45,13 +45,9 @@ impl Command {
 
     // output runs the command and captures both streams.
     pub fn output(&self) -> Output {
-        let mut obuf: [u8; 8192] = [0; 8192];
-        let mut ebuf: [u8; 8192] = [0; 8192];
-        let status = zxp_cmd_output(self.h, &mut obuf, &mut ebuf);
         let mut out = String::new();
         let mut err = String::new();
-        out.push_bytes(obuf[0..len_of(&obuf)]);
-        err.push_bytes(ebuf[0..len_of(&ebuf)]);
+        let status = zxp_cmd_output(self.h, &mut out, &mut err);
         return Output { status: status, stdout: out, stderr: err };
     }
 
@@ -64,26 +60,20 @@ impl Command {
     }
 }
 
-// len_of finds the first NUL, which is where the C side stopped writing.
-fn len_of(buf: &[u8; 8192]) -> usize {
-    let mut n: usize = 0;
-    while n < buf.len() && buf[n] != 0 {
-        n += 1;
-    }
-    return n;
-}
-
 // Fork/exec and pipes are the whole implementation. The C travels with this
 // file, so `use process;` needs no driver-side list.
 c """
 #define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
-#define ZXP_BYTES(a) ((uint8_t *)((a)->e))
+#define ZXP_CAP 8192
 #define ZXP_MAXARGS 64
 
 typedef struct { char **argv; int n; } zxp_cmd;
@@ -104,46 +94,79 @@ void zxp_cmd_arg(int64_t h, const char *arg) {
     c->argv[c->n++] = strdup(arg);
 }
 
-static void zxp_drain(int fd, uint8_t *out, int cap) {
-    int used = 0;
-    for (;;) {
-        ssize_t n = read(fd, out + used, (size_t)(cap - used - 1));
-        if (n <= 0) break;
-        used += (int)n;
-        if (used >= cap - 1) break;
+/* Read both pipes to end of file, keeping the first ZXP_CAP bytes of each.
+ * Reading them together, and on past the cap, means a child that writes a lot
+ * to either one never blocks on a full pipe. */
+static void zxp_drain(int ofd, int efd, zx_String *out, zx_String *err) {
+    struct pollfd p[2] = { { ofd, POLLIN, 0 }, { efd, POLLIN, 0 } };
+    zx_String *dst[2] = { out, err };
+    char buf[4096];
+    int open = 2;
+    while (open > 0) {
+        if (poll(p, 2, -1) < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (p[i].fd < 0 || !p[i].revents) continue;
+            ssize_t n = read(p[i].fd, buf, sizeof buf);
+            if (n > 0) {
+                size_t room = ZXP_CAP - dst[i]->len;
+                size_t take = (size_t)n < room ? (size_t)n : room;
+                if (take) zx_string_push_mem(dst[i], buf, take);
+            } else if (n == 0 || errno != EINTR) {
+                p[i].fd = -1; /* poll ignores negative descriptors */
+                open--;
+            }
+        }
     }
-    out[used] = 0;
 }
 
-int32_t zxp_cmd_output(int64_t h, zx_arr8192_u8 *so, zx_arr8192_u8 *se) {
+int32_t zxp_cmd_output(int64_t h, zx_String *out, zx_String *err) {
     zxp_cmd *c = (zxp_cmd *)(uintptr_t)h;
-    if (!c || !so || !se) return -1;
+    if (!c) return -1;
     c->argv[c->n] = NULL;
-    int op[2], ep[2];
+    int op[2], ep[2], xp[2]; /* stdout, stderr, exec failure */
     if (pipe(op) != 0) return -1;
     if (pipe(ep) != 0) { close(op[0]); close(op[1]); return -1; }
+    if (pipe(xp) != 0) { close(op[0]); close(op[1]); close(ep[0]); close(ep[1]); return -1; }
+    fcntl(xp[1], F_SETFD, FD_CLOEXEC); /* a successful exec closes it silently */
     pid_t pid = fork();
     if (pid < 0) {
         close(op[0]); close(op[1]); close(ep[0]); close(ep[1]);
+        close(xp[0]); close(xp[1]);
         return -1;
     }
     if (pid == 0) {
         dup2(op[1], STDOUT_FILENO);
         dup2(ep[1], STDERR_FILENO);
         close(op[0]); close(op[1]); close(ep[0]); close(ep[1]);
+        close(xp[0]);
         execvp(c->argv[0], c->argv);
+        int e = errno;
+        ssize_t w = write(xp[1], &e, sizeof e);
+        (void)w;
         _exit(127);
     }
     close(op[1]);
     close(ep[1]);
-    zxp_drain(op[0], ZXP_BYTES(so), 8192);
-    zxp_drain(ep[0], ZXP_BYTES(se), 8192);
+    close(xp[1]);
+    int exec_errno;
+    ssize_t failed;
+    do {
+        failed = read(xp[0], &exec_errno, sizeof exec_errno);
+    } while (failed < 0 && errno == EINTR);
+    close(xp[0]);
+    zxp_drain(op[0], ep[0], out, err);
     close(op[0]);
     close(ep[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
-    if (WIFEXITED(status)) return WEXITSTATUS(status);
-    return -1;
+    pid_t done;
+    do {
+        done = waitpid(pid, &status, 0);
+    } while (done < 0 && errno == EINTR);
+    if (failed > 0 || done < 0 || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
 }
 
 void zxp_cmd_free(int64_t h) {

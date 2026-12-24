@@ -189,7 +189,8 @@ pub fn thousands_sep(n: i64, sep: char) -> String {
         count += 1;
         m = m / 10;
     }
-    let mut out = String::from("");
+    // Sign, up to 20 digits and 6 separators.
+    let mut out = String::with_capacity(32);
     if n < 0 {
         out.push('-');
     }
@@ -468,8 +469,9 @@ pub fn pad_right(s: str, width: usize, fill: char = ' ') -> String {
 
 // pad_left pads s on the left with `fill` to `width` columns.
 pub fn pad_left(s: str, width: usize, fill: char = ' ') -> String {
-    let mut out = String::from("");
-    let mut pad: i64 = (width as i64) - (s.len() as i64);
+    let n = s.len();
+    let mut out = String::with_capacity(if width > n { width } else { n });
+    let mut pad: i64 = (width as i64) - (n as i64);
     while pad > 0 {
         out.push(fill);
         pad -= 1;
