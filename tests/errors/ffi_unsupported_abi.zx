@@ -1,0 +1,8 @@
+extern "Rust" fn rust_abi() -> i32; // error: E0202 unsupported foreign ABI
+extern "C" fn generic_abi<T>(x: T) -> T; // error: E0202 cannot be generic
+extern "C" fn no_fixed_variadic(...); // error: E0202 at least one fixed parameter
+extern "" fn empty_abi_generic<T>(x: T) -> T { x } // error: E0202 unsupported foreign ABI
+
+fn main() -> i32 {
+    0
+}

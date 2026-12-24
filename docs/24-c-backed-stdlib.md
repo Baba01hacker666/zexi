@@ -211,8 +211,11 @@ fn main() -> i32 {
 `csv::parse_line` returns a `Vec<String>` of unescaped fields (doubled quotes
 collapse; a trailing comma yields a last empty field, as in Go), and
 `csv::write(&fields)` quotes fields containing a comma, quote, newline or
-surrounding space. Both work one record at a time, so a CSV file can be read
-through `bufio::Reader` line by line.
+surrounding space. `csv::parse_line_strict` returns `Result<Vec<String>, String>`
+and rejects malformed quoting (unterminated quoted fields, quotes in unquoted
+fields, and trailing text after a closing quote); `parse_line` reads those cases
+leniently. All work one record at a time, so a CSV file can be read through
+`bufio::Reader` line by line.
 
 ```zx
 use csv;

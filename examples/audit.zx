@@ -32,9 +32,9 @@ use path;
 use fmt;
 use codec;
 use flag;
+use json;
 use log;
-use strconv;
-use text;
+use sort as sorting;
 use thread;
 
 // FileRec is `#[copy]`: scalars only, so the report can sort and re-read the
@@ -233,37 +233,6 @@ fn classify_worker(inbox: i64, outbox: i64, seen: i64) {
     }
 }
 
-// json_str quotes and escapes a string for a JSON document: backslash, quote
-// and the control characters JSON requires.
-fn json_str(s: str) -> String {
-    let mut out = String::from("\"");
-    let bytes = s.as_bytes();
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 34 {
-            out.push_str("\\\"", "");
-        } else if b == 92 {
-            out.push_str("\\\\", "");
-        } else if b == 10 {
-            out.push_str("\\n", "");
-        } else if b == 9 {
-            out.push_str("\\t", "");
-        } else if b < 32 {
-            // A reference needs a place, so the single byte gets a name.
-            let one = [b, 0];
-            out.push_str("\\u00", codec::hex_encode_bytes_upper(one[0..1]));
-
-        } else {
-            let one = [b, 0];
-            out.push_bytes(one[0..1]);
-        }
-        i += 1;
-    }
-    out.push_str("\"", "");
-    return out;
-}
-
 // --- main ------------------------------------------------------------------
 
 fn main() -> i32 {
@@ -308,6 +277,7 @@ fn main() -> i32 {
 
     // One pass to split files from directories and total the bytes.
     let mut files: Vec<String> = Vec::new();
+    let mut sizes: Vec<i64> = Vec::new();
     let mut dir_count: i64 = 0;
     let mut total_bytes: i64 = 0;
     let mut max_depth: i32 = 0;
@@ -318,6 +288,7 @@ fn main() -> i32 {
             dir_count += 1;
         } else {
             files.push(n.path.clone());
+            sizes.push(n.size);
             total_bytes += n.size;
         }
         let d = depth_of(n.path.as_str());
@@ -335,14 +306,16 @@ fn main() -> i32 {
     let mut i = 0;
     while i < files.len() {
         let e = ext_of(files[i].as_str());
-        if by_ext.contains_str(e.as_str()) {
-            let mut st = by_ext.remove(e).unwrap();
-            st.files += 1;
-            st.bytes += fs::metadata(files[i]).unwrap().size as i64;
-            by_ext.insert(st.name.clone(), st);
-        } else {
-            let size = fs::metadata(files[i]).unwrap().size as i64;
-            by_ext.insert(e.clone(), ExtStat { name: e, files: 1, bytes: size });
+        let old = by_ext.remove(e.clone());
+        match old {
+            Some(mut st) => {
+                st.files += 1;
+                st.bytes += sizes[i];
+                by_ext.insert(st.name.clone(), st);
+            }
+            None => {
+                by_ext.insert(e.clone(), ExtStat { name: e, files: 1, bytes: sizes[i] });
+            }
         }
         i += 1;
     }
@@ -373,8 +346,7 @@ fn main() -> i32 {
     let mut sent: i64 = 0;
     let mut i = 0;
     while i < files.len() {
-        let size = fs::metadata(files[i]).unwrap().size as i64;
-        if !inbox.send(size) { break; }
+        if !inbox.send(sizes[i]) { break; }
         sent += 1;
         // Drain whatever the workers have produced so far, so outbox cannot
         // grow without bound behind a producer that never reads it.
@@ -426,63 +398,45 @@ fn main() -> i32 {
     let mut recs: Vec<FileRec> = Vec::new();
     let mut i = 0;
     while i < files.len() {
-        recs.push(FileRec { size: fs::metadata(files[i]).unwrap().size as i64, depth: depth_of(files[i].as_str()) });
+        recs.push(FileRec { size: sizes[i], depth: depth_of(files[i].as_str()) });
         i += 1;
     }
     let biggest = top_by(&recs, |r| r.size, |a, b| a < b);
     let deepest = top_by(&recs, |r| r.depth as i64, |a, b| a < b);
 
     if want_json {
-        // JSON numbers cannot carry thousands separators, so the report uses
-        // `strconv::format_i64` (fmt::thousands is for the human view) and
-        // escapes the one interpolated string.
-        let mut out = String::from("{\"root\":");
-        out.push_str(json_str(root.as_str()).as_str(), "");
-        out.push_str(",\"files\":", strconv::format_i64(files.len() as i64).as_str());
-        out.push_str(",\"dirs\":", strconv::format_i64(dir_count).as_str());
-        out.push_str(",\"bytes\":", strconv::format_i64(total_bytes).as_str());
-        out.push_str(",\"max_depth\":", strconv::format_i64(max_depth as i64).as_str());
-        out.push_str(",\"crc32\":", strconv::format_i64(tree_crc as i64).as_str());
-        out.push_str(",\"unreadable\":", strconv::format_i64(unreadable).as_str());
-        out.push_str(",\"by_ext\":[", "");
+        // Build typed JSON values instead of concatenating fragments: the JSON
+        // module owns escaping, number formatting, and punctuation.
+        let mut report = json::object();
+        report.set_str("root", root.as_str());
+        report.set_int("files", files.len() as i64);
+        report.set_int("dirs", dir_count);
+        report.set_int("bytes", total_bytes);
+        report.set_int("max_depth", max_depth as i64);
+        report.set_int("crc32", tree_crc as i64);
+        report.set_int("unreadable", unreadable);
+
+        let mut ext_rows = json::array();
         let mut keys: Vec<String> = by_ext.keys_vec();
-        // Alphabetical extension order: keys_vec() yields table order, which is
-        // hash order and can differ run to run, so the JSON report would too.
-        // This sorts an index vector rather than the keys themselves (Vec has no
-        // swap) and is hand-written because `use sort;` cannot be combined with
-        // `use flag;` — see the note on the size ranking below.
-        let mut order: Vec<usize> = Vec::new();
+        // keys_vec follows hash-table order. Sort by value before serializing so
+        // reports remain deterministic across runs and target platforms.
+        sorting::str(&mut keys);
         let mut k: usize = 0;
         while k < keys.len() {
-            order.push(k);
-            k += 1;
-        }
-        let mut ka: usize = 1;
-        while ka < order.len() {
-            let mut kb = ka;
-            while kb > 0 {
-                let lo = keys[order[kb - 1]].as_str();
-                let hi = keys[order[kb]].as_str();
-                if text::compare(lo, hi) <= 0 { break; }
-                let tmp = order[kb - 1];
-                order[kb - 1] = order[kb];
-                order[kb] = tmp;
-                kb -= 1;
+            match by_ext.get_str(keys[k].as_str()) {
+                Some(st) => {
+                    let mut row = json::object();
+                    row.set_str("ext", st.name.as_str());
+                    row.set_int("files", st.files);
+                    row.set_int("bytes", st.bytes);
+                    ext_rows.push(row);
+                }
+                None => { /* the map is not mutated during report construction */ }
             }
-            ka += 1;
-        }
-        k = 0;
-        while k < order.len() {
-            let st = by_ext.get_str(keys[order[k]].as_str()).unwrap();
-            if k > 0 { out.push_str(",", ""); }
-            out.push_str("{\"ext\":", json_str(st.name.as_str()).as_str());
-            out.push_str(",\"files\":", strconv::format_i64(st.files).as_str());
-            out.push_str(",\"bytes\":", strconv::format_i64(st.bytes).as_str());
-            out.push_str("}", "");
             k += 1;
         }
-        out.push_str("]}", "");
-        println(out);
+        report.set("by_ext", ext_rows);
+        println(json::stringify(&report));
         return 0;
     }
 
@@ -511,43 +465,38 @@ fn main() -> i32 {
     // `values_vec` needs a cloneable payload, so walk the keys instead and hold
     // a reference to each record: the map keeps ownership throughout.
     let mut names: Vec<String> = by_ext.keys_vec();
-    // Biggest first: sort the byte totals, then pull the matching record out.
+    // Rank extensions by byte total. Keep the owning map untouched; the i64
+    // sort key can be rearranged freely and names are looked up by reference.
     let mut order: Vec<i64> = Vec::new();
     let mut k: usize = 0;
     while k < names.len() {
-        order.push(by_ext.get_str(names[k].as_str()).unwrap().bytes);
+        match by_ext.get_str(names[k].as_str()) {
+            Some(st) => order.push(st.bytes),
+            None => { /* keys came from this map; keep the report resilient */ }
+        }
         k += 1;
     }
-    // Biggest first, with a hand-written insertion sort: `sort::reverse_i64`
-        // would need `use sort;`, and `sort::str` collides with `flag::str` in
-        // the flat namespace. This is the ordinary workaround today, and it
-        // keeps the example honest about what a program actually has to write.
-        let mut a: usize = 1;
-        while a < order.len() {
-            let v = order[a];
-            let mut b: usize = a;
-            while b > 0 && order[b - 1] < v {
-                order[b] = order[b - 1];
-                b -= 1;
-            }
-            order[b] = v;
-            a += 1;
-        }
+    sorting::i64(&mut order);
+    sorting::reverse_i64(&mut order);
     let mut shown: i64 = 0;
     let mut k = 0;
     while k < order.len() && shown < top_n {
         let want = order[k];
         let mut j: usize = 0;
         while j < names.len() {
-            let st = by_ext.get_str(names[j].as_str()).unwrap();
-            if st.bytes == want {
-                let share = if total_bytes > 0 { (st.bytes as f64) / (total_bytes as f64) } else { 0.0 };
-                println("  " + fmt::pad_right(names[j].as_str(), 10) +
-                    fmt::align_right(fmt::thousands(st.files), 8) +
-                    fmt::align_right(fmt::byte_size(st.bytes), 12) +
-                    fmt::align_right(fmt::percent(share, 1), 10));
-                names.remove(j);
-                break;
+            match by_ext.get_str(names[j].as_str()) {
+                Some(st) => {
+                    if st.bytes == want {
+                        let share = if total_bytes > 0 { (st.bytes as f64) / (total_bytes as f64) } else { 0.0 };
+                        println("  " + fmt::pad_right(names[j].as_str(), 10) +
+                            fmt::align_right(fmt::thousands(st.files), 8) +
+                            fmt::align_right(fmt::byte_size(st.bytes), 12) +
+                            fmt::align_right(fmt::percent(share, 1), 10));
+                        names.remove(j);
+                        break;
+                    }
+                }
+                None => { /* do not trust an optional lookup in library code */ }
             }
             j += 1;
         }
@@ -560,7 +509,7 @@ fn main() -> i32 {
     let mut findings: Table<Finding> = Table::<Finding>::new();
     let mut i = 0;
     while i < files.len() {
-        let size = fs::metadata(files[i]).unwrap().size as i64;
+        let size = sizes[i];
         let d = depth_of(files[i].as_str());
         if size > 2_000_000 {
             findings.push_take(Finding::Oversized { idx: i as i32, size: size });

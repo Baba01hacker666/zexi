@@ -4,7 +4,9 @@
 //
 // `sys` depends on nothing else in the standard library; `io`, `fs`, and `net`
 // build on it. A small POSIX C shim (`zxs_*`) is linked only when this module is
-// used. Path-returning helpers use a 4096-byte buffer.
+// used. Path-returning helpers use a 4096-byte buffer. `MAX_BYTES` is the shared
+// whole-input memory ceiling; streaming file-descriptor operations are not
+// limited by it.
 
 // errno values for the errors the standard library maps to `IoError`. They are
 // the Linux and macOS values, which agree for these five.
@@ -13,6 +15,10 @@ pub const EIO: i32 = 5;
 pub const ENOENT: i32 = 2;
 pub const EACCES: i32 = 13;
 pub const EISDIR: i32 = 21;
+
+// Shared ceiling for APIs that collect a complete file or input stream in
+// memory. Streaming reads have no aggregate-size limit.
+pub const MAX_BYTES: usize = 33554432;
 
 // IoError is the classified failure every fallible I/O operation returns.
 // `Other` carries the platform errno for anything not named here.
