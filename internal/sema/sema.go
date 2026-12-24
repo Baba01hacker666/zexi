@@ -235,6 +235,7 @@ func Check(file *ast.File) (*Info, []diag.Diagnostic) {
 	c.collect()
 	c.checkBodies()
 	c.checkOwnership()
+	c.checkBorrows()
 	c.info.Main = c.info.Fns["main"]
 	switch {
 	case c.info.Main == nil:

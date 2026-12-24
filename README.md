@@ -161,8 +161,11 @@ This repository contains the **initial design and specification** of Zexi: the v
 > `shared_*` values move/borrow owned values through such a handle, with manual
 > lifetime discipline), match ergonomics (`ref` bindings,
 > so a payload cannot be read out of a borrowed enum), user-defined `Drop`,
-> borrow-lifetime analysis (bound `&`/`*` aliases are not yet tracked), nested
-> patterns, and tuple values. See `docs/05-roadmap.md`.
+> full borrow-lifetime analysis (references to locals are checked inside a
+> function — returned, stored, and held across a write — but a borrow stored in a
+> container, handed to a function that keeps it, or derived from a parameter is
+> not tracked; see `docs/03-memory-model.md` §3.3), nested patterns, and tuple
+> values. See `docs/05-roadmap.md`.
 >
 > Recursive types work when the recursion goes through indirection (`Vec<T>`,
 > `HashMap<K, V>`), so trees, comment threads, and JSON documents are ordinary
@@ -375,6 +378,7 @@ for why, its real costs, and the plan to replace it with a native backend.
 - [`docs/23-async.md`](docs/23-async.md) — stackful tasks, `await`, and the readiness scheduler.
 - [`docs/24-c-backed-stdlib.md`](docs/24-c-backed-stdlib.md) — Go-style `bufio`, `process`, `path` and `time`, implemented in C.
 - [`docs/26-writing-zexi.md`](docs/26-writing-zexi.md) — a guided path for writing Zexi programs: from one file to multi-file projects with tests.
+- [`docs/27-surpassing-c.md`](docs/27-surpassing-c.md) — where the language still pays a tax to C (C-string `str`, copies out of collections, bounds checks, one probe too many) and what would put it ahead instead of level.
 - [`examples/`](examples/) — ready-to-run Zexi programs plus focused feature examples.
 - [`tests/tour.zx`](tests/tour.zx) — the end-to-end program the test suite compiles and runs.
 - [`tests/syntax.zx`](tests/syntax.zx) — a runnable syntax tour; [`tests/pi.zx`](tests/pi.zx) — 30 digits of π.

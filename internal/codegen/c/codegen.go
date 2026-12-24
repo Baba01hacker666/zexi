@@ -5520,55 +5520,8 @@ func (g *gen) escaping(e ast.Expr, want *types.Type) string {
 
 // mayBorrow reports whether a value of type t can hold a borrow: a reference,
 // pointer, slice, `str` or `fn`, directly or inside it.
-func mayBorrow(t *types.Type, seen map[any]bool) bool {
-	if t == nil {
-		return true
-	}
-	var parts []*types.Type
-	switch t.Kind {
-	case types.Unit, types.Never, types.Bool, types.Char, types.StringKind,
-		types.I8, types.I16, types.I32, types.I64, types.Isize,
-		types.U8, types.U16, types.U32, types.U64, types.Usize, types.F32, types.F64:
-		return false
-	case types.Array, types.VecKind:
-		parts = []*types.Type{t.Elem}
-	case types.MapKind:
-		parts = []*types.Type{t.Key, t.Val}
-	case types.Tuple:
-		parts = t.Elems
-	case types.StructKind:
-		if t.St == nil {
-			return true
-		}
-		if seen[t.St] {
-			return false
-		}
-		seen[t.St] = true
-		for _, f := range t.St.Fields {
-			parts = append(parts, f.Ty)
-		}
-	case types.EnumKind:
-		if t.En == nil {
-			return true
-		}
-		if seen[t.En] {
-			return false
-		}
-		seen[t.En] = true
-		for _, v := range t.En.Variants {
-			for _, f := range v.Fields {
-				parts = append(parts, f.Ty)
-			}
-		}
-	default:
-		return true
-	}
-	for _, p := range parts {
-		if mayBorrow(p, seen) {
-			return true
-		}
-	}
-	return false
+func mayBorrow(t *types.Type, _ map[any]bool) bool {
+	return t.HoldsBorrow()
 }
 
 // assignValue emits an assignment; for resource-owning targets the old value is

@@ -442,6 +442,80 @@ func (t *Type) IsCopy() bool {
 	}
 }
 
+// HoldsBorrow reports whether a value of this type can carry a reference into
+// another value: a reference, a raw pointer, a `str` (a pointer and a length), a
+// slice, a `fn` value (which points at captured state), or an aggregate with
+// such a field. It is the question the borrow checker asks before it records a
+// loan, and the one codegen asks before it frees a temporary a value may still
+// depend on.
+func (t *Type) HoldsBorrow() bool {
+	return t.holdsBorrow(map[any]bool{}, true)
+}
+
+// HoldsReference is HoldsBorrow for the borrow checker: the same question, but
+// with `fn` counted as owning. A function value owns its captured state (the
+// captures move into the environment, or the record is reference counted), so it
+// never points into a local's storage. Codegen asks HoldsBorrow instead, where a
+// `fn` may still have been built from a temporary's borrow.
+func (t *Type) HoldsReference() bool {
+	return t.holdsBorrow(map[any]bool{}, false)
+}
+
+func (t *Type) holdsBorrow(seen map[any]bool, fn bool) bool {
+	if t == nil {
+		return true // unknown: assume the safe answer
+	}
+	var parts []*Type
+	switch t.Kind {
+	case Invalid, Unit, Never, Bool, Char, StringKind,
+		I8, I16, I32, I64, Isize,
+		U8, U16, U32, U64, Usize, F32, F64:
+		return false
+	case Str, Ref, Ptr, Slice:
+		return true
+	case Fn:
+		return fn
+	case Array, VecKind:
+		parts = []*Type{t.Elem}
+	case MapKind:
+		parts = []*Type{t.Key, t.Val}
+	case Tuple:
+		parts = t.Elems
+	case StructKind:
+		if t.St == nil {
+			return true
+		}
+		if seen[t.St] {
+			return false
+		}
+		seen[t.St] = true
+		for _, f := range t.St.Fields {
+			parts = append(parts, f.Ty)
+		}
+	case EnumKind:
+		if t.En == nil {
+			return true
+		}
+		if seen[t.En] {
+			return false
+		}
+		seen[t.En] = true
+		for _, v := range t.En.Variants {
+			for _, f := range v.Fields {
+				parts = append(parts, f.Ty)
+			}
+		}
+	default:
+		return true
+	}
+	for _, p := range parts {
+		if p.holdsBorrow(seen, fn) {
+			return true
+		}
+	}
+	return false
+}
+
 // NeedsDrop reports whether values of this type own a heap resource that must
 // be released by a destructor. It is true for `String`, for any aggregate that
 // transitively contains one, and for `fn` values: a function value owns one

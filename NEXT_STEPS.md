@@ -67,6 +67,23 @@ forward most. Ordered by value per unit of risk, not by ambition.
   literals, nested braces, and nested interpolations (`f"{"inner"}"`) no longer
   end the outer literal early — the scanner tracks hole depth and the quoting
   inside it.
+- **Borrows to locals are checked.** `internal/sema/borrow.go` collects a loan
+  (owner + holder) for every reference made in a function body and judges them
+  afterwards: returning a reference to a local is `E0515`, storing one in a
+  place that outlives its lender is `E0597`, and writing to a local while a
+  reference derived from it is still read is `E0499`. A loan ends at its
+  holder's last use, so `let t = s.as_str(); use(t); s.push(..)` stays
+  accepted. The gaps it does not cover are listed in `docs/03` §3.3, and the
+  reason they need lifetimes rather than a bigger pass is `docs/27` §27.2.
+- **A `return` inside a closure leaves the closure.** `return` and `?` inside a
+  lambda body used to be checked against the *enclosing function's* return
+  type, so `apply(|s| { return s + 1; })` in `main` was rejected with "this
+  function returns `()`". They now target the closure, the locals a closure
+  owns are dropped on that path, and both are pinned by tests.
+- **A temporary is freed in every position.** Match-arm values, `break` values
+  and the operand of `?` (`let v = f(mk().as_str())?`) bound a temporary inside
+  a statement expression that nothing could free; they are now hoisted into the
+  arm, the loop body or the match block and released with it.
 
 - **Self-extension works.** A library adds native code with `c """..."""`,
   `#[link("name")]`, `#[link_dir("path")]`, `#[include("header.h")]`,
@@ -353,15 +370,26 @@ Both leaks previously reported here are closed:
   /tmp/l.zx: clean (no leaks, no sanitizer errors)
   ```
 
-Both fixes are pinned by ASan tests in `internal/driver/leak_test.go`; the
+A third family is closed too: a temporary used in a **value position** that
+stores the result somewhere else — a `match` arm's value, a `break` value, or
+the operand of `?` — used to be bound inside `({ ... })` with no destructor in
+scope. Those temporaries are now hoisted into the arm block, the loop body or
+the match block and dropped with it (`scopedValue` in
+`internal/codegen/c/codegen.go`), which also fixed the `?` case's "variable
+used outside its block" C error.
+
+All of it is pinned by ASan tests in `internal/driver/leak_test.go`; the
 closure cases cover a moved owning capture, a copied `fn` value, an inline
 returned closure, and a C-body parameter. `TestLeakCorpus` runs the same
 sanitizer build over the clean-control programs, so a new leak cannot grow
 unnoticed.
 
-Still open, lower value:
+Still open, in order of value:
 
-1. Tune `Vec`/`HashMap` (shrink on `clear`, free the table on scope exit) — they
+1. A temporary whose borrow *escapes* into a container or an outer variable is
+   still leaked rather than rejected (the codegen cannot decide, and guessing
+   would dangle). `docs/27` item 3 is the real fix.
+2. Tune `Vec`/`HashMap` (shrink on `clear`, free the table on scope exit) — they
    are not the current leak.
 
 A `fn` value handed to C that keeps it (`thread::spawn`, `Pool::submit`) crosses
@@ -427,7 +455,9 @@ still open.
 | No `ref`-style pattern | **fixed** — `ref s` binds a shared reference and `ref mut s` an exclusive one, borrowing the payload in place; `ref mut` needs a `&mut` (or raw pointer, or the match's own ownership) along the path, `E0596` otherwise. A borrowed match now binds a pointer to the referent instead of copying the enum, and `ref` works in `if let` / `while let` too. `let ref` and `for ref` are still rejected (`E0900`) |
 | Variadic string building | **fixed** — `push_str` takes one or more arguments (`s.push_str("a", "b", "c")`); each is appended in order and a `String` argument is borrowed, not moved |
 | `io::read_line` does one `read` syscall per byte | **fixed** — `use bufio;` provides a Go-style `Reader` with an 8 KiB C window; `read_line` refills only when the window runs dry (docs/24-c-backed-stdlib.md) |
-| `str` is C-ABI-shaped at the boundary | **open, deliberate** — NUL-terminated with no independent length. Slices cover buffers and `str::as_bytes()` covers borrowing; length-prefixing `str` is an ABI change with no forcing need yet |
+| `str` is C-ABI-shaped at the boundary | **open, and now the top item** — NUL-terminated with no independent length, so every call that takes a `str` calls `strlen`. That tax is measured at 1.27–1.30× the C twin in `strings`, `text` and `path_url`; `docs/27` §27.1 makes the case for `(ptr, len)` and names it the first piece of work |
+| A reference could outlive what it points at | **fixed for locals** — `internal/sema/borrow.go` rejects returning a reference to a local (`E0515`), storing one where it outlives its lender (`E0597`), and writing to a local while a reference into it is still read (`E0499`). A borrow stored in a container, kept by a callee, or derived from a parameter is still untracked: that needs lifetimes (`docs/27` §27.2) |
+| `return` inside a closure was checked against the enclosing function | **fixed** — `return` and `?` now target the innermost closure, and the locals a closure owns are dropped on that path |
 | Pointer identity comparison | **not a gap by choice** — a comparison through a borrow compares values, never addresses; two `*T` cannot be compared at all. Use integer addresses if that is what you mean |
 
 ## 7. Multi-threading, next layer — Send boundary done, rest open
@@ -458,6 +488,25 @@ still open.
   Shared-borrow iteration over `&Vec` and `&[T; N]` is now a compiler-known
   form; widening it to mutable iteration or a user type needs a trait, or an
   equivalent hand-rolled protocol the compiler knows about.
+
+## 9. Beating C, not just catching up
+
+The standard library is now within 1.0–1.5× of the C twin on 10 of 13
+benchmarks (`bench/results.md`), and ahead on four. Closing the rest is a
+sequence of known taxes, not research: `str` as `(ptr, len)` instead of
+`strlen`, borrowed accessors as the default instead of clones, one hash probe
+per operation instead of two, and a bounds-check proof that understands
+slices. `docs/27-surpassing-c.md` prices each of them and gives the order.
+
+Beyond parity, four things a safe language can do that C cannot, all of which
+need the work above first:
+
+| Lever | Why C cannot match it | What it needs |
+| --- | --- | --- |
+| `restrict`/`noalias` on `&mut` parameters | C source cannot prove that two `char *` do not alias; the language can, and GCC optimises accordingly | lifetimes across calls |
+| Niche layouts (`Option<&T>` = one pointer, `Option<Vec<T>>` = null `ptr`) | hand-written C pays the tag by convention, not by proof | the borrow checker plus layout work |
+| Whole-program devirtualisation of `fn` values | a C library receives a function pointer it cannot inline into | MIR inlining, which the single translation unit already makes possible |
+| PGO as a build flag (`--pgo`) that instruments and rebuilds | C needs build-system surgery that almost nobody does | driver work, mostly wiring |
 
 ## How to verify a change here
 

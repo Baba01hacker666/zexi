@@ -198,9 +198,15 @@ consistent "did you mean" hint.
   points from the borrow to its last use.
 - **Drop elaboration:** insert `Drop` at scope exit and after conditional moves;
   flag use-after-move and double-drop.
-- M0 ships a conservative **lexical** version (borrow lasts to end of block) to
-  get programs running; M1 switches the same dataflow to NLL. The interface is
-  identical, so the backend never changes.
+- What ships today is `internal/sema/own.go` (a flow-sensitive move checker over
+  the AST, joined at control-flow merges) and `internal/sema/borrow.go` (loans
+  collected in source order, then judged: an owner per loan, a holder binding per
+  loan, and a last-use rule so a holder read before the write is not a conflict).
+  Neither needs MIR, which is why they run on the AST.
+- M1 replaces the loan judgement with regions on a CFG, which is what is needed
+  for borrows that cross a function boundary (a returned reference tied to a
+  parameter) or live inside a container. The diagnostics (`E0499`, `E0515`,
+  `E0597`) and the interface to the backend stay the same.
 
 ## 4.7 Binary size strategy (first-class, not an afterthought)
 
