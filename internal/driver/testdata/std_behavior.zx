@@ -1,0 +1,543 @@
+// Observable behaviour of standard-library functions whose implementations are
+// performance-sensitive. TestStdBehavior compares the output with
+// std_behavior.golden, so a faster implementation must produce identical
+// results.
+use bufio;
+use codec;
+use csv;
+use fmt;
+use fs;
+use html;
+use json;
+use math;
+use path;
+use process;
+use strconv;
+use strings;
+use text;
+use url;
+
+fn show(s: String) {
+    println(s.len(), "<" + s.as_str() + ">");
+}
+
+fn show_all(v: &Vec<String>) {
+    print(v.len(), ":");
+    for i in 0..v.len() {
+        print("[" + v[i].as_str() + "]");
+    }
+    println("");
+}
+
+fn test_math() {
+    println(math::popcount(0), math::popcount(255), math::popcount((0 as u64) - 1), math::popcount(0x8000000000000001));
+    println(math::trailing_zeros(0), math::trailing_zeros(1), math::trailing_zeros(8), math::trailing_zeros((1 as u64) << 63));
+    println(math::leading_zeros(0), math::leading_zeros(1), math::leading_zeros(1024), math::leading_zeros((1 as u64) << 63));
+    println(math::log2_floor(0), math::log2_floor(1), math::log2_floor(1023), math::log2_floor(1024), math::is_pow2(64), math::is_pow2(65));
+    println(math::isqrt(-4), math::isqrt(0), math::isqrt(1), math::isqrt(15), math::isqrt(16), math::isqrt(17), math::isqrt(9223372036854775807));
+    println(math::isqrt(9223372030926249000), math::isqrt(9223372030926249001), math::isqrt(999999999999999999), math::isqrt(1000000000000000000), math::leading_zeros(18446744073709551615));
+    println(math::gcd(-12, 18), math::gcd(0, 0), math::gcd(0, -5), math::lcm(4, 6), math::absi(-9223372036854775808));
+    println(math::pow_mod(2, 10, 1000), math::pow_mod(-2, 3, 5), math::pow_mod(7, 0, 13), math::pow_mod(7, 5, 1), math::pow_mod(7, -1, 13), math::powi(3, 4), math::powi(3, -1));
+    println(math::sqrt(16.0), math::sqrt(2.0), math::sqrt(-4.0), math::sqrt(0.0), math::sqrt(1.0e-300), math::sqrt(1.0e300));
+    let inf = math::MAX_F64 * 10.0;
+    println(math::sqrt(inf), math::is_nan(math::sqrt(inf - inf)), math::hypot(3.0, 4.0), math::hypot(inf, inf - inf));
+    println(math::floor_f(2.5), math::floor_f(-2.5), math::ceil_f(2.5), math::ceil_f(-2.5), math::round_f(2.5), math::round_f(-2.5), math::trunc_f(-2.7));
+    println(math::floor_f(1.0e300), math::ceil_f(-1.0e300), math::round_f(0.49999), math::fract(3.25));
+    println(math::sin(1.0), math::cos(1.0), math::tan(1.0), math::sin(100.0), math::cos(-7.5));
+    println(math::abs(math::sin(math::PI)) < 1.0e-9, math::abs(math::cos(math::PI) + 1.0) < 1.0e-9);
+    println(math::exp(0.0), math::exp(1.0), math::exp(-2.5), math::exp(1000.0), math::exp(-1000.0));
+    println(math::ln(1.0), math::ln(math::E), math::ln(-5.0), math::ln(0.0), math::log2(8.0), math::log10(1000.0), math::log_base(81.0, 3.0), math::log_base(-1.0, 3.0));
+    println(math::powf(2.0, 10.0), math::powf(2.0, 0.5), math::powf(-8.0, 2.0), math::powf(-8.0, 0.5), math::powf(0.0, -1.0), math::powf(0.0, 0.0), math::exp2(10.0));
+    println(math::atan(1.0), math::atan2(1.0, 0.0), math::atan2(-1.0, -1.0), math::atan2(0.0, 0.0), math::atan2(1.0, -1.0), math::asin(0.5), math::acos(0.5), math::asin(2.0));
+    println(math::sinh(1.0), math::cosh(1.0), math::tanh(0.5), math::tanh(100.0));
+    println(math::cbrt(27.0), math::cbrt(-8.0), math::root(16.0, 4), math::root(-27.0, 3), math::root(-4.0, 2), math::root(5.0, 0));
+    println(math::distance(0.0, 0.0, 3.0, 4.0), math::smoothstep(0.0, 1.0, 0.25), math::lerp(2.0, 4.0, 0.5));
+}
+
+fn test_strings() {
+    show(strings::to_upper("Hello, wörld! 123"));
+    show(strings::to_lower("Hello, WÖRLD! 123"));
+    show(strings::to_upper(""));
+    show(strings::trim("  \t\n\u{b}\u{c} padded  \r\n "));
+    show(strings::trim("   "));
+    show(strings::trim("x"));
+    show(strings::replace("aaaa", "aa", "b"));
+    show(strings::replace("hello world", "o", "0"));
+    show(strings::replace("abc", "", "x"));
+    show(strings::replace("abc", "z", "x"));
+    show(strings::replace("", "a", "b"));
+    show(strings::replace("ab", "ab", ""));
+    let p = strings::split("a,b,,c,", ",");
+    show_all(&p);
+    let e = strings::split("", ",");
+    show_all(&e);
+    let n = strings::split("abc", "");
+    println(n.len());
+    let m = strings::split("a::b::::c", "::");
+    show_all(&m);
+    let joined = strings::join(&m, "+");
+    show(joined);
+    println(strings::contains("abc", "b"), strings::contains("abc", ""), strings::contains("", "a"));
+    println(strings::has_prefix("abc", "ab"), strings::has_prefix("abc", "abcd"), strings::has_suffix("abc", "bc"), strings::has_suffix("a", "ba"));
+    println(strings::index("abcabc", "c"), strings::index("abc", "d"), strings::index("abc", ""));
+    // join keeps NUL bytes inside parts.
+    let mut nul = String::from("a");
+    nul.push_byte(0);
+    nul.push_str("b");
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(nul);
+    parts.push(String::from("c"));
+    println(strings::join(&parts, ", ").len());
+}
+
+fn test_string_methods() {
+    let mut s = String::from("hello");
+    s.push_str(s.as_str());
+    println(s, s.len(), s.find("lo"), s.find("hello"), s.find(""), s.find("zz"), s.contains("oh"), s.contains("hellohellohello"));
+    println(s.starts_with("hel"), s.ends_with("llo"), s.byte_at(1), s.byte_at(100), s.substr(3, 4), s.substr(8, 100));
+    s.push_str(" ", "world", "!");
+    s.push('é');
+    s.push_byte(33);
+    s += -42;
+    s.push_int(-9223372036854775808);
+    s.push_uint(18);
+    s.push_float(2.5);
+    println(s, s.len());
+    let t = String::from("  -123abc ");
+    println(t.trim(), t.parse_i64());
+    let mut b = String::new();
+    for i in 0..300 {
+        b.push_byte((i % 26 + 97) as u8);
+    }
+    println(b.find("zab"), b.find("abcdefghijklmnopqrstuvwxyzabc"), b.contains("yzaz"), b.len());
+    // find searches past NUL bytes.
+    let mut z = String::from("ab");
+    z.push_byte(0);
+    z.push_str("cab");
+    println(z.find("cab"), z.find("ab"), z.find("b"), z.find("abc"), z.contains("ca"), z.len());
+    z.push_int(12);
+    z.push_uint(0);
+    z.push_int(0);
+    println(z.find("1200"), z.len());
+}
+
+fn test_text() {
+    println(text::count_occurrences("aaaa", "aa"), text::count_occurrences("abc", ""), text::count_occurrences("", "a"), text::count_occurrences("banana", "ana"));
+    show(text::replace_all("aaaa", "aa", "b"));
+    show(text::replace_all("abc", "", "x"));
+    show(text::replace_all("a-b-c", "-", "::"));
+    show(text::replace_all("", "a", "b"));
+    println(text::index_of("abc", ""), text::index_of("abc", "c"), text::index_of("abc", "abcd"), text::last_index_of("abcabc", "bc"), text::last_index_of("abc", ""), text::last_index_of("abc", "x"));
+    let p = text::split("a,,b", ",");
+    show_all(&p);
+    let q = text::split("", ",");
+    show_all(&q);
+    let r = text::split("abc", "");
+    show_all(&r);
+    let w = text::split("x<>y<>", "<>");
+    show_all(&w);
+    let l = text::lines("one\ntwo\n\nthree");
+    show_all(&l);
+    println(text::count_words("  a  bb\tc\n"), text::count_lines("a\nb"), text::count_lines("a\nb\n"), text::count_words(""));
+    println(text::count_lines(""), text::count_lines("\n"), text::count_lines("\n\n\nx\n"), text::count_lines("abcdefghij"));
+    show(text::to_upper("Mixed CASE ünïcode 42"));
+    show(text::to_lower("Mixed CASE ÜNÏCODE 42"));
+    show(text::strip("  both  "));
+    show(text::trim_start("\n\tlead "));
+    show(text::trim_end(" trail\n\t"));
+    println(text::starts_with("abc", "ab"), text::ends_with("abc", "bc"), text::starts_with("a", "ab"), text::contains("abc", "d"));
+    println(text::compare("a", "b"), text::compare("b", "a"), text::compare("abc", "ab"), text::compare("x", "x"));
+    println(text::is_blank(" \t "), text::is_digits_only("0123"), text::is_digits_only(""), text::is_digits_only("1a"));
+    show(text::slice_text("hello", 1, 3));
+    show(text::slice_text("hello", 4, 99));
+    show(text::slice_text("hello", 3, 1));
+    show(text::pad_start("7", 3, '0'));
+    show(text::pad_end("ab", 4, '.'));
+    show(text::repeat_text("ab", 3));
+    // find_bytes works on raw slices, which may hold NULs.
+    let mut raw = String::from("ab");
+    raw.push_byte(0);
+    raw.push_str("cab");
+    raw.push_byte(0);
+    raw.push_str("c");
+    let mut nul_c = String::new();
+    nul_c.push_byte(0);
+    nul_c.push_str("c");
+    println(text::find_bytes(raw.as_bytes(), nul_c.as_bytes(), 0), text::find_bytes(raw.as_bytes(), nul_c.as_bytes(), 3), text::find_bytes(raw.as_bytes(), "cab".as_bytes(), 0), text::find_bytes(raw.as_bytes(), "abc".as_bytes(), 0));
+    println(text::find_bytes("abc".as_bytes(), "".as_bytes(), 3), text::find_bytes("abc".as_bytes(), "".as_bytes(), 4), text::find_bytes("abc".as_bytes(), "c".as_bytes(), 3), text::find_bytes("abc".as_bytes(), "bc".as_bytes(), 2), text::find_bytes("abc".as_bytes(), "abcd".as_bytes(), 0));
+}
+
+fn show_result(r: Result<String, String>) {
+    match r {
+        Ok(v) => show(v),
+        Err(e) => println("error:", e),
+    }
+}
+
+fn test_codec() {
+    show(codec::hex_encode("Hi\n\tZ"));
+    show(codec::hex_encode_upper("Hi\n\tZ"));
+    show(codec::hex_decode("48 69\n0a"));
+    show(codec::hex_decode("4"));
+    show(codec::hex_decode("zz"));
+    show_result(codec::hex_decode_bytes("abc".as_bytes()));
+    show_result(codec::hex_decode_bytes("aBcG".as_bytes()));
+    show(codec::base64_encode(""));
+    show(codec::base64_encode("f"));
+    show(codec::base64_encode("fo"));
+    show(codec::base64_encode("foo"));
+    show(codec::base64_encode("foobar"));
+    show(codec::base64_encode_url("\u{3ff}\u{3fe}?>"));
+    show(codec::base64_decode("Zm9vYmFy"));
+    show(codec::base64_decode("Zm9v\nYmE="));
+    show(codec::base64_decode("Zg"));
+    show(codec::base64_decode("Zm8"));
+    show_result(codec::base64_decode_bytes("Zm9vY".as_bytes()));
+    show_result(codec::base64_decode_bytes("Zm!v".as_bytes()));
+    println(codec::crc32("123456789"), codec::crc32(""), codec::crc32_hex("The quick brown fox"));
+    println(codec::adler32("Wikipedia"), codec::adler32_hex(""), codec::fnv1a32("hello"), codec::fnv1a32_hex("hello"));
+    println(codec::fnv1a64("hello"), codec::fnv1a64_hex(""), codec::djb2("hello"), codec::djb2_hex("zexi"));
+    let mut all = String::new();
+    for i in 0..256 {
+        all.push_byte(i as u8);
+    }
+    let enc = codec::base64_encode_bytes(all.as_bytes());
+    let hx = codec::hex_encode_bytes(all.as_bytes());
+    println(enc.len(), hx.len(), codec::crc32_bytes(enc.as_bytes()), codec::crc32_bytes(hx.as_bytes()), codec::adler32_bytes(all.as_bytes()));
+    match codec::base64_decode_bytes(enc.as_bytes()) {
+        Ok(d) => println(d.len(), codec::crc32_bytes(d.as_bytes()) == codec::crc32_bytes(all.as_bytes())),
+        Err(e) => println(e),
+    }
+    match codec::hex_decode_bytes(hx.as_bytes()) {
+        Ok(d) => println(d.len(), codec::fnv1a64_bytes(d.as_bytes()) == codec::fnv1a64_bytes(all.as_bytes())),
+        Err(e) => println(e),
+    }
+}
+
+fn test_html() {
+    show(html::escape("<a href='x'>&\"</a> é"));
+    show(html::escape(""));
+    show(html::url_query("a b&c=d/é~-._"));
+    let mut v = html::vars();
+    v.set("name", "<b>");
+    v.set("raw", "<i>x</i>");
+    v.set_int("n", -5);
+    v.set_bool("ok", true);
+    show(html::template("{{name}}|{{ name }}|{{raw|raw}}|{{ raw | raw }}|{{raw|other}}", &v));
+    show(html::template("{{n}} {{ok}} {{missing}}. {{{{literal}} {{@@slot@@}} {{unterminated", &v));
+    show(html::template("x{y}z{", &v));
+    show(html::page("T<1>", "<p>body</p>"));
+    // A value ends at its first NUL, so it cannot truncate the page.
+    let mut m: HashMap<String, String> = HashMap::new();
+    let mut val = String::from("<b");
+    val.push_byte(0);
+    val.push_str("tail");
+    let _old = m.insert(String::from("x"), val);
+    show(html::template_map("A {{x}} B {{x|raw}} C", &m));
+}
+
+fn test_csv() {
+    let cases = ["a,b,c", "\"b,c\",d", "\"he said \"\"hi\"\"\",x", "a,,b,", ",a", "\"unterminated", "x\"y,z", "", "\"a\"b,c", ",,", "\"\"", " spaced , x "];
+    for i in 0..len(cases) {
+        let f = csv::parse_line(cases[i]);
+        show_all(&f);
+        show(csv::write(&f));
+    }
+    let mut w: Vec<String> = Vec::new();
+    w.push(String::from("has,comma"));
+    w.push(String::from("has\"quote"));
+    w.push(String::from("line\nbreak"));
+    w.push(String::from(" lead"));
+    w.push(String::from("trail "));
+    w.push(String::new());
+    w.push(String::from("plain"));
+    show(csv::write(&w));
+    let mut long = String::from("\"");
+    for i in 0..2000 {
+        long.push_str("ab,\"\"c");
+    }
+    long.push_str("\",tail,");
+    let lf = csv::parse_line(long.as_str());
+    let back = csv::write(&lf);
+    println(lf.len(), lf[0].len(), lf[1], lf[2].len(), back == long);
+}
+
+fn show_url(s: str) {
+    let u = url::parse(s);
+    println(u.scheme.len(), u.scheme + "|" + u.host.as_str() + "|", u.port, "|" + u.path.as_str() + "|" + u.query.as_str() + "|" + u.fragment.as_str());
+}
+
+fn test_url_path() {
+    show_url("http://example.com:8080/a/b?x=1&y=2#frag");
+    show_url("https://example.com");
+    show_url("example.com/path");
+    show_url("http://h:99999/p");
+    show_url("http://h:/p");
+    show_url("?a=1");
+    show_url("http://h?q#");
+    show_url("http://h#/not-a-path");
+    show_url("");
+    show(url::encode("a b&c=d/é~-._+"));
+    show(url::encode(""));
+    show(url::decode("a+b%20c%zz%4%41%"));
+    show(url::decode("%e2%82%ac"));
+    show(url::query_get("a=1&b=two+words&c=%26&d&e=", "b"));
+    show(url::query_get("a=1&b=two+words&c=%26&d&e=", "c"));
+    show(url::query_get("a=1&b=two+words&c=%26&d&e=", "d"));
+    show(url::query_get("a=1&b=two+words&c=%26&d&e=", "e"));
+    show(url::query_get("a=1&aa=2", "aa"));
+    show(url::query_get("", "a"));
+    let joins = ["a", "b", "a/", "b", "a", "/b", "", "b", "a", "", "/", "x"];
+    let mut i: usize = 0;
+    while i + 1 < len(joins) {
+        show(path::join(joins[i], joins[i + 1]));
+        i += 2;
+    }
+    let ps = ["", "/", "a/b", "a", "/a/b.txt", "a/b.tar.gz", "/a/.hidden", "a.b/c", "//x//y//", "a/./b/../c", "/..", "a/../../b", "./.", "/a/b/c/../../d"];
+    for k in 0..len(ps) {
+        show(path::base(ps[k]));
+        show(path::dir(ps[k]));
+        show(path::ext(ps[k]));
+        show(path::clean(ps[k]));
+    }
+}
+
+fn test_json() {
+    let doc = "{\"a\": [1, -2, 3.5, 1e3, 100.5, true, false, null, \"s\\u00e9\\ud83d\\ude00\\n\"], \"b\": {\"c\": \"d\", \"c\": \"e\"}, \"e\": {}, \"f\": [], \"big\": 9223372036854775807, \"huge\": 18446744073709551615}";
+    match json::parse(doc) {
+        Ok(v) => {
+            show(json::stringify(&v));
+            show(json::pretty(&v));
+            println(v.len(), v.has("a"), v.has("z"), v.index_of("b"), v.get("b").get_str("c"), v.get_int("big"), v.get_int("zz", 7), v.get_f64("huge"), v.get_bool("e", true));
+            let a = v.get("a");
+            println(a.len(), a.item(0).as_i64(), a.item(2).as_f64(), a.item(8).text().len(), a.item(99).is_null(), v.key_at(1), v.value_at(2).is_object());
+        }
+        Err(e) => println("error:", e),
+    }
+    let bad = ["", "[1,]", "{\"a\"}", "tru", "01", "1.", "-", "\"\\x\"", "[1] x", "\"abc", "{a:1}"];
+    for i in 0..len(bad) {
+        match json::parse(bad[i]) {
+            Ok(v) => show(json::stringify(&v)),
+            Err(e) => println("error:", e),
+        }
+    }
+    show(json::quote("q\"u\\o\u{1}te\t\r\n\u{8}\u{c}é/"));
+    let mut o = json::object();
+    o.set_str("s", "v");
+    o.set_int("i", 3);
+    o.set_f64("x", 0.1);
+    o.set_f64("y", -2.5e-7);
+    o.set_bool("b", true);
+    o.set_null("z");
+    o.set_int("i", 4);
+    let mut arr = json::array();
+    arr.push_int(1);
+    arr.push_str("two");
+    o.set("arr", arr);
+    let removed = o.remove("s");
+    show(removed.text());
+    show(json::stringify(&o));
+}
+
+fn test_fmt() {
+    show(fmt::hex_lower(255));
+    show(fmt::hex_upper(-255));
+    show(fmt::bin_str(10));
+    show(fmt::thousands(-1234567));
+    show(fmt::thousands(123));
+    show(fmt::radix(-9223372036854775808, 36));
+    show(fmt::hex_pad(255, 4));
+    show(fmt::fixed_point(-3.14159, 2));
+    show(fmt::percent_str(0.256, 1));
+    show(fmt::byte_size(1536));
+    show(fmt::duration_ms(3661000));
+    show(fmt::ordinal(112));
+    show(fmt::pad_left("42", 6));
+    show(fmt::pad_center("ab", 7, '*'));
+    show(fmt::align_right("abc", 2));
+}
+
+fn test_bufio() {
+    let file = "std_behavior_lines.txt";
+    let mut data = String::from("first\r\nsecond\n\nfourth without newline then a long one:\n");
+    for i in 0..9000 {
+        data.push('x');
+    }
+    data.push_str("\n\rmixed\r\n");
+    data.push_str("tail");
+    match fs::write_str(file, data.as_str()) {
+        Ok(n) => println("wrote", n),
+        Err(e) => println("write failed"),
+    }
+    match fs::open(file) {
+        Ok(f) => {
+            let r = bufio::Reader::from_fd(f.fd());
+            for i in 0..10 {
+                let line = r.read_line();
+                if line.len() > 100 {
+                    println("long", line.len(), r.buffered());
+                } else {
+                    show(line);
+                }
+            }
+            r.close();
+            match f.close() {
+                Ok(_) => {}
+                Err(e) => println("close failed"),
+            }
+        }
+        Err(e) => println("open failed"),
+    }
+    // Lines that end exactly at, or straddle, the 8 KiB window.
+    let mut edge = String::from("\r\n\nab\n");
+    for i in 0..8185 {
+        edge.push('y');
+    }
+    edge.push_str("\r\n");
+    for i in 0..8192 {
+        edge.push('z');
+    }
+    edge.push_str("\n\nafter\n");
+    for i in 0..20000 {
+        edge.push('w');
+    }
+    match fs::write_str(file, edge.as_str()) {
+        Ok(n) => println("wrote", n),
+        Err(e) => println("write failed"),
+    }
+    match fs::open(file) {
+        Ok(f) => {
+            let r = bufio::Reader::from_fd(f.fd());
+            loop {
+                match r.next_line() {
+                    Some(line) => {
+                        if line.len() > 100 {
+                            println("long", line.len(), line.byte_at(0), line.byte_at(line.len() - 1));
+                        } else {
+                            show(line);
+                        }
+                    }
+                    None => break,
+                }
+            }
+            println(r.next_line().is_none(), r.read_line().len(), r.buffered());
+            r.close();
+            match f.close() {
+                Ok(_) => {}
+                Err(e) => println("close failed"),
+            }
+        }
+        Err(e) => println("open failed"),
+    }
+    match fs::remove(file) {
+        Ok(_) => println("removed"),
+        Err(e) => println("remove failed"),
+    }
+}
+
+fn run_sh(script: str) {
+    let c = process::Command::new("/bin/sh");
+    c.arg("-c");
+    c.arg(script);
+    let o = c.output();
+    println(o.status, o.stdout.len(), o.stderr.len());
+    c.free();
+}
+
+fn test_process() {
+    let c = Command::new("/bin/sh");
+    c.arg("-c");
+    c.arg("echo out; echo err >&2; exit 3");
+    let o = c.output();
+    println(o.status, o.stdout.trim(), o.stderr.trim());
+    c.free();
+    // Heavy output on both streams, past the pipe buffer and the 8 KiB cap,
+    // must neither block the child nor lose the exit status.
+    run_sh("head -c 200000 /dev/zero | tr '\\000' y >&2; head -c 100000 /dev/zero | tr '\\000' x; exit 3");
+    run_sh("printf 'a\\000bc'");
+    run_sh("kill -KILL $$");
+    let missing = process::Command::new("/no/such/program");
+    println(missing.output().status);
+    missing.free();
+}
+
+fn show_int(v: Option<i64>) {
+    match v {
+        Some(x) => println("some", x),
+        None => println("none"),
+    }
+}
+
+fn show_float(v: Option<f64>) {
+    match v {
+        Some(x) => println("some", x),
+        None => println("none"),
+    }
+}
+
+fn test_strconv() {
+    show(strconv::format_i64(0));
+    show(strconv::format_i64(-9223372036854775807 - 1));
+    show(strconv::format_i64(9223372036854775807));
+    show(strconv::format_u64(18446744073709551615));
+    show(strconv::itoa(-42));
+    show(strconv::format_f64(3.14159, -1));
+    show(strconv::format_f64(2.5, 0));
+    show(strconv::format_f64(-0.0, 3));
+    show(strconv::format_f64(1.0 / 3.0, 100));
+    show(strconv::format_f64(1.0e120, 1));
+    // Longer than any fixed buffer: must not be truncated.
+    show(strconv::format_f64(-1.5e200, 40));
+    for s in 0..1 {
+        show_int(strconv::parse_i64("-9223372036854775808"));
+        show_int(strconv::parse_i64("9223372036854775808"));
+        show_int(strconv::parse_i64("  +17"));
+        show_int(strconv::parse_i64("17 "));
+        show_int(strconv::parse_i64(""));
+        show_int(strconv::parse_i64("-"));
+        show_float(strconv::parse_f64("-2.5e3"));
+        show_float(strconv::parse_f64("inf"));
+        show_float(strconv::parse_f64("0x1p4"));
+        show_float(strconv::parse_f64("1e999"));
+        show_float(strconv::parse_f64("1.5x"));
+    }
+    show(fmt::pad_left("abc", 0));
+    show(fmt::pad_left("abc", 3, '*'));
+    show(fmt::pad_left("abc", 8, '*'));
+    show(fmt::pad_left("", 4, 'é'));
+    show(fmt::pad_left("héllo", 7, '€'));
+    show(fmt::thousands(0));
+    show(fmt::thousands(999));
+    show(fmt::thousands(-1000));
+    show(fmt::thousands(-9223372036854775807 - 1));
+    show(fmt::thousands_sep(1234567, ' '));
+    show(fmt::hex_lower(-255));
+    show(fmt::hex_upper(48879));
+    let mut s = String::new();
+    s.push('a');
+    s.push('é');
+    s.push('€');
+    s.push('𝄞');
+    for i in 0..40 {
+        s.push('z');
+    }
+    s.push('!');
+    show(s);
+}
+
+fn main() -> i32 {
+    test_math();
+    test_strings();
+    test_string_methods();
+    test_text();
+    test_codec();
+    test_html();
+    test_csv();
+    test_url_path();
+    test_json();
+    test_fmt();
+    test_strconv();
+    test_bufio();
+    test_process();
+    0
+}

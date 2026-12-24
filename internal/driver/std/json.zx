@@ -42,8 +42,8 @@ pub const OBJ: i64 = 6;
 pub const MAX_DEPTH: i32 = 128;
 
 extern "C" fn zxj_format_double(v: f64, buf: &mut [u8; 64], cap: i32) -> i32;
-extern "C" fn zxj_parse_double(s: str, out: &mut f64) -> i32;
-extern "C" fn zxj_parse_int(s: str, out: &mut i64) -> i32;
+extern "C" fn zxj_parse_double(s: &[u8], out: &mut f64) -> i32;
+extern "C" fn zxj_parse_int(s: &[u8], out: &mut i64) -> i32;
 extern "C" fn zxj_utf8_encode(cp: i32, buf: &mut [u8; 4]) -> i32;
 
 // Field is one member of a JSON object. Objects are `Vec<Field>` so their order
@@ -217,6 +217,11 @@ impl Value {
     }
 
     // item is element i of an array (null when out of range).
+    //
+    // `item`, `get` and `value_at` return deep copies. A hot loop over a big
+    // document can borrow through the public fields instead
+    // (`let it = &doc.items[i];`), as long as `doc` is not modified while the
+    // borrow is in use: the compiler does not check that yet.
     pub fn item(&self, i: usize) -> Value {
         if self.kind != ARR || i >= self.items.len() {
             return null();
@@ -229,10 +234,9 @@ impl Value {
         if self.kind != OBJ {
             return -1;
         }
-        let want = String::from(key);
         let mut i: usize = 0;
         while i < self.fields.len() {
-            if self.fields[i].key.as_str() == want.as_str() {
+            if self.fields[i].key.as_str() == key {
                 return i as i64;
             }
             i += 1;
@@ -278,34 +282,39 @@ impl Value {
     }
 
     // get_str is `get(key).text()` -- the usual way to read a JSON string.
+    // The typed getters read the member in place instead of copying it.
     pub fn get_str(&self, key: str) -> String {
-        return self.get(key).text();
+        let i = self.index_of(key);
+        if i < 0 || self.fields[i as usize].value.kind != STR {
+            return String::new();
+        }
+        return self.fields[i as usize].value.s.clone();
     }
 
     // get_int reads a member as an integer, with `fallback` when it is absent
     // or not a number.
     pub fn get_int(&self, key: str, fallback: i64 = 0) -> i64 {
-        let v = self.get(key);
-        if !v.is_number() {
+        let i = self.index_of(key);
+        if i < 0 || !self.fields[i as usize].value.is_number() {
             return fallback;
         }
-        return v.as_i64();
+        return self.fields[i as usize].value.as_i64();
     }
 
     pub fn get_f64(&self, key: str, fallback: f64 = 0.0) -> f64 {
-        let v = self.get(key);
-        if !v.is_number() {
+        let i = self.index_of(key);
+        if i < 0 || !self.fields[i as usize].value.is_number() {
             return fallback;
         }
-        return v.as_f64();
+        return self.fields[i as usize].value.as_f64();
     }
 
     pub fn get_bool(&self, key: str, fallback: bool = false) -> bool {
-        let v = self.get(key);
-        if !v.is_bool() {
+        let i = self.index_of(key);
+        if i < 0 || !self.fields[i as usize].value.is_bool() {
             return fallback;
         }
-        return v.b;
+        return self.fields[i as usize].value.b;
     }
 
     // push appends to an array (and converts an empty object/other value into
@@ -392,6 +401,7 @@ impl Value {
         out.n = self.n;
         out.s = self.s.clone();
         if self.kind == ARR {
+            out.items.reserve(self.items.len());
             let mut i: usize = 0;
             while i < self.items.len() {
                 out.items.push(self.items[i].clone());
@@ -399,6 +409,7 @@ impl Value {
             }
         }
         if self.kind == OBJ {
+            out.fields.reserve(self.fields.len());
             let mut i: usize = 0;
             while i < self.fields.len() {
                 out.fields.push(Field {
@@ -418,11 +429,23 @@ impl Value {
 // the characters JSON requires and leaves UTF-8 bytes alone.
 pub fn quote(s: str) -> String {
     let mut out = String::with_capacity(len(s) + 2);
-    let owned = String::from(s);
+    quote_into(s.as_bytes(), &mut out);
+    return out;
+}
+
+// quote_into appends the JSON literal for `bytes`, copying unescaped runs in
+// one piece.
+fn quote_into(bytes: &[u8], out: &mut String) {
     out.push_byte(34); // "
+    let mut start: usize = 0;
     let mut i: usize = 0;
-    while i < owned.len() {
-        let c = owned.byte_at(i) as u8;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c >= 32 && c != 34 && c != 92 {
+            i += 1;
+            continue;
+        }
+        out.push_bytes(&bytes[start..i]);
         if c == 34 {
             out.push_str("\\\"");
         } else if c == 92 {
@@ -437,17 +460,16 @@ pub fn quote(s: str) -> String {
             out.push_str("\\b");
         } else if c == 12 {
             out.push_str("\\f");
-        } else if c < 32 {
+        } else {
             out.push_str("\\u00");
             out.push_byte(hex_digit((c / 16) as i64));
             out.push_byte(hex_digit((c % 16) as i64));
-        } else {
-            out.push_byte(c);
         }
         i += 1;
+        start = i;
     }
+    out.push_bytes(&bytes[start..bytes.len()]);
     out.push_byte(34);
-    return out;
 }
 
 fn hex_digit(n: i64) -> u8 {
@@ -457,41 +479,32 @@ fn hex_digit(n: i64) -> u8 {
     return (87 + n) as u8; // 'a'..'f'
 }
 
-// num_text renders a double in the shortest round-tripping form.
-fn num_text(x: f64) -> String {
-    let mut buf: [u8; 64] = [0; 64];
-    let n = zxj_format_double(x, &mut buf, 64);
-    let mut out = String::with_capacity(if n > 0 { n as usize } else { 0 });
-    if n > 0 {
-        out.push_bytes(buf[0..n as usize]);
-    }
-    return out;
-}
-
-fn scalar_text(v: &Value) -> String {
+fn write_scalar(v: &Value, out: &mut String) {
     if v.kind == BOOL {
         if v.b {
-            return String::from("true");
+            out.push_str("true");
+        } else {
+            out.push_str("false");
         }
-        return String::from("false");
+    } else if v.kind == INT {
+        out.push_int(v.i);
+    } else if v.kind == NUM {
+        // The shortest form that reads back as the same double.
+        let mut buf: [u8; 64] = [0; 64];
+        let n = zxj_format_double(v.n, &mut buf, 64);
+        if n > 0 {
+            out.push_bytes(buf[0..n as usize]);
+        }
+    } else if v.kind == STR {
+        quote_into(v.s.as_bytes(), out);
+    } else {
+        out.push_str("null");
     }
-    if v.kind == INT {
-        let mut out = String::new();
-        out += v.i;
-        return out;
-    }
-    if v.kind == NUM {
-        return num_text(v.n);
-    }
-    if v.kind == STR {
-        return quote(v.s.as_str());
-    }
-    return String::from("null");
 }
 
 fn write_value(v: &Value, out: &mut String, indent: i32, level: i32) {
     if v.kind != ARR && v.kind != OBJ {
-        out.push_str(scalar_text(v).as_str());
+        write_scalar(v, out);
         return;
     }
     if v.kind == ARR {
@@ -524,7 +537,7 @@ fn write_value(v: &Value, out: &mut String, indent: i32, level: i32) {
             out.push_str(",");
         }
         newline_indent(out, indent, level + 1);
-        out.push_str(quote(v.fields[i].key.as_str()).as_str());
+        quote_into(v.fields[i].key.as_bytes(), out);
         out.push_str(":");
         if indent >= 0 {
             out.push_str(" ");
@@ -607,8 +620,10 @@ impl Parser {
         }
     }
 
-    // value dispatches on the next byte.
-    fn value(&mut self) -> Result<Value, String> {
+    // value parses the next value into `out`, which holds null on entry.
+    // Building in place means a finished subtree is never copied up through
+    // Results and into its parent.
+    fn value(&mut self, out: &mut Value) -> Result<(), String> {
         if self.depth > MAX_DEPTH {
             return Err(err_at(self.pos, "document nests too deeply"));
         }
@@ -618,34 +633,44 @@ impl Parser {
             return Err(err_at(self.pos, "unexpected end of input"));
         }
         if c == 123 {
-            return self.object();
+            return self.object(out);
         }
         if c == 91 {
-            return self.array();
+            return self.array(out);
         }
         if c == 34 {
-            let text = self.string()?;
-            return Ok(of_string(text));
+            out.s = self.string()?;
+            out.kind = STR;
+            return Ok(());
         }
         if c == 116 {
-            return self.literal("true", of_bool(true));
+            self.literal("true")?;
+            out.kind = BOOL;
+            out.b = true;
+            return Ok(());
         }
         if c == 102 {
-            return self.literal("false", of_bool(false));
+            self.literal("false")?;
+            out.kind = BOOL;
+            return Ok(());
         }
         if c == 110 {
-            return self.literal("null", null());
+            return self.literal("null");
         }
-        return self.number();
+        return self.number(out);
     }
 
-    fn literal(&mut self, word: str, v: Value) -> Result<Value, String> {
-        let got = self.raw.substr(self.pos, len(word));
-        if got.as_str() != word {
-            return Err(err_at(self.pos, "unknown literal"));
+    fn literal(&mut self, word: str) -> Result<(), String> {
+        let w = word.as_bytes();
+        let mut i: usize = 0;
+        while i < w.len() {
+            if self.raw.byte_at(self.pos + i) != w[i] as i64 {
+                return Err(err_at(self.pos, "unknown literal"));
+            }
+            i += 1;
         }
-        self.pos += len(word);
-        return Ok(v);
+        self.pos += w.len();
+        return Ok(());
     }
 
     fn string(&mut self) -> Result<String, String> {
@@ -654,6 +679,21 @@ impl Parser {
         }
         let mut out = String::new();
         loop {
+            // Copy the run up to the next quote, escape or control byte.
+            let start = self.pos;
+            let mut end = start;
+            while end < self.raw.len() {
+                let b = self.raw.byte_at(end);
+                if b == 34 || b == 92 || b < 32 {
+                    break;
+                }
+                end += 1;
+            }
+            if end > start {
+                let raw = self.raw.as_bytes();
+                out.push_bytes(&raw[start..end]);
+                self.pos = end;
+            }
             let c = self.bump();
             if c < 0 {
                 return Err(err_at(self.pos, "unterminated string"));
@@ -703,10 +743,8 @@ impl Parser {
                 }
                 continue;
             }
-            if c < 32 {
-                return Err(err_at(self.pos, "raw control character in string"));
-            }
-            out.push_byte(c as u8);
+            // The run above stops only at these bytes.
+            return Err(err_at(self.pos, "raw control character in string"));
         }
     }
 
@@ -733,7 +771,7 @@ impl Parser {
         return Ok(v);
     }
 
-    fn number(&mut self) -> Result<Value, String> {
+    fn number(&mut self, out: &mut Value) -> Result<(), String> {
         let start = self.pos;
         let mut is_int = true;
         let mut c = self.peek();
@@ -784,33 +822,39 @@ impl Parser {
         if digits == 0 {
             return Err(err_at(start, "expected a value"));
         }
-        let text = self.raw.substr(start, self.pos - start);
+        let raw = self.raw.as_bytes();
+        let end = self.pos;
         if is_int {
             let mut iv: i64 = 0;
-            if zxj_parse_int(text.as_str(), &mut iv) == 0 {
-                return Ok(of_int(iv));
+            if zxj_parse_int(&raw[start..end], &mut iv) == 0 {
+                out.kind = INT;
+                out.i = iv;
+                return Ok(());
             }
         }
         let mut xv: f64 = 0.0;
-        if zxj_parse_double(text.as_str(), &mut xv) != 0 {
+        if zxj_parse_double(&raw[start..end], &mut xv) != 0 {
             return Err(err_at(start, "number out of range"));
         }
-        return Ok(of_num(xv));
+        out.kind = NUM;
+        out.n = xv;
+        return Ok(());
     }
 
-    fn array(&mut self) -> Result<Value, String> {
+    fn array(&mut self, out: &mut Value) -> Result<(), String> {
         self.pos += 1; // [
         self.depth += 1;
-        let mut out = array();
+        out.kind = ARR;
         self.skip_ws();
         if self.peek() == 93 {
             self.pos += 1;
             self.depth -= 1;
-            return Ok(out);
+            return Ok(());
         }
         loop {
-            let item = self.value()?;
-            out.items.push(item);
+            out.items.push(null());
+            let last = out.items.len() - 1;
+            self.value(&mut out.items[last])?;
             self.skip_ws();
             let c = self.bump();
             if c == 44 {
@@ -822,18 +866,18 @@ impl Parser {
             return Err(err_at(self.pos, "expected `,` or `]`"));
         }
         self.depth -= 1;
-        return Ok(out);
+        return Ok(());
     }
 
-    fn object(&mut self) -> Result<Value, String> {
+    fn object(&mut self, out: &mut Value) -> Result<(), String> {
         self.pos += 1; // {
         self.depth += 1;
-        let mut out = object();
+        out.kind = OBJ;
         self.skip_ws();
         if self.peek() == 125 {
             self.pos += 1;
             self.depth -= 1;
-            return Ok(out);
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -842,8 +886,9 @@ impl Parser {
             if self.bump() != 58 {
                 return Err(err_at(self.pos, "expected `:`"));
             }
-            let v = self.value()?;
-            out.fields.push(Field { key: key, value: v });
+            out.fields.push(Field { key: key, value: null() });
+            let last = out.fields.len() - 1;
+            self.value(&mut out.fields[last].value)?;
             self.skip_ws();
             let c = self.bump();
             if c == 44 {
@@ -855,7 +900,7 @@ impl Parser {
             return Err(err_at(self.pos, "expected `,` or `}`"));
         }
         self.depth -= 1;
-        return Ok(out);
+        return Ok(());
     }
 }
 
@@ -876,7 +921,8 @@ fn hex_value(c: i64) -> i64 {
 // document stopped making sense.
 pub fn parse(raw: str) -> Result<Value, String> {
     let mut p = Parser { raw: String::from(raw), pos: 0, depth: 0 };
-    let v = p.value()?;
+    let mut v = null();
+    p.value(&mut v)?;
     p.skip_ws();
     if p.pos < p.raw.len() {
         return Err(err_at(p.pos, "trailing data after the document"));
@@ -905,53 +951,90 @@ c """
 #include <stdlib.h>
 #include <string.h>
 
-/* zxj_format_double writes a compact round-tripping form of v into buf.
- * Returns the length written, or -1 when the buffer is too small. */
+/* Significant digits in a %g rendering: leading and trailing zeros and the
+ * exponent do not count. */
+static int zxj_sig_digits(const char *s) {
+    int digits = 0, zeros = 0;
+    for (; *s && *s != 'e'; s++) {
+        if (*s < '0' || *s > '9') continue;
+        if (*s == '0') {
+            if (digits) zeros++;
+        } else {
+            digits += zeros + 1;
+            zeros = 0;
+        }
+    }
+    return digits ? digits : 1;
+}
+
+/* zxj_format_double writes the shortest %g form of v that reads back as v
+ * ("null" for inf and nan, which JSON cannot spell). Returns the length
+ * written, or -1 when the buffer is too small. */
 int32_t zxj_format_double(double v, zx_arr64_u8 *buf, int32_t cap) {
     if (!buf || cap <= 0) return -1;
     char *out = ZXJ_BYTES(buf);
     char tmp[64];
-    int n = -1;
-    for (int prec = 1; prec <= 17; prec++) {
-        snprintf(tmp, sizeof tmp, "%.*g", prec, v);
-        char *end = NULL;
-        double back = strtod(tmp, &end);
-        if (end && *end == '\0' && back == v) {
-            n = (int)strlen(tmp);
-            break;
+    int n;
+    if (v - v != 0) { /* inf or nan */
+        n = snprintf(tmp, sizeof tmp, "null");
+    } else if (v > -2.2250738585072014e-308 && v < 2.2250738585072014e-308 && v != 0) {
+        /* Subnormals have fewer than 15 digits of precision: search. */
+        for (int prec = 1;; prec++) {
+            n = snprintf(tmp, sizeof tmp, "%.*g", prec, v);
+            if (prec == 17 || strtod(tmp, NULL) == v) break;
+        }
+    } else {
+        /* If 15 digits or fewer can round-trip, %.15g shows exactly those
+         * digits (and %g drops trailing zeros); reprint with that many to
+         * get the same layout a shorter precision would use. */
+        n = snprintf(tmp, sizeof tmp, "%.15g", v);
+        if (strtod(tmp, NULL) == v) {
+            n = snprintf(tmp, sizeof tmp, "%.*g", zxj_sig_digits(tmp), v);
+        } else {
+            n = snprintf(tmp, sizeof tmp, "%.16g", v);
+            if (strtod(tmp, NULL) != v) n = snprintf(tmp, sizeof tmp, "%.17g", v);
         }
     }
-    if (n < 0) {
-        snprintf(tmp, sizeof tmp, "%.17g", v);
-        n = (int)strlen(tmp);
-    }
-    if (n >= cap) return -1;
+    if (n < 0 || n >= cap) return -1;
     memcpy(out, tmp, (size_t)n);
     out[n] = '\0';
     return n;
 }
 
+/* Run `parse` on a NUL-terminated copy of the token. */
+static int zxj_token(zx_slice_u8 s, char *small, size_t small_len, char **tok) {
+    *tok = s.len < small_len ? small : (char *)malloc(s.len + 1);
+    if (!*tok) return -1;
+    memcpy(*tok, s.ptr, s.len);
+    (*tok)[s.len] = '\0';
+    return 0;
+}
+
 /* zxj_parse_double parses a whole number token. Returns 0 on success. */
-int32_t zxj_parse_double(const char *s, double *out) {
-    if (!s || !out) return -1;
+int32_t zxj_parse_double(zx_slice_u8 s, double *out) {
+    char small[64], *tok;
+    if (!out || zxj_token(s, small, sizeof small, &tok) != 0) return -1;
     errno = 0;
     char *end = NULL;
-    double v = strtod(s, &end);
-    if (end == s || (end && *end != '\0')) return -1;
-    if (errno == ERANGE) return -1;
+    double v = strtod(tok, &end);
+    int bad = end == tok || *end != '\0' || errno == ERANGE;
+    if (tok != small) free(tok);
+    if (bad) return -1;
     *out = v;
     return 0;
 }
 
 /* zxj_parse_int parses a whole integer token into an int64. Returns 0 on
  * success, -1 on syntax error, -2 when it does not fit. */
-int32_t zxj_parse_int(const char *s, int64_t *out) {
-    if (!s || !out) return -1;
+int32_t zxj_parse_int(zx_slice_u8 s, int64_t *out) {
+    char small[64], *tok;
+    if (!out || zxj_token(s, small, sizeof small, &tok) != 0) return -1;
     errno = 0;
     char *end = NULL;
-    long long v = strtoll(s, &end, 10);
-    if (end == s || (end && *end != '\0')) return -1;
-    if (errno == ERANGE) return -2;
+    long long v = strtoll(tok, &end, 10);
+    int rc = (end == tok || *end != '\0') ? -1 : errno == ERANGE ? -2 : 0;
+    if (tok != small) free(tok);
+    if (rc != 0) return rc;
     *out = (int64_t)v;
     return 0;
 }

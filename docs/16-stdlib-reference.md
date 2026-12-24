@@ -252,7 +252,7 @@ Go-shaped, C-backed packages. See [`24-c-backed-stdlib.md`](24-c-backed-stdlib.m
 
 | module | surface |
 | --- | --- |
-| `bufio` | `Reader::from_fd`, `read_line`, `read_bytes`, `buffered`, `close` |
+| `bufio` | `Reader::from_fd`, `next_line`, `read_line`, `read_bytes`, `buffered`, `close` |
 | `process` | `Command::new`, `.arg`, `.output()`, `Output { status, stdout, stderr }` |
 | `path` | `join`, `base`, `dir`, `ext`, `clean`, `realpath`, `exists`, `is_dir`, `is_file`, `walk` |
 | `time` | `now_s`, `now_ms`, `format(epoch, strftime_layout)` |

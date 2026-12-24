@@ -113,22 +113,29 @@ pub fn powi(base: i64, exp: i32) -> i64 {
     r
 }
 
-// isqrt is the integer square root (floor), by binary search; no libm.
+// isqrt is the integer square root (floor); no libm.
 pub fn isqrt(n: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
-    let mut lo: i64 = 0;
-    let mut hi: i64 = mini(n, 3037000499); // 2^63/2^31: avoids overflow at mid*mid
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        if mid * mid <= n {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    let x = n as u64;
+    // x / 4^s lies in [1, 4), where a straight line is within 3% of its square
+    // root. Three Newton steps in f64 then give the root to within one, which
+    // the integer checks correct. Float division is far cheaper than u64.
+    let p = ((1 as u64) << ((log2_floor(x) / 2) as u64)) as f64;
+    let m = x as f64 / (p * p);
+    let mut g = 0.6862635 + 0.3431557 * m;
+    g = 0.5 * (g + m / g);
+    g = 0.5 * (g + m / g);
+    g = 0.5 * (g + m / g);
+    let mut r = (g * p) as u64;
+    while r * r > x {
+        r -= 1;
     }
-    return lo;
+    while (r + 1) * (r + 1) <= x {
+        r += 1;
+    }
+    return r as i64;
 }
 
 // pow_mod computes (base^exp) mod m with binary exponentiation in unsigned
@@ -157,43 +164,34 @@ pub fn pow_mod(base: i64, exp: i64, m: i64) -> i64 {
 
 // --- bits ------------------------------------------------------------------
 
-// popcount is the number of set bits.
+// popcount is the number of set bits, counted in parallel: pairs, then
+// nibbles, then bytes, which the multiply sums into the top byte.
 pub fn popcount(x: u64) -> i32 {
-    let mut v = x;
-    let mut n: i32 = 0;
-    while v != 0 {
-        n += (v & 1) as i32;
-        v = v >> 1;
-    }
-    return n;
+    let mut v = x - ((x >> 1) & 0x5555555555555555);
+    v = (v & 0x3333333333333333) + ((v >> 2) & 0x3333333333333333);
+    v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0F;
+    return ((v * 0x0101010101010101) >> 56) as i32;
 }
 
-// trailing_zeros is the number of zero low bits (0 for 0).
+// trailing_zeros is the number of zero low bits (64 for 0).
 pub fn trailing_zeros(x: u64) -> i32 {
-    if x == 0 {
-        return 64;
-    }
-    let mut v = x;
-    let mut n: i32 = 0;
-    while v & 1 == 0 {
-        v = v >> 1;
-        n += 1;
-    }
-    return n;
+    // `x & -x` keeps the lowest set bit; subtracting 1 turns the zeros below
+    // it into ones (for 0 it leaves all 64 set).
+    return popcount((x & (0 - x)) - 1);
 }
 
 // leading_zeros is the number of zero high bits (64 for 0).
 pub fn leading_zeros(x: u64) -> i32 {
-    if x == 0 {
-        return 64;
-    }
-    let mut n: i32 = 0;
+    // Copy the highest set bit into every position below it, then count the
+    // ones: no branches to mispredict.
     let mut v = x;
-    while v < 9223372036854775808 { // bit 63 not set
-        v = v << 1;
-        n += 1;
-    }
-    return n;
+    v = v | (v >> 1);
+    v = v | (v >> 2);
+    v = v | (v >> 4);
+    v = v | (v >> 8);
+    v = v | (v >> 16);
+    v = v | (v >> 32);
+    return 64 - popcount(v);
 }
 
 pub fn is_pow2(x: u64) -> bool {
@@ -323,35 +321,60 @@ pub fn sqrt(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
+    if x > MAX_F64 {
+        return x; // +infinity
+    }
+    // Scale x into [1, 4) by even powers of two, so the root is scaled back
+    // by an exact power of two: whole steps of 2^32 first, then halving steps.
     let mut y = x;
     let mut scale = 1.0;
-    let mut scaled_up = false;
-    let mut shifts: i32 = 0;
-    // Finite f64 values need at most about 540 base-4 shifts. The cap keeps
-    // +infinity from turning this pure helper into an accidental infinite loop.
-    while y < 1.0 && shifts < 1024 {
-        y *= 4.0;
-        scale *= 2.0;
-        scaled_up = true;
-        shifts += 1;
+    while y >= 4294967296.0 {
+        y *= 2.3283064365386963e-10;
+        scale *= 65536.0;
     }
-    while y > 4.0 && shifts < 1024 {
+    while y < 2.3283064365386963e-10 {
+        y *= 4294967296.0;
+        scale *= 1.52587890625e-05;
+    }
+    if y >= 65536.0 {
+        y *= 1.52587890625e-05;
+        scale *= 256.0;
+    } elif y < 1.52587890625e-05 {
+        y *= 65536.0;
+        scale *= 0.00390625;
+    }
+    if y >= 256.0 {
+        y *= 0.00390625;
+        scale *= 16.0;
+    } elif y < 0.00390625 {
+        y *= 256.0;
+        scale *= 0.0625;
+    }
+    if y >= 16.0 {
+        y *= 0.0625;
+        scale *= 4.0;
+    } elif y < 0.0625 {
+        y *= 16.0;
+        scale *= 0.25;
+    }
+    if y >= 4.0 {
         y *= 0.25;
         scale *= 2.0;
-        shifts += 1;
+    } elif y < 0.25 {
+        y *= 4.0;
+        scale *= 0.5;
     }
-    if y > 4.0 {
-        return y;
+    if y < 1.0 {
+        y *= 4.0;
+        scale *= 0.5;
     }
-    let mut guess = (1.0 + y) / 2.0;
-    let mut i = 0;
-    while i < 16 {
-        guess = (guess + y / guess) / 2.0;
-        i += 1;
-    }
-    if scaled_up {
-        return guess / scale;
-    }
+    // A quadratic first guess is within 0.5% on [1, 4); each Newton step
+    // squares the error, so three of them reach full precision (NaN stays
+    // NaN).
+    let mut guess = 0.518544 + y * (0.526019 - 0.039542 * y);
+    guess = 0.5 * (guess + y / guess);
+    guess = 0.5 * (guess + y / guess);
+    guess = 0.5 * (guess + y / guess);
     return guess * scale;
 }
 
@@ -398,59 +421,55 @@ pub fn pow(base: f64, exponent: i32) -> f64 {
     return out;
 }
 
-// wrap_angle reduces an angle to [-PI, PI]. A quotient reduction handles
-// ordinary large inputs without a long subtraction loop; the bounded fallback
-// keeps infinities and extreme values from hanging the process.
-fn wrap_angle(x0: f64) -> f64 {
-    let mut x = x0;
-    if x > TAU || x < 0.0 - TAU {
-        // Keep the float-to-int conversion in its defined finite range.
-        if x < 9000000000000000000.0 && x > 0.0 - 9000000000000000000.0 {
-            x -= trunc_f(x / TAU) * TAU;
+// pi/2 and ln(2) are split into a high part with trailing zero bits, so that
+// multiples of it by a small integer are exact, and the rounding error.
+const MATH_2_PI: f64 = 0.6366197723675814;
+const MATH_PIO2_HI: f64 = 1.57079632673412561417e+00;
+const MATH_PIO2_LO: f64 = 6.07710050650619224932e-11;
+
+// sin_quadrant returns sin(x + shift * pi/2), so cos is shift 1.
+fn sin_quadrant(x: f64, shift: i64) -> f64 {
+    let mut y = x;
+    if !(y <= 1000000.0 && y >= -1000000.0) {
+        if !is_finite(y) {
+            return y - y; // NaN for infinities and NaN
+        }
+        // Precision is already lost out here; just keep the result bounded.
+        while y > 1000000.0 || y < -1000000.0 {
+            y -= trunc_f(y / TAU) * TAU;
         }
     }
-    let mut steps: i32 = 0;
-    while x > PI && steps < 1024 {
-        x -= TAU;
-        steps += 1;
+    // y = k * pi/2 + r with |r| <= pi/4; k's low bits pick the quadrant.
+    let kf = y * MATH_2_PI;
+    let k = (if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 }) as i64;
+    let n = k as f64;
+    let r = (y - n * MATH_PIO2_HI) - n * MATH_PIO2_LO;
+    let z = r * r;
+    let q = (k + shift) & 3;
+    let mut out: f64 = 0.0;
+    if q & 1 == 0 {
+        // sin r = r - r^3/3! + ... - r^15/15!
+        let p = -0.16666666666666666 + z * (0.008333333333333333 + z * (-0.0001984126984126984 + z * (2.7557319223985893e-06 + z * (-2.505210838544172e-08 + z * (1.6059043836821613e-10 + z * -7.647163731819816e-13)))));
+        out = r + r * z * p;
+    } else {
+        // cos r = 1 - r^2/2 + r^4/4! - ... + r^16/16!
+        let p = 0.041666666666666664 + z * (-0.001388888888888889 + z * (2.48015873015873e-05 + z * (-2.755731922398589e-07 + z * (2.08767569878681e-09 + z * (-1.1470745597729725e-11 + z * 4.779477332387385e-14)))));
+        let half = 0.5 * z;
+        let w = 1.0 - half;
+        out = w + (((1.0 - w) - half) + z * z * p);
     }
-    while x < 0.0 - PI && steps < 1024 {
-        x += TAU;
-        steps += 1;
-    }
-    return x;
-}
-
-// sin and cos use a reduced-angle Taylor series. They are dependency-free,
-// accurate enough for UI, games, and small numerical programs (not a libm
-// replacement for scientific edge cases).
-pub fn sin(x: f64) -> f64 {
-    let y = wrap_angle(x);
-    let mut term = y;
-    let mut out = y;
-    let mut k: i32 = 1;
-    while k < 12 {
-        let divisor = ((2 * k) * (2 * k + 1)) as f64;
-        term = 0.0 - term * y * y / divisor;
-        out += term;
-        k += 1;
+    if q >= 2 {
+        return 0.0 - out;
     }
     return out;
 }
 
-pub fn cos(x: f64) -> f64 {
-    let y = wrap_angle(x);
-    let mut term = 1.0;
-    let mut out = 1.0;
-    let mut k: i32 = 1;
-    while k < 12 {
-        let divisor = ((2 * k - 1) * (2 * k)) as f64;
-        term = 0.0 - term * y * y / divisor;
-        out += term;
-        k += 1;
-    }
-    return out;
-}
+// sin and cos reduce the angle to [-pi/4, pi/4] and evaluate a Taylor
+// polynomial there. They are dependency-free and close to libm for moderate
+// angles (not a replacement for scientific edge cases).
+pub fn sin(x: f64) -> f64 { return sin_quadrant(x, 0); }
+
+pub fn cos(x: f64) -> f64 { return sin_quadrant(x, 1); }
 
 pub fn tan(x: f64) -> f64 { sin(x) / cos(x) }
 
@@ -613,18 +632,24 @@ pub fn saturate(x: f64) -> f64 { return clampf(x, 0.0, 1.0); }
 fn scale_pow2(value: f64, exponent: i32) -> f64 {
     let mut out = value;
     let mut e = exponent;
-    while e > 0 {
-        out *= 2.0;
-        e -= 1;
+    while e > 30 {
+        out *= 1073741824.0;
+        e -= 30;
     }
-    while e < 0 {
-        out *= 0.5;
-        e += 1;
+    while e < -30 {
+        out *= 9.31322574615478515625e-10;
+        e += 30;
     }
-    return out;
+    if e >= 0 {
+        return out * (((1 as i64) << (e as i64)) as f64);
+    }
+    return out / (((1 as i64) << ((0 - e) as i64)) as f64);
 }
 
-// exp computes e^x using ln(2) range reduction and a Taylor series. Large
+const MATH_LN2_HI: f64 = 6.93147180369123816490e-01;
+const MATH_LN2_LO: f64 = 1.90821492927058770002e-10;
+
+// exp computes e^x using ln(2) range reduction and a Taylor polynomial. Large
 // positive inputs saturate at MAX_F64; sufficiently negative inputs underflow
 // to 0.0 instead of requiring an infinity-producing runtime operation.
 pub fn exp(x: f64) -> f64 {
@@ -637,17 +662,22 @@ pub fn exp(x: f64) -> f64 {
     if x <= -745.1332191019411 {
         return 0.0;
     }
-    let exponent = floor_f(x / LN_2) as i32;
-    let reduced = x - (exponent as f64) * LN_2;
-    let mut term = 1.0;
-    let mut out = 1.0;
-    let mut i: i32 = 1;
-    while i <= 18 {
-        term = term * reduced / (i as f64);
-        out += term;
-        i += 1;
-    }
-    return scale_pow2(out, exponent);
+    // x = k * ln2 + r with |r| <= ln2 / 2.
+    let kf = x * LOG2_E;
+    let k = (if kf >= 0.0 { kf + 0.5 } else { kf - 0.5 }) as i32;
+    let n = k as f64;
+    let r = (x - n * MATH_LN2_HI) - n * MATH_LN2_LO;
+    // e^r = 1 + r + r^2 * (1/2! + r/3! + ... + r^11/13!), with the terms
+    // paired (Estrin's scheme) so the processor can evaluate them in parallel.
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let p = (0.5 + r * 0.16666666666666666)
+        + r2 * (0.041666666666666664 + r * 0.008333333333333333)
+        + r4 * ((0.001388888888888889 + r * 0.0001984126984126984)
+            + r2 * (2.48015873015873e-05 + r * 2.7557319223985893e-06))
+        + r4 * r4 * ((2.755731922398589e-07 + r * 2.505210838544172e-08)
+            + r2 * (2.08767569878681e-09 + r * 1.6059043836821613e-10));
+    return scale_pow2(1.0 + (r + r * r * p), k);
 }
 
 // exp2 computes 2^x. It is useful for scalings, signal processing, and binary
@@ -661,42 +691,134 @@ pub fn ln(x: f64) -> f64 {
     if x <= 0.0 {
         return 0.0;
     }
-    if x != x {
+    if x != x || x > MAX_F64 {
         return x;
     }
-    let mut y = x;
-    let mut exponent: i32 = 0;
-    while y >= 2.0 && exponent < 1024 {
-        y *= 0.5;
-        exponent += 1;
+    let parts = math_split(x);
+    return math_ln_split(parts.m, parts.k);
+}
+
+// x = 2^k * m with m in [sqrt(1/2), sqrt(2)).
+struct MathSplit {
+    m: f64,
+    k: i32,
+}
+
+// math_split splits positive finite x: whole steps of 2^32 first, then halving
+// steps.
+fn math_split(x: f64) -> MathSplit {
+    let mut m = x;
+    let mut k: i32 = 0;
+    while m >= 4294967296.0 {
+        m *= 2.3283064365386963e-10;
+        k += 32;
     }
-    while y < 1.0 && exponent > -1074 {
-        y *= 2.0;
-        exponent -= 1;
+    while m < 2.3283064365386963e-10 {
+        m *= 4294967296.0;
+        k -= 32;
     }
-    // This is reached by +infinity after the bounded range-reduction loop.
-    if y >= 2.0 || y < 1.0 {
-        return y;
+    if m >= 65536.0 {
+        m *= 1.52587890625e-05;
+        k += 16;
+    } elif m < 1.52587890625e-05 {
+        m *= 65536.0;
+        k -= 16;
     }
-    // atanh-style series: ln(y) = 2 * (z + z^3/3 + ...), where y is in
-    // [1, 2), so |z| <= 1/3 and 20 terms are comfortably accurate.
-    let z = (y - 1.0) / (y + 1.0);
-    let z2 = z * z;
-    let mut term = z;
-    let mut out = z;
-    let mut divisor: i32 = 3;
-    while divisor <= 39 {
-        term *= z2;
-        out += term / (divisor as f64);
-        divisor += 2;
+    if m >= 256.0 {
+        m *= 0.00390625;
+        k += 8;
+    } elif m < 0.00390625 {
+        m *= 256.0;
+        k -= 8;
     }
-    return 2.0 * out + (exponent as f64) * LN_2;
+    if m >= 16.0 {
+        m *= 0.0625;
+        k += 4;
+    } elif m < 0.0625 {
+        m *= 16.0;
+        k -= 4;
+    }
+    if m >= 4.0 {
+        m *= 0.25;
+        k += 2;
+    } elif m < 0.25 {
+        m *= 4.0;
+        k -= 2;
+    }
+    if m >= 1.4142135623730951 {
+        m *= 0.5;
+        k += 1;
+        if m >= 1.4142135623730951 {
+            m *= 0.5;
+            k += 1;
+        }
+    } elif m < 0.7071067811865476 {
+        m *= 2.0;
+        k -= 1;
+        if m < 0.7071067811865476 {
+            m *= 2.0;
+            k -= 1;
+        }
+    }
+    return MathSplit { m: m, k: k };
+}
+
+// math_ln_split is ln(2^k * m) for m from math_split.
+fn math_ln_split(m: f64, k: i32) -> f64 {
+    // With f = m - 1 and z = f / (2 + f), ln m = 2 atanh z, written so the
+    // small terms correct f (which is exact): f - f^2/2 + z (f^2/2 + R).
+    let f = m - 1.0;
+    let z = f / (2.0 + f);
+    let w = z * z;
+    // 2/3 + 2/5 w + ... + 2/19 w^8, paired (Estrin's scheme) for parallelism.
+    let w2 = w * w;
+    let w4 = w2 * w2;
+    let r = w * ((0.6666666666666666 + w * 0.4)
+        + w2 * (0.2857142857142857 + w * 0.2222222222222222)
+        + w4 * ((0.18181818181818182 + w * 0.15384615384615385)
+            + w2 * (0.13333333333333333 + w * 0.11764705882352941))
+        + w4 * w4 * 0.10526315789473684);
+    let half_f2 = 0.5 * f * f;
+    let n = k as f64;
+    return n * MATH_LN2_HI - ((half_f2 - (z * (half_f2 + r) + n * MATH_LN2_LO)) - f);
 }
 
 // log is the conventional short name for the natural logarithm.
 pub fn log(x: f64) -> f64 { return ln(x); }
-pub fn log2(x: f64) -> f64 { return ln(x) / LN_2; }
-pub fn log10(x: f64) -> f64 { return ln(x) / LN_10; }
+// log2 is exact for powers of two: the exponent is added separately.
+pub fn log2(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x != x || x > MAX_F64 {
+        return x;
+    }
+    let parts = math_split(x);
+    return (parts.k as f64) + math_ln_split(parts.m, 0) / LN_2;
+}
+// log10 is exact for powers of ten up to 1e22 (the fdlibm method): x = 2^y * r
+// with r on the same side of 1 as x, and log10 2 split into a short head (whose
+// product with y is exact) and a tail.
+pub fn log10(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x != x || x > MAX_F64 {
+        return x;
+    }
+    let parts = math_split(x);
+    let mut y = parts.k;
+    let mut r = parts.m;
+    if r < 1.0 && y > 0 {
+        r *= 2.0;
+        y -= 1;
+    } elif r >= 1.0 && y < 0 {
+        r *= 0.5;
+        y += 1;
+    }
+    let n = y as f64;
+    return (n * 3.69423907715893230780e-13 + ln(r) / LN_10) + n * 3.01029995663611771306e-01;
+}
 
 // log_base computes log base `base` of x. Inputs outside x > 0, base > 0, and
 // base != 1 return 0.0, following ln's compact domain-error convention.
@@ -733,24 +855,33 @@ pub fn powf(base: f64, exponent: f64) -> f64 {
     return pow(base, whole as i32);
 }
 
-// atan_series assumes |x| <= sqrt(2)-1 and uses the alternating arctangent
-// series. Range reduction in atan keeps it in that fast-converging interval.
-fn atan_series(x: f64) -> f64 {
-    let x2 = x * x;
-    let mut term = x;
-    let mut out = x;
-    let mut k: i32 = 1;
-    while k < 20 {
-        term *= x2;
-        let part = term / ((2 * k + 1) as f64);
-        if k % 2 == 1 {
-            out -= part;
-        } else {
-            out += part;
-        }
-        k += 1;
+const MATH_TAN_PI_8: f64 = 0.41421356237309503;
+
+// atan_positive is atan for x >= 0: fold x into [0, 1], then subtract the
+// nearest of 0, pi/8 and pi/4 so the series argument is at most tan(pi/16).
+fn atan_positive(x: f64) -> f64 {
+    let mut a = x;
+    let mut complement = false;
+    if a > 1.0 {
+        a = 1.0 / a;
+        complement = true;
     }
-    return out;
+    let mut base: f64 = 0.0;
+    if a > 0.6681786379192989 { // tan(3 pi/16)
+        a = (a - 1.0) / (a + 1.0);
+        base = FRAC_PI_4;
+    } elif a > 0.198912367379658 { // tan(pi/16)
+        a = (a - MATH_TAN_PI_8) / (1.0 + a * MATH_TAN_PI_8);
+        base = 0.39269908169872414;
+    }
+    // atan a = a - a^3/3 + a^5/5 - ... + a^21/21
+    let z = a * a;
+    let p = z * (-0.3333333333333333 + z * (0.2 + z * (-0.14285714285714285 + z * (0.1111111111111111 + z * (-0.09090909090909091 + z * (0.07692307692307693 + z * (-0.06666666666666667 + z * (0.058823529411764705 + z * (-0.05263157894736842 + z * 0.047619047619047616)))))))));
+    let r = base + (a + a * p);
+    if complement {
+        return FRAC_PI_2 - r;
+    }
+    return r;
 }
 
 // atan returns the angle whose tangent is x, in radians.
@@ -759,15 +890,9 @@ pub fn atan(x: f64) -> f64 {
         return x;
     }
     if x < 0.0 {
-        return 0.0 - atan(0.0 - x);
+        return 0.0 - atan_positive(0.0 - x);
     }
-    if x > 1.0 {
-        return FRAC_PI_2 - atan(1.0 / x);
-    }
-    if x > SQRT_2 - 1.0 {
-        return FRAC_PI_4 + atan((x - 1.0) / (x + 1.0));
-    }
-    return atan_series(x);
+    return atan_positive(x);
 }
 
 // atan2 returns the signed angle from the positive x-axis to (x, y). The

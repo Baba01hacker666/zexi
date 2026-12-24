@@ -6,30 +6,18 @@
 //
 // Scanning borrows: each function reads its input through `as_bytes()` and
 // walks a `&[u8]`, so a `String` argument is never copied just to be inspected,
-// and the byte-level helpers (`find_bytes`) work over any slice.
+// and the byte-level helpers (`find_bytes`) work over any slice. Searching and
+// case conversion are a few lines of C; everything else is Zexi.
+
+extern "C" fn zxtx_find(hay: &[u8], needle: &[u8], from: usize) -> i64;
+extern "C" fn zxtx_upper(s: &[u8]) -> String;
+extern "C" fn zxtx_lower(s: &[u8]) -> String;
 
 // find_bytes is the byte offset of the first occurrence of `needle` in `hay` at
 // or after `from`, or -1. An empty needle matches at `from` when it is in range.
 // It is the primitive every search below is built on.
 pub fn find_bytes(hay: &[u8], needle: &[u8], from: usize) -> i64 {
-    if from > hay.len() {
-        return -1;
-    }
-    let n = needle.len();
-    if n == 0 {
-        return from as i64;
-    }
-    if n > hay.len() {
-        return -1;
-    }
-    let mut i: usize = from;
-    while i + n <= hay.len() {
-        if match_at(hay, needle, i) {
-            return i as i64;
-        }
-        i += 1;
-    }
-    return -1;
+    return zxtx_find(hay, needle, from);
 }
 
 // match_at reports whether `needle` sits at byte offset `at` in `hay`.
@@ -107,36 +95,12 @@ pub fn shout(s: str) -> String {
 
 // to_upper returns an ASCII-uppercased copy of `s`.
 pub fn to_upper(s: str) -> String {
-    let hay = s.as_bytes();
-    let mut out = String::with_capacity(hay.len());
-    let mut i: usize = 0;
-    while i < hay.len() {
-        let b = hay[i];
-        if b >= 97 && b <= 122 {
-            out.push_byte(b - 32);
-        } else {
-            out.push_byte(b);
-        }
-        i += 1;
-    }
-    return out;
+    return zxtx_upper(s.as_bytes());
 }
 
 // to_lower returns an ASCII-lowercased copy of `s`.
 pub fn to_lower(s: str) -> String {
-    let hay = s.as_bytes();
-    let mut out = String::with_capacity(hay.len());
-    let mut i: usize = 0;
-    while i < hay.len() {
-        let b = hay[i];
-        if b >= 65 && b <= 90 {
-            out.push_byte(b + 32);
-        } else {
-            out.push_byte(b);
-        }
-        i += 1;
-    }
-    return out;
+    return zxtx_lower(s.as_bytes());
 }
 
 // index_of returns the byte offset of the first occurrence of `sub` in `s`,
@@ -397,15 +361,11 @@ pub fn split(s: str, sep: str) -> Vec<String> {
     while !done {
         let at = find_bytes(hay, needle, pos);
         if at < 0 {
-            let mut part = String::new();
-            part.push_bytes(hay[pos..hay.len()]);
-            out.push(part);
+            out.push(String::from_bytes(hay[pos..hay.len()]));
             done = true;
         } else {
             let start = at as usize;
-            let mut part = String::new();
-            part.push_bytes(hay[pos..start]);
-            out.push(part);
+            out.push(String::from_bytes(hay[pos..start]));
             pos = start + needle.len();
         }
     }
@@ -435,19 +395,15 @@ pub fn lines(s: str) -> Vec<String> {
 // a trailing newline is not counted.
 pub fn count_lines(s: str) -> usize {
     let bytes = s.as_bytes();
+    let newline = "\n".as_bytes();
     let mut n: usize = 0;
-    let mut i: usize = 0;
-    while i < bytes.len() {
-        if bytes[i] == 10 {
-            n += 1;
-        }
-        i += 1;
+    let mut at = find_bytes(bytes, newline, 0);
+    while at >= 0 {
+        n += 1;
+        at = find_bytes(bytes, newline, (at as usize) + 1);
     }
     return n;
 }
-
-// count_words counts runs of non-whitespace bytes, using ASCII whitespace
-// (space, tab, newline, carriage return, vertical tab, form feed).
 pub fn count_words(s: str) -> usize {
     let bytes = s.as_bytes();
     let mut n: usize = 0;
@@ -466,3 +422,61 @@ pub fn count_words(s: str) -> usize {
     }
     return n;
 }
+
+c """
+#include <stdint.h>
+#include <string.h>
+#ifdef __SSE2__
+/* GCC/Clang vector extensions, which need no <emmintrin.h>. */
+typedef char zxtx_v16 __attribute__((vector_size(16)));
+#endif
+
+/* Bytes, not C strings: both slices may hold NULs. With SSE2, sixteen start
+ * positions at once are filtered on the needle's first and last bytes, so
+ * memcmp only runs on likely matches. */
+int64_t zxtx_find(zx_slice_u8 hay, zx_slice_u8 needle, size_t from) {
+    if (from > hay.len) return -1;
+    size_t n = needle.len;
+    if (n == 0) return (int64_t)from;
+    if (n > hay.len - from) return -1;
+    const uint8_t *h = hay.ptr, *nd = needle.ptr;
+    if (n == 1) {
+        const uint8_t *p = (const uint8_t *)memchr(h + from, nd[0], hay.len - from);
+        return p ? (int64_t)(p - h) : -1;
+    }
+    size_t i = from, end = hay.len - n + 1; /* start positions [i, end) */
+#ifdef __SSE2__
+    zxtx_v16 first = (zxtx_v16){0} + (char)nd[0], last = (zxtx_v16){0} + (char)nd[n - 1];
+    for (; end - i >= 16; i += 16) {
+        zxtx_v16 a, b;
+        memcpy(&a, h + i, 16);
+        memcpy(&b, h + i + n - 1, 16);
+        unsigned mask = (unsigned)__builtin_ia32_pmovmskb128((zxtx_v16)((a == first) & (b == last)));
+        for (; mask; mask &= mask - 1) {
+            size_t at = i + (size_t)__builtin_ctz(mask);
+            if (memcmp(h + at + 1, nd + 1, n - 1) == 0) return (int64_t)at;
+        }
+    }
+#endif
+    while (i < end) {
+        const uint8_t *p = (const uint8_t *)memchr(h + i, nd[0], end - i);
+        if (!p) return -1;
+        if (memcmp(p + 1, nd + 1, n - 1) == 0) return (int64_t)(p - h);
+        i = (size_t)(p - h) + 1;
+    }
+    return -1;
+}
+
+static zx_String zxtx_fold(zx_slice_u8 s, uint8_t lo, uint8_t delta) {
+    zx_String r = zx_string_with_capacity(s.len);
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t b = s.ptr[i];
+        r.ptr[i] = (char)(uint8_t)(b + ((uint8_t)(b - lo) < 26 ? delta : 0));
+    }
+    r.ptr[s.len] = 0;
+    r.len = s.len;
+    return r;
+}
+zx_String zxtx_upper(zx_slice_u8 s) { return zxtx_fold(s, 'a', (uint8_t)-32); }
+zx_String zxtx_lower(zx_slice_u8 s) { return zxtx_fold(s, 'A', 32); }
+"""

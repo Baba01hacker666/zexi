@@ -2,8 +2,8 @@
 // https://pkg.go.dev/path/filepath
 //
 // String manipulation and stat(2) both live in C here, so Zexi gets Go-like
-// path helpers without growing the language. Every function that returns a
-// path writes into a caller-owned 8 KiB buffer and yields its length.
+// path helpers without growing the language. Functions that return a path
+// return an owned String of exactly the needed size.
 //
 //     use path;
 //
@@ -15,55 +15,23 @@
 //         0
 //     }
 
-extern "C" fn zxpa_join(a: str, b: str, out: &mut [u8; 8192]) -> i64;
-extern "C" fn zxpa_base(p: str, out: &mut [u8; 8192]) -> i64;
-extern "C" fn zxpa_dir(p: str, out: &mut [u8; 8192]) -> i64;
-extern "C" fn zxpa_ext(p: str, out: &mut [u8; 8192]) -> i64;
-extern "C" fn zxpa_clean(p: str, out: &mut [u8; 8192]) -> i64;
-extern "C" fn zxpa_realpath(p: str, out: &mut [u8; 8192]) -> i64;
+extern "C" fn zxpa_join(a: str, b: str) -> String;
+extern "C" fn zxpa_base(p: str) -> String;
+extern "C" fn zxpa_dir(p: str) -> String;
+extern "C" fn zxpa_ext(p: str) -> String;
+extern "C" fn zxpa_clean(p: str) -> String;
+extern "C" fn zxpa_realpath(p: str) -> String;
 extern "C" fn zxpa_exists(p: str) -> i32;
 extern "C" fn zxpa_is_dir(p: str) -> i32;
 extern "C" fn zxpa_is_file(p: str) -> i32;
 extern "C" fn zxpa_walk(root: str, cb: fn(str, i32) -> i32) -> i32;
 
-// from_buf builds the String C just wrote.
-fn from_buf(buf: &[u8; 8192], n: i64) -> String {
-    let mut s = String::new();
-    if n > 0 {
-        s.push_bytes(buf[0..n as usize]);
-    }
-    return s;
-}
-
-pub fn join(a: str, b: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_join(a, b, &mut buf));
-}
-
-pub fn base(p: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_base(p, &mut buf));
-}
-
-pub fn dir(p: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_dir(p, &mut buf));
-}
-
-pub fn ext(p: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_ext(p, &mut buf));
-}
-
-pub fn clean(p: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_clean(p, &mut buf));
-}
-
-pub fn realpath(p: str) -> String {
-    let mut buf: [u8; 8192] = [0; 8192];
-    return from_buf(&buf, zxpa_realpath(p, &mut buf));
-}
+pub fn join(a: str, b: str) -> String { return zxpa_join(a, b); }
+pub fn base(p: str) -> String { return zxpa_base(p); }
+pub fn dir(p: str) -> String { return zxpa_dir(p); }
+pub fn ext(p: str) -> String { return zxpa_ext(p); }
+pub fn clean(p: str) -> String { return zxpa_clean(p); }
+pub fn realpath(p: str) -> String { return zxpa_realpath(p); }
 
 pub fn exists(p: str) -> bool { return zxpa_exists(p) == 1; }
 pub fn is_dir(p: str) -> bool { return zxpa_is_dir(p) == 1; }
@@ -85,66 +53,63 @@ c """
 #include <dirent.h>
 #include <stdbool.h>
 
-#define ZXPA_BYTES(a) ((char *)((a)->e))
 #define ZXPA_CAP 8192
 
-static int64_t zxpa_put(zx_arr8192_u8 *out, const char *s) {
-    if (!s) return 0;
-    size_t n = strlen(s);
-    if (n >= ZXPA_CAP) n = ZXPA_CAP - 1;
-    memcpy(ZXPA_BYTES(out), s, n);
-    ZXPA_BYTES(out)[n] = 0;
-    return (int64_t)n;
+/* An owned copy of s[0..n]; empty results need no buffer. */
+static zx_String zxpa_str(const char *s, size_t n) {
+    if (n == 0) return zx_string_new();
+    zx_String r = zx_string_with_capacity(n);
+    memcpy(r.ptr, s, n);
+    r.ptr[n] = 0;
+    r.len = n;
+    return r;
 }
 
-int64_t zxpa_join(const char *a, const char *b, zx_arr8192_u8 *out) {
-    if (!a || !b) return 0;
-    if (b[0] == '/') return zxpa_put(out, b);
+zx_String zxpa_join(const char *a, const char *b) {
+    size_t lb = strlen(b);
+    if (b[0] == '/') return zxpa_str(b, lb);
     size_t la = strlen(a);
-    const char *sep = (la > 0 && a[la - 1] == '/') ? "" : "/";
-    char tmp[ZXPA_CAP];
-    snprintf(tmp, sizeof(tmp), "%s%s%s", a, sep, b);
-    return zxpa_put(out, tmp);
+    zx_String r = zx_string_with_capacity(la + lb + 1);
+    zx_string_push_mem(&r, a, la);
+    if (la == 0 || a[la - 1] != '/') zx_string_push_byte(&r, '/');
+    zx_string_push_mem(&r, b, lb);
+    return r;
 }
 
-int64_t zxpa_base(const char *p, zx_arr8192_u8 *out) {
-    if (!p || !*p) return zxpa_put(out, ".");
+zx_String zxpa_base(const char *p) {
+    if (!*p) return zxpa_str(".", 1);
     size_t n = strlen(p);
     while (n > 1 && p[n - 1] == '/') n--;
     const char *slash = strrchr(p, '/');
-    if (!slash || slash == p + n - 1) {
-        char tmp[ZXPA_CAP];
-        snprintf(tmp, sizeof(tmp), "%.*s", (int)n, p);
-        return zxpa_put(out, tmp);
-    }
-    return zxpa_put(out, slash + 1);
+    if (!slash || slash == p + n - 1) return zxpa_str(p, n);
+    return zxpa_str(slash + 1, strlen(slash + 1));
 }
 
-int64_t zxpa_dir(const char *p, zx_arr8192_u8 *out) {
-    if (!p) return zxpa_put(out, ".");
+zx_String zxpa_dir(const char *p) {
     const char *slash = strrchr(p, '/');
-    if (!slash) return zxpa_put(out, ".");
-    if (slash == p) return zxpa_put(out, "/");
-    char tmp[ZXPA_CAP];
-    snprintf(tmp, sizeof(tmp), "%.*s", (int)(slash - p), p);
-    return zxpa_put(out, tmp);
+    if (!slash) return zxpa_str(".", 1);
+    if (slash == p) return zxpa_str("/", 1);
+    return zxpa_str(p, (size_t)(slash - p));
 }
 
-int64_t zxpa_ext(const char *p, zx_arr8192_u8 *out) {
-    if (!p) return 0;
+zx_String zxpa_ext(const char *p) {
     const char *slash = strrchr(p, '/');
     const char *start = slash ? slash + 1 : p;
     const char *dot = strrchr(start, '.');
-    if (!dot || dot == start) return 0;
-    return zxpa_put(out, dot);
+    if (!dot || dot == start) return zx_string_new();
+    return zxpa_str(dot, strlen(dot));
 }
 
-/* Lexical Clean: collapse repeated slashes, drop "." and resolve "..". */
-int64_t zxpa_clean(const char *p, zx_arr8192_u8 *out) {
-    if (!p || !*p) return zxpa_put(out, ".");
-    char parts[ZXPA_CAP];
-    size_t used = 0;
+/* Lexical Clean: collapse repeated slashes, drop "." and resolve "..".
+ * A ".." with nothing left to remove is dropped, also in relative paths. The
+ * result is never longer than the input, so it is built in place. */
+zx_String zxpa_clean(const char *p) {
+    if (!*p) return zxpa_str(".", 1);
+    zx_String r = zx_string_with_capacity(strlen(p));
     int absolute = (p[0] == '/');
+    if (absolute) r.ptr[0] = '/';
+    char *parts = r.ptr + absolute;
+    size_t used = 0;
     const char *cur = p;
     while (*cur) {
         while (*cur == '/') cur++;
@@ -153,30 +118,29 @@ int64_t zxpa_clean(const char *p, zx_arr8192_u8 *out) {
         size_t len = (size_t)(cur - start);
         if (len == 0 || (len == 1 && start[0] == '.')) continue;
         if (len == 2 && start[0] == '.' && start[1] == '.') {
-            size_t j = used;
-            while (j > 0 && parts[j - 1] != '/') j--;
-            if (j > 0) used = j - 1; else used = 0;
+            while (used > 0 && parts[used - 1] != '/') used--;
+            if (used > 0) used--;
             continue;
         }
-        if (used > 0 && parts[used - 1] != '/') parts[used++] = '/';
-        if (used + len >= ZXPA_CAP) break;
+        if (used > 0) parts[used++] = '/';
         memcpy(parts + used, start, len);
         used += len;
     }
-    if (used == 0) return zxpa_put(out, absolute ? "/" : ".");
-    char tmp[ZXPA_CAP];
-    size_t at = 0;
-    if (absolute) tmp[at++] = '/';
-    memcpy(tmp + at, parts, used);
-    tmp[at + used] = 0;
-    return zxpa_put(out, tmp);
+    r.len = (size_t)absolute + used;
+    if (r.len == 0) {
+        r.ptr[0] = '.';
+        r.len = 1;
+    }
+    r.ptr[r.len] = 0;
+    return r;
 }
 
-int64_t zxpa_realpath(const char *p, zx_arr8192_u8 *out) {
-    if (!p) return 0;
-    char buf[ZXPA_CAP];
-    if (!realpath(p, buf)) return 0;
-    return zxpa_put(out, buf);
+zx_String zxpa_realpath(const char *p) {
+    char *full = realpath(p, NULL);
+    if (!full) return zx_string_new();
+    zx_String r = zxpa_str(full, strlen(full));
+    free(full);
+    return r;
 }
 
 static int zxpa_kind(const char *p, int want_dir) {
@@ -199,36 +163,34 @@ typedef int32_t (*zxpa_fn2)(void *, const char *, int32_t);
 #define ZXPA_CALL2(p, path, isdir) \
     (((zxpa_fn2)((zxpa_closure *)(p))->fn)((void *)(p), (path), (isdir)))
 
-static void *g_walk_cb = NULL;
-static int g_walk_stop = 0;
-
 static int zxpa_isdir_path(const char *p) {
     struct stat st;
     return (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
 }
 
-static void zxpa_walk_dir(const char *dir) {
+/* Returns 1 once the callback asks to stop. The callback is passed down, so it
+ * may itself call walk. */
+static int zxpa_walk_dir(const char *dir, void *cb) {
     DIR *d = opendir(dir);
-    if (!d) return;
+    if (!d) return 0;
+    int stop = 0;
     struct dirent *e;
-    while ((e = readdir(d)) != NULL && !g_walk_stop) {
+    while (!stop && (e = readdir(d)) != NULL) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         char full[ZXPA_CAP];
         snprintf(full, sizeof(full), "%s/%s", dir, e->d_name);
         int isdir = zxpa_isdir_path(full);
-        if (ZXPA_CALL2(g_walk_cb, full, isdir) != 0) { g_walk_stop = 1; break; }
-        if (isdir) zxpa_walk_dir(full);
+        if (ZXPA_CALL2(cb, full, isdir) != 0) stop = 1;
+        else if (isdir) stop = zxpa_walk_dir(full, cb);
     }
     closedir(d);
+    return stop;
 }
 
 int32_t zxpa_walk(const char *root, void *cb) {
     if (!root || !cb) return 0;
-    g_walk_cb = cb;
-    g_walk_stop = 0;
     int isdir = zxpa_isdir_path(root);
-    if (ZXPA_CALL2(g_walk_cb, root, isdir) == 0 && isdir) zxpa_walk_dir(root);
-    g_walk_cb = NULL;
-    return g_walk_stop ? 1 : 0;
+    if (ZXPA_CALL2(cb, root, isdir) != 0 || !isdir) return 0;
+    return zxpa_walk_dir(root, cb);
 }
 """

@@ -38,9 +38,10 @@ fn main() -> i32 {
     };
     let r = Reader::from_fd(fd);
     loop {
-        let line = r.read_line();
-        if line.len() == 0 { break; }
-        println(line);
+        match r.next_line() {
+            Some(line) => println(line),
+            None => break,
+        }
     }
     r.close();
     sys::close_fd(fd);
@@ -48,10 +49,12 @@ fn main() -> i32 {
 }
 ```
 
-`Reader` keeps an 8 KiB window in C. `read_line` returns the next line without
-`\n` (and without a preceding `\r`), an empty `String` only at EOF.
-`read_bytes(buf, cap)` reads through the buffer first, and `buffered()` reports
-what is still cached. The reader does not own the descriptor — close both.
+`Reader` keeps an 8 KiB window in C. `next_line` returns the next line, however
+long, without its `\n` or `\r\n`, and `None` at end of file. `read_line` is the
+same but returns an empty `String` at end of file, which an empty line also
+does. `read_bytes(buf, cap)` hands out buffered data first, reading only when
+there is none, and `buffered()` reports what is still cached. The reader does
+not own the descriptor — close both.
 
 ## 24.2 `process`
 
@@ -68,17 +71,20 @@ fn main() -> i32 {
 }
 ```
 
-C builds the `argv`, forks, wires two pipes, `execvp`s, drains stdout and
-stderr, and `waitpid`s. `output()` returns an `Output` with `status`, `stdout`
-and `stderr`. Streams are capped at 8192 bytes each; at most 63 arguments are
-kept; status `-1` means the program could not be started. This is the C bridge
-used the other way around — C is now the implementation layer, not the API.
+C builds the `argv`, forks, wires two pipes, `execvp`s, reads stdout and stderr
+together with `poll`, and `waitpid`s. `output()` returns an `Output` with
+`status`, `stdout` and `stderr`. Each stream keeps its first 8192 bytes; at most
+63 arguments are kept; status `-1` means the program could not be started or was
+killed by a signal. This is the C bridge used the other way around — C is now
+the implementation layer, not the API.
 
 ## 24.3 `path`
 
 `join`, `base`, `dir`, `ext`, `clean`, `realpath`, `exists`, `is_dir` and
-`is_file`, all C-backed. `clean` is lexical (Go `filepath.Clean` semantics:
-collapse `//`, drop `.`, resolve `..`). Results are capped at 8192 bytes.
+`is_file`, all C-backed. `clean` is lexical, like Go's `filepath.Clean`
+(collapse `//`, drop `.`, resolve `..`), except that a `..` with nothing to
+remove is dropped even in a relative path: `clean("../x")` is `"x"`. `base`
+and `dir` are not cleaned first; `base("a/b/")` is `""`.
 
 ```zx
 use path;
@@ -203,9 +209,10 @@ fn main() -> i32 {
 ## 24.7 `csv` and `strconv`
 
 `csv::parse_line` returns a `Vec<String>` of unescaped fields (doubled quotes
-collapse), and `csv::write(&fields)` quotes fields containing a comma, quote,
-newline or surrounding space. Both stream one record at a time, so a CSV file
-can be read through `bufio::Reader` line by line.
+collapse; a trailing comma yields a last empty field, as in Go), and
+`csv::write(&fields)` quotes fields containing a comma, quote, newline or
+surrounding space. Both work one record at a time, so a CSV file can be read
+through `bufio::Reader` line by line.
 
 ```zx
 use csv;
@@ -240,7 +247,8 @@ fn main() -> i32 {
 ```
 
 `url::parse` returns a `Url` with `scheme`, `host`, `port`, `path`, `query` and
-`fragment` fields. `query_get`, `encode` and `decode` handle percent escapes
+`fragment` fields. The fragment is split off first, so a `?` after `#` is part
+of the fragment. `query_get`, `encode` and `decode` handle percent escapes
 (plus decodes to a space, like HTML form values). IPv6 literals are not split
 out of the host.
 
@@ -265,8 +273,9 @@ types, neither is `Copy` or thread-safe on its own — guard a shared handle wit
 
 - Every module carries its own C; none adds a driver-side C blob or a linker
   flag. This keeps the self-extension promise in docs/17 intact.
-- A C-backed module is bounded by its fixed buffers and by the C ABI: paths and
-  captured output are capped at 8192 bytes, formatted time at 256.
+- Some C-backed modules are bounded by fixed buffers: for example, captured
+  process output and CSV fields are capped at 8192 bytes, formatted time at
+  256.
 - Errors are reported as empty strings, `false`, or `-1` rather than Zexi
   `Result` values. Wrapping them in `Result` is a small Zexi-level change when a
   program wants richer errors; the C stays simple.
