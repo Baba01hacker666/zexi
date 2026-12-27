@@ -6,8 +6,11 @@ package driver
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +53,11 @@ type Options struct {
 	// Jobs is how many translation units to compile in parallel (0 picks
 	// automatically; 1 forces the single-file path).
 	Jobs int
+	// ObjCacheDir, when set, caches compiled translation units by content:
+	// a unit whose header, source, flags, and C compiler are unchanged is
+	// linked from its stored object instead of being recompiled. Empty
+	// disables it. Only multi-unit builds use it.
+	ObjCacheDir string
 	// Pthreads adds -pthread to the C compiler command line. The driver sets
 	// it automatically when the program imports `thread`.
 	Pthreads bool
@@ -362,7 +370,11 @@ func splitJobs(opts Options, fns int) int {
 		if fns < 64 {
 			return 1
 		}
-		n = min(runtime.NumCPU(), 8)
+		// Units are also the unit of incremental rebuild: an edit recompiles
+		// only the units that hold the changed functions. At least 8 units keep
+		// that to a fraction of the program even on small machines; more CPUs
+		// than that still get their own units, up to 16.
+		n = min(max(runtime.NumCPU(), 8), 16)
 	}
 	if n < 1 {
 		n = 1
@@ -532,14 +544,30 @@ func CompileUnits(header string, units []string, outPath string, opts Options) e
 	objs := make([]string, len(units))
 	errs := make([]string, len(units))
 	var wg sync.WaitGroup
+	var unitKeyPrefix string
+	if opts.ObjCacheDir != "" {
+		// The salt uses the stable flags, not `base`: `base` carries the
+		// per-build temp directory, which would change the key every time.
+		unitKeyPrefix = objCacheSalt(cc, commonCFlags(opts), header)
+	}
 	for i, src := range units {
+		objs[i] = filepath.Join(dir, fmt.Sprintf("unit%d.o", i))
+		var cached, key string
+		if unitKeyPrefix != "" {
+			key = unitObjKey(unitKeyPrefix, src)
+			cached = filepath.Join(opts.ObjCacheDir, key)
+			if st, err := os.Stat(cached); err == nil && st.Mode().IsRegular() {
+				// Reuse the stored object; the link reads it, never writes it.
+				objs[i] = cached
+				continue
+			}
+		}
 		cfile := filepath.Join(dir, fmt.Sprintf("unit%d.c", i))
 		if err := os.WriteFile(cfile, []byte("#include \"zexi_gen.h\"\n"+src), 0o644); err != nil {
 			return fmt.Errorf("writing unit: %w", err)
 		}
-		objs[i] = filepath.Join(dir, fmt.Sprintf("unit%d.o", i))
 		wg.Add(1)
-		go func(i int) {
+		go func(i int, key string) {
 			defer wg.Done()
 			args := append(append([]string{}, base...), "-c", cfile, "-o", objs[i])
 			var stderr bytes.Buffer
@@ -547,8 +575,12 @@ func CompileUnits(header string, units []string, outPath string, opts Options) e
 			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
 				errs[i] = fmt.Sprintf("compiling unit %d (%s): %v\n%s", i, cfile, err, stderr.String())
+				return
 			}
-		}(i)
+			if key != "" {
+				publishObject(objs[i], filepath.Join(opts.ObjCacheDir, key))
+			}
+		}(i, key)
 	}
 	wg.Wait()
 	for _, e := range errs {
@@ -635,5 +667,59 @@ func optFlag(level string) string {
 		return "-O" + level
 	default:
 		return "-O2"
+	}
+}
+
+// objCacheSalt hashes what every unit of one build shares: the compiler's
+// identity, the flags, and the generated header. A unit's object depends on all
+// three, so the salt is folded into each unit's key.
+func objCacheSalt(cc string, flags []string, header string) string {
+	h := sha256.New()
+	io.WriteString(h, "zexi-obj-v1\x00"+cc+"\x00")
+	if p, err := exec.LookPath(cc); err == nil {
+		if st, err := os.Stat(p); err == nil {
+			fmt.Fprintf(h, "ccstat=%d\x00%d\x00", st.Size(), st.ModTime().UnixNano())
+		}
+	}
+	for _, f := range flags {
+		io.WriteString(h, f+"\x00")
+	}
+	io.WriteString(h, "header\x00")
+	io.WriteString(h, header)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// unitObjKey is the cache name for one unit's object: the shared salt plus the
+// unit's own text. The unit's file wrapper is constant, so it is not hashed.
+func unitObjKey(salt, src string) string {
+	h := sha256.New()
+	io.WriteString(h, salt+"\x00unit\x00"+src)
+	return "obj-" + hex.EncodeToString(h.Sum(nil))
+}
+
+// publishObject stores a freshly compiled object in the cache via a temporary
+// name and a rename, so a concurrent reader never sees a partial file. Failure
+// only loses the cache entry, never the build.
+func publishObject(src, dst string) {
+	in, err := os.Open(src)
+	if err != nil {
+		return
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "obj-*.tmp")
+	if err != nil {
+		return
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return
+	}
+	if err := os.Rename(tmp.Name(), dst); err != nil {
+		os.Remove(tmp.Name())
 	}
 }

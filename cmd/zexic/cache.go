@@ -12,8 +12,9 @@ package main
 //
 // The store lives outside the project tree, in the OS cache directory
 // (`$XDG_CACHE_HOME/zexi`, overridable by `ZEXI_CACHE_DIR`), one namespace per
-// command: `check` caches the type-check verdict, `build` and `run` cache the
-// produced binary. A key hashes the compiler version, the options that change
+// command: `check` caches the type-check verdict, `build` and `run` share one
+// namespace holding the produced binary, and `obj` holds compiled translation
+// units so an edit recompiles only the units it touches. A key hashes the compiler version, the options that change
 // meaning (optimization level, backend, project root, overlay), every source
 // file the loader read (entry points, imports, `mod` files), and — for `build`
 // and `run`, which actually invoke the C toolchain — the C compiler's identity.
@@ -38,6 +39,9 @@ import (
 // cacheKeep is how many entries are retained per cache kind. The caches are
 // convenience speedups, not build-artifact stores, so they stay small.
 const cacheKeep = 32
+
+// objCacheKeep bounds the per-unit object store (see objCacheDir).
+const objCacheKeep = 512
 
 // cacheRoot returns the directory for one cache kind ("check", "build", or
 // "run"). ZEXI_CACHE_DIR overrides the OS cache location (useful for tests and
@@ -172,7 +176,9 @@ func programKey(files, includes []string, opts driver.Options, withToolchain boo
 
 // runCacheDir and runCacheKey preserve the earlier run-cache surface, now
 // backed by the shared cache. They keep existing callers working unchanged.
-func runCacheDir() (string, bool) { return cacheRoot("run") }
+// `run` and `build` produce the same binary under the same key, so they share
+// one namespace: a `build` makes the next `run` instant, and vice versa.
+func runCacheDir() (string, bool) { return cacheRoot("build") }
 
 // runCacheKey is the full binary identity: every source input plus the C
 // toolchain. Equivalent to programKey(files, includes, opts, true).
@@ -249,8 +255,23 @@ func copyFile(src, dst string) error {
 	return out.Close()
 }
 
+// objCacheDir is the per-unit object store used by multi-unit `build`/`run`.
+// Object files are small and a build produces several, so it has its own,
+// larger retention limit.
+func objCacheDir() string {
+	d, ok := cacheRoot("obj")
+	if !ok {
+		return ""
+	}
+	pruneCacheKeep(d, objCacheKeep)
+	return d
+}
+
 // pruneCache removes all but the newest cacheKeep entries.
-func pruneCache(dir string) {
+func pruneCache(dir string) { pruneCacheKeep(dir, cacheKeep) }
+
+// pruneCacheKeep removes all but the newest keep entries.
+func pruneCacheKeep(dir string, keep int) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -270,11 +291,11 @@ func pruneCache(dir string) {
 		}
 		files = append(files, entry{filepath.Join(dir, e.Name()), info.ModTime()})
 	}
-	if len(files) <= cacheKeep {
+	if len(files) <= keep {
 		return
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
-	for _, f := range files[cacheKeep:] {
+	for _, f := range files[keep:] {
 		_ = os.Remove(f.path)
 	}
 }

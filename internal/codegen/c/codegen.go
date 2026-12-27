@@ -15,6 +15,7 @@ package c
 
 import (
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,10 @@ type gen struct {
 	w    *writer
 	opts Options
 	tmp  int
+	// tmpPrefix namespaces temporaries. Inside a function it is derived from
+	// the function's name and the counter restarts, so a function's C text
+	// does not depend on how many temporaries earlier functions used.
+	tmpPrefix string
 	// argPre/argPost hold the declarations and destructors owed by the call
 	// arguments currently being built. `cstr(<computed String>)` binds a
 	// temporary: its declaration has to sit before the call (so the pointer
@@ -242,8 +247,8 @@ func GenerateSplit(info *sema.Info, opts Options, n int) (string, []string, erro
 	for i := range writers {
 		writers[i] = &writer{}
 	}
-	for i, fn := range fns {
-		g.w = writers[i%n]
+	for _, fn := range fns {
+		g.w = writers[unitOf(fn, n)]
 		g.funcDef(fn)
 	}
 	// The char printer is discovered while emitting bodies; each unit gets
@@ -261,8 +266,27 @@ func GenerateSplit(info *sema.Info, opts Options, n int) (string, []string, erro
 	return header, units, nil
 }
 
+// unitOf assigns a function to a translation unit by hashing its name, not by
+// its position in the program. Positional assignment reshuffles every later
+// function whenever one is added or removed, which would invalidate every
+// unit's cached object; a name hash keeps each function in the same unit.
+func unitOf(fn *sema.Fn, n int) int {
+	h := fnv.New32a()
+	h.Write([]byte(funcName(fn)))
+	return int(h.Sum32() % uint32(n))
+}
+
+// fnTmpPrefix is the temporary-name prefix for one function's body. Temporaries
+// are function-local C names, so a per-function prefix only has to be stable,
+// and a 64-bit name hash makes accidental clashes irrelevant in practice.
+func fnTmpPrefix(fn *sema.Fn) string {
+	h := fnv.New64a()
+	h.Write([]byte(funcName(fn)))
+	return fmt.Sprintf("zx__%016x_t", h.Sum64())
+}
+
 func newGen(info *sema.Info, opts Options) *gen {
-	g := &gen{info: info, w: &writer{}, opts: opts, counts: map[string]int{}, arrays: map[string]*types.Type{}, arrSeen: map[string]bool{}, vecs: map[string]*types.Type{}, vecSeen: map[string]bool{}, slices: map[string]*types.Type{}, sliceSeen: map[string]bool{}, maps: map[string]*types.Type{}, mapSeen: map[string]bool{}, hashSeen: map[string]bool{}, dropSeen: map[string]bool{}, externNames: map[string]bool{}}
+	g := &gen{info: info, w: &writer{}, opts: opts, tmpPrefix: "zx__t", counts: map[string]int{}, arrays: map[string]*types.Type{}, arrSeen: map[string]bool{}, vecs: map[string]*types.Type{}, vecSeen: map[string]bool{}, slices: map[string]*types.Type{}, sliceSeen: map[string]bool{}, maps: map[string]*types.Type{}, mapSeen: map[string]bool{}, hashSeen: map[string]bool{}, dropSeen: map[string]bool{}, externNames: map[string]bool{}}
 	g.used = info.ReachedFns()
 	g.lambdas = map[*ast.LambdaExpr]int{}
 	for i, l := range info.ClosureOrd {
@@ -1414,7 +1438,9 @@ func (g *gen) funcDef(fn *sema.Fn) {
 	ret := fn.Ret
 	savedRet := g.ret
 	g.ret = ret
-	defer func() { g.ret = savedRet }()
+	savedTmp, savedPrefix := g.tmp, g.tmpPrefix
+	g.tmp, g.tmpPrefix = 0, fnTmpPrefix(fn)
+	defer func() { g.ret = savedRet; g.tmp, g.tmpPrefix = savedTmp, savedPrefix }()
 	retC := ctype(ret)
 	if fn.Name == "main" {
 		ret = types.I32T // C's main returns int
@@ -5204,7 +5230,7 @@ func (g *gen) popScope() {
 // cannot collide with locals.
 func (g *gen) tmpName() string {
 	g.tmp++
-	return fmt.Sprintf("zx__t%d", g.tmp)
+	return fmt.Sprintf("%s%d", g.tmpPrefix, g.tmp)
 }
 
 // --- drop frames ----------------------------------------------------------

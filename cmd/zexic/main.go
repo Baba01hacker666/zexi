@@ -432,6 +432,9 @@ func cmdBuild(c cli) int {
 		}
 	}
 
+	if !c.noCache {
+		opts.ObjCacheDir = objCacheDir()
+	}
 	em := diag.NewEmitter()
 	out, ok := driver.BuildFiles(paths, c.out, opts, em)
 	if !ok {
@@ -499,6 +502,9 @@ func cmdRun(c cli) int {
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	out := filepath.Join(dir, driver.DefaultOutput(paths[0]))
+	if !c.noCache {
+		opts.ObjCacheDir = objCacheDir()
+	}
 	if _, ok := driver.BuildFiles(paths, out, opts, em); !ok {
 		renderDiags(c, em, emFileID(em))
 		return 1
