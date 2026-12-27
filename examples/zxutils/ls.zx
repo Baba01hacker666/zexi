@@ -23,7 +23,7 @@ pub fn run(target: str) -> i32 {
                 return 0;
             }
             Err(e) => {
-                common::report_io("ls", e);
+                common::report_file("ls", target, e);
                 return 1;
             }
         }
@@ -33,6 +33,6 @@ pub fn run(target: str) -> i32 {
         println(target);
         return 0;
     }
-    common::report("ls", "no such file or directory");
+    common::report_file("ls", target, IoError::NotFound);
     return 1;
 }

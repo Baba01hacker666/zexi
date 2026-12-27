@@ -95,9 +95,10 @@ pub fn error_of(code: i32) -> IoError {
 pub fn message(e: IoError) -> String {
     match e {
         IoError::Interrupted => String::from("interrupted"),
-        IoError::NotFound => String::from("not found"),
-        IoError::Permission => String::from("permission denied"),
-        IoError::IsDir => String::from("is a directory"),
+        // The system's own wording, as other tools print it.
+        IoError::NotFound => String::from(error_string(2)),
+        IoError::Permission => String::from(error_string(13)),
+        IoError::IsDir => String::from(error_string(21)),
         IoError::TooLarge => String::from("file too large"),
         IoError::Eof => String::from("end of file"),
         IoError::Other(code) => String::from(error_string(code)),

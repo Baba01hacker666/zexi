@@ -55,10 +55,17 @@ pub fn str(v: &mut Vec<String>) {
     zxs_str(v);
 }
 
+#[link("pthread")]
 c """
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdbool.h>
+#include <unistd.h>
 
 /* A Zexi function value is a closure record whose second word is the code
  * pointer; the code receives the record as its first argument. */
@@ -120,9 +127,93 @@ static int zxs_str_cmp(const void *a, const void *b) {
     return (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
 }
 
+/* Byte order, shorter prefix first: the same order as zxs_str_cmp. */
+static inline int zxs_str_lt(const zx_String *x, const zx_String *y) {
+    size_t n = x->len < y->len ? x->len : y->len;
+    int c = n ? memcmp(x->ptr, y->ptr, n) : 0;
+    if (c) return c < 0;
+    return x->len < y->len;
+}
+
+/* One bottom-up merge pass: runs of width w in src are merged into dst. */
+static void zxs_merge_pass(const zx_String *src, zx_String *dst, size_t n, size_t w) {
+    for (size_t lo = 0; lo < n; lo += 2 * w) {
+        size_t mid = lo + w < n ? lo + w : n;
+        size_t hi = lo + 2 * w < n ? lo + 2 * w : n;
+        size_t i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+            if (zxs_str_lt(&src[j], &src[i])) dst[k++] = src[j++];
+            else dst[k++] = src[i++];
+        }
+        while (i < mid) dst[k++] = src[i++];
+        while (j < hi) dst[k++] = src[j++];
+    }
+}
+
+/* Sort one run of records in place, using tmp (the same length) as scratch. */
+static void zxs_sort_run(zx_String *a, zx_String *tmp, size_t n) {
+    zx_String *src = a, *dst = tmp;
+    for (size_t w = 1; w < n; w *= 2) {
+        zxs_merge_pass(src, dst, n, w);
+        zx_String *t = src; src = dst; dst = t;
+    }
+    if (src != a) memcpy(a, src, n * sizeof(zx_String));
+}
+
+typedef struct { zx_String *a, *tmp; size_t n; } zxs_run;
+
+static void *zxs_run_thread(void *p) {
+    zxs_run *r = (zxs_run *)p;
+    zxs_sort_run(r->a, r->tmp, r->n);
+    return NULL;
+}
+
+/* Below this many records a thread costs more than it saves. */
+#define ZXS_PAR_MIN 32768
+
+/* Sort the Vec in parallel: each CPU sorts one contiguous run, then the sorted
+ * runs are merged. The sort is stable (equal strings keep their order), and
+ * each thread touches only its own slice of the two buffers. */
 void zxs_str(zx_vec_String *v) {
     if (!v || !v->ptr || v->len < 2) return;
-    qsort(v->ptr, v->len, sizeof(zx_String), zxs_str_cmp);
+    size_t n = v->len;
+    zx_String *tmp = (zx_String *)malloc(n * sizeof(zx_String));
+    if (!tmp) {
+        qsort(v->ptr, n, sizeof(zx_String), zxs_str_cmp);
+        return;
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 8) ncpu = 8;
+    size_t parts = (n >= ZXS_PAR_MIN && ncpu > 1) ? (size_t)ncpu : 1;
+    size_t c = (n + parts - 1) / parts;
+    parts = (n + c - 1) / c;
+
+    zxs_run runs[8];
+    pthread_t threads[8];
+    int started[8] = {0};
+    for (size_t k = 0; k < parts; k++) {
+        size_t lo = k * c;
+        size_t len = lo + c <= n ? c : n - lo;
+        runs[k].a = v->ptr + lo;
+        runs[k].tmp = tmp + lo;
+        runs[k].n = len;
+    }
+    for (size_t k = 1; k < parts; k++)
+        started[k] = pthread_create(&threads[k], NULL, zxs_run_thread, &runs[k]) == 0;
+    zxs_run_thread(&runs[0]);
+    for (size_t k = 1; k < parts; k++) {
+        if (started[k]) pthread_join(threads[k], NULL);
+        else zxs_run_thread(&runs[k]); /* could not start a thread: do it here */
+    }
+
+    /* Runs start at multiples of c, so merging from width c is aligned. */
+    zx_String *src = v->ptr, *dst = tmp;
+    for (size_t w = c; w < n; w *= 2) {
+        zxs_merge_pass(src, dst, n, w);
+        zx_String *t = src; src = dst; dst = t;
+    }
+    if (src != v->ptr) memcpy(v->ptr, src, n * sizeof(zx_String));
+    free(tmp);
 }
 
 void zxs_reverse_i64(zx_slice_i64 v) {

@@ -14,7 +14,7 @@ pub fn run(path: str, use_stdin: bool) -> i32 {
                 fd = f;
             }
             Err(e) => {
-                common::report_io("uniq", e);
+                common::report_file("uniq", path, e);
                 return 1;
             }
         }

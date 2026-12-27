@@ -67,7 +67,7 @@ pub fn run(path: str, use_stdin: bool) -> i32 {
     let fd = match sys::open_read(path) {
         Ok(fd) => fd,
         Err(e) => {
-            common::report_io("wc", e);
+            common::report_file("wc", path, e);
             return 1;
         }
     };

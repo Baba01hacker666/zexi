@@ -10,7 +10,7 @@ pub fn run(path: str) -> i32 {
     let fd = match sys::open_read(path) {
         Ok(fd) => fd,
         Err(e) => {
-            common::report_io("cat", e);
+            common::report_file("cat", path, e);
             return 1;
         }
     };

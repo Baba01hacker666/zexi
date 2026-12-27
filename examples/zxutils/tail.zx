@@ -20,7 +20,7 @@ pub fn run(count: i64, path: str, use_stdin: bool) -> i32 {
                 fd = f;
             }
             Err(e) => {
-                common::report_io("tail", e);
+                common::report_file("tail", path, e);
                 return 1;
             }
         }
