@@ -168,3 +168,16 @@ growth, monomorphized generics — and whether that cost stays small.
 These are microbenchmarks with fixed sizes and one machine. They are a
 regression net and a sanity check on the "as fast as Rust" pitch, not a
 published ranking of languages. When a Zexi row loses to C, the row stays.
+
+## Line tools against GNU
+
+`run_utils_bench.py` measures the `examples/zxutils` tools (grep, sort, uniq,
+head, tail, wc, cat) against the GNU tools they imitate, on a generated
+text file of one million lines. It uses the same rules as `run_bench.py`: an
+untimed warmup, best-of-N whole-process wall time, peak RSS sampled while the
+process runs, and no ranking of a row whose output differs. `wc` is compared by
+its counts, since GNU and zxutils pad the columns differently. Results from the
+reference machine are in [`utils-results.md`](utils-results.md).
+
+    python3 bench/run_utils_bench.py                 # 1M lines, 3 timed runs
+    python3 bench/run_utils_bench.py --lines 200000  # smaller input

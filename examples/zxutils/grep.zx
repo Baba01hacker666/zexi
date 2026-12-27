@@ -1,34 +1,44 @@
 // grep: print lines containing a literal substring. Returns 0 when at least
 // one line matched, 1 when nothing matched, and 2 on an I/O error, matching the
 // usual grep exit codes.
+//
+// The input streams through a bufio::Reader into one reused line buffer, so
+// memory stays flat however large the file is. Lines keep their bytes exactly,
+// including a trailing "\r"; every printed line ends in "\n", as GNU grep's does.
 
+use bufio;
 use common;
+use sys;
 use text;
 
 pub fn run(pattern: str, path: str, use_stdin: bool) -> i32 {
-    match common::read_input(path, use_stdin) {
-        Ok(data) => {
-            let lines = text::lines(data.as_str());
-            let mut matched = false;
-            let mut i: usize = 0;
-            while i < lines.len() {
-                // A file ending in '\n' has one final empty piece; it is not a
-                // line of its own.
-                let trailing = i + 1 == lines.len() && lines[i].len() == 0;
-                if !trailing && text::contains(lines[i].as_str(), pattern) {
-                    println(lines[i].as_str());
-                    matched = true;
-                }
-                i += 1;
+    let mut fd: i32 = 0;
+    if !use_stdin {
+        match sys::open_read(path) {
+            Ok(f) => {
+                fd = f;
             }
-            if matched {
-                return 0;
+            Err(e) => {
+                common::report_io("grep", e);
+                return 2;
             }
-            return 1;
-        }
-        Err(e) => {
-            common::report_io("grep", e);
-            return 2;
         }
     }
+    let r = bufio::Reader::from_fd(fd);
+    let mut matched = false;
+    let mut line = String::new();
+    while r.read_raw_into(&mut line) != 0 {
+        if text::contains(line.as_str(), pattern) {
+            println(line.as_str());
+            matched = true;
+        }
+    }
+    r.close();
+    if !use_stdin {
+        let closed = sys::close_fd(fd);
+    }
+    if matched {
+        return 0;
+    }
+    return 1;
 }

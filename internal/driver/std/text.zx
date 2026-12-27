@@ -12,6 +12,7 @@
 extern "C" fn zxtx_find(hay: &[u8], needle: &[u8], from: usize) -> i64;
 extern "C" fn zxtx_upper(s: &[u8]) -> String;
 extern "C" fn zxtx_lower(s: &[u8]) -> String;
+extern "C" fn zxtx_compare(a: &[u8], b: &[u8]) -> i32;
 
 // find_bytes is the byte offset of the first occurrence of `needle` in `hay` at
 // or after `from`, or -1. An empty needle matches at `from` when it is in range.
@@ -215,26 +216,7 @@ pub fn trim_end(s: str) -> String {
 // compare is a lexicographic byte comparison: negative when a < b, zero when
 // equal, positive when a > b. Handy for sorting.
 pub fn compare(a: str, b: str) -> i32 {
-    let x = a.as_bytes();
-    let y = b.as_bytes();
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
-    let mut i: usize = 0;
-    while i < n {
-        if x[i] < y[i] {
-            return -1;
-        }
-        if x[i] > y[i] {
-            return 1;
-        }
-        i += 1;
-    }
-    if x.len() < y.len() {
-        return -1;
-    }
-    if x.len() > y.len() {
-        return 1;
-    }
-    return 0;
+    return zxtx_compare(a.as_bytes(), b.as_bytes());
 }
 
 // is_digit reports whether `c` is '0'..'9'.
@@ -434,6 +416,15 @@ typedef char zxtx_v16 __attribute__((vector_size(16)));
 /* Bytes, not C strings: both slices may hold NULs. With SSE2, sixteen start
  * positions at once are filtered on the needle's first and last bytes, so
  * memcmp only runs on likely matches. */
+/* Byte-wise order, shorter prefix first: memcmp compares unsigned bytes, which
+ * is what Zexi's u8 comparison means. Returns -1, 0, or 1. */
+int32_t zxtx_compare(zx_slice_u8 a, zx_slice_u8 b) {
+    size_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.ptr, b.ptr, n) : 0;
+    if (c == 0) return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
+    return c < 0 ? -1 : 1;
+}
+
 int64_t zxtx_find(zx_slice_u8 hay, zx_slice_u8 needle, size_t from) {
     if (from > hay.len) return -1;
     size_t n = needle.len;

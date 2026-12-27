@@ -1,33 +1,39 @@
-// uniq: collapse adjacent duplicate lines, like `uniq` without options.
+// uniq: collapse adjacent duplicate lines, like `uniq` without options. The
+// input streams line by line: only the previous line is kept. Every printed
+// line ends in "\n", as GNU uniq's does.
 
+use bufio;
 use common;
-use text;
+use sys;
 
 pub fn run(path: str, use_stdin: bool) -> i32 {
-    let data = match common::read_input(path, use_stdin) {
-        Ok(data) => data,
-        Err(e) => {
-            common::report_io("uniq", e);
-            return 1;
+    let mut fd: i32 = 0;
+    if !use_stdin {
+        match sys::open_read(path) {
+            Ok(f) => {
+                fd = f;
+            }
+            Err(e) => {
+                common::report_io("uniq", e);
+                return 1;
+            }
         }
-    };
-    let lines = text::lines(data.as_str());
-    let mut end = lines.len();
-    if end > 0 && lines[end - 1].len() == 0 {
-        end -= 1;
     }
-
-    let mut last: usize = 0;
+    let r = bufio::Reader::from_fd(fd);
+    let mut line = String::new();
+    let mut last = String::new();
     let mut have_last = false;
-    let mut i: usize = 0;
-    while i < end {
-        let same = have_last && text::compare(lines[last].as_str(), lines[i].as_str()) == 0;
-        if !same {
-            println(lines[i].as_str());
-            last = i;
+    while r.read_raw_into(&mut line) != 0 {
+        if !have_last || last.as_str() != line.as_str() {
+            println(line.as_str());
+            last.clear();
+            last.push_str(line.as_str());
             have_last = true;
         }
-        i += 1;
+    }
+    r.close();
+    if !use_stdin {
+        let closed = sys::close_fd(fd);
     }
     return 0;
 }
