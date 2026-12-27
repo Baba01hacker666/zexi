@@ -574,7 +574,7 @@ func optionExpr(opt, elem *types.Type, cond, val string) string {
 // original keeps ownership), while a non-place owning temporary is bound to a
 // local and dropped after the helper returns.
 func (g *gen) mapKeyArg(e ast.Expr, key *types.Type) (prelude, expr, postlude string) {
-	if key != nil && key.NeedsDrop() && !ast.IsPlace(e) {
+	if key != nil && key.NeedsDrop() && !isLvalue(e) {
 		tm := g.tmpName()
 		return ctype(key) + " " + tm + " = " + g.value(e) + "; ",
 			tm,
@@ -592,7 +592,7 @@ func (g *gen) strKeyArg(e ast.Expr) (prelude, expr, postlude string) {
 	if t == nil || t.Kind != types.StringKind {
 		return "", g.value(e), ""
 	}
-	if ast.IsPlace(e) {
+	if isLvalue(e) {
 		return "", "zx_string_as_str(&" + g.value(e) + ")", ""
 	}
 	tm := g.tmpName()

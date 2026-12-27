@@ -1656,7 +1656,7 @@ func (g *gen) stmtExpr(e ast.Expr) {
 // discard evaluates e for its side effects. If the result is a temporary that
 // owns a heap resource (e.g. an ignored `String` return value), it is freed.
 func (g *gen) discard(e ast.Expr) {
-	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && !ast.IsPlace(e) {
+	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && !isLvalue(e) {
 		tm := g.tmpName()
 		g.w.line("%s %s = %s;", ctype(t), tm, g.value(e))
 		g.w.line("zx_drop_%s(&%s);", typeMangle(t), tm)
@@ -2529,7 +2529,7 @@ func (g *gen) withStrArgs(args []ast.Expr, retType string, stringify bool, call 
 	for i, e := range args {
 		t := g.info.TypeOf(e)
 		if t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -2668,7 +2668,7 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		wantStr := i < len(wants) && wants[i] != nil && wants[i].Kind == types.Str
 		t := g.info.TypeOf(e)
 		if wantStr && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -2679,7 +2679,7 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 			continue
 		}
 		if variadic && i >= len(wants) && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -3322,7 +3322,7 @@ func (g *gen) panicCall(x *ast.CallExpr) string {
 	}
 	t := g.info.TypeOf(x.Args[0])
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(x.Args[0]) {
+		if isLvalue(x.Args[0]) {
 			return `zx_panicf("%s", zx_string_as_str(&` + g.value(x.Args[0]) + `))`
 		}
 		// A temporary owner: bind it so its buffer outlives the call, and let
@@ -3451,7 +3451,7 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		return fmt.Sprintf(`%s("%s%s", %s)`, sink, format, nl, cast("(*"+v+")"))
 	}
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(arg) {
+		if isLvalue(arg) {
 			return fmt.Sprintf(`%s("%%s%s", zx_string_as_str(&%s))`, sink, nl, g.value(arg))
 		}
 		// A temporary owner is released as soon as it has been printed.
@@ -3463,7 +3463,7 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		// A print position fully consumes the borrowed view, so a `String`
 		// temporary behind `as_str()` can be bound and dropped right here
 		// instead of being leaked for the rest of the program.
-		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && !ast.IsPlace(mc.Recv) {
+		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && !isLvalue(mc.Recv) {
 			if rt := g.info.TypeOf(mc.Recv); rt != nil && rt.Kind == types.StringKind {
 				tm := g.tmpName()
 				return fmt.Sprintf(`({ zx_String %s = %s; %s("%%s%s", zx_string_as_str(&%s)); zx_drop_String(&%s); (void)0; })`,
@@ -3552,7 +3552,7 @@ func (g *gen) fieldValue(x *ast.FieldExpr) string {
 	if rt != nil && (rt.Kind == types.Ref || rt.Kind == types.Ptr) {
 		return "(" + g.value(x.Recv) + ")->" + fieldName(x.Field)
 	}
-	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+	if rt != nil && rt.NeedsDrop() && !isLvalue(x.Recv) {
 		// The receiver is an owning temporary (e.g. `vec.remove(i).value`).
 		// Bind it so its remaining fields are destroyed, and move the
 		// projected field out first so the temporary's drop cannot free it
@@ -3632,7 +3632,7 @@ func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
 				switch {
 				case isPtr:
 					args = append(args, g.value(x.Recv))
-				case ast.IsPlace(x.Recv):
+				case isLvalue(x.Recv):
 					args = append(args, "(&"+g.value(x.Recv)+")")
 				default:
 					// A temporary receiver: bind it to a local so its address
@@ -3673,7 +3673,7 @@ func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 		return "(" + g.value(x.Recv) + "->tag == " + strconv.Itoa(v.Index) + ")"
 	}
 	recv := g.value(x.Recv)
-	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+	if rt != nil && rt.NeedsDrop() && !isLvalue(x.Recv) {
 		// The receiver is an owning temporary (`make().is_none()`). Reading
 		// its tag borrows it, but it still has to be destroyed afterwards or
 		// a `Some(String)` payload leaks.
@@ -3718,7 +3718,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 		wantStr := want != nil && want.Kind == types.Str
 		t := g.info.TypeOf(a)
 		if wantStr && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(a) {
+			if !isLvalue(a) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(a)+";")
 				specs = append(specs, "zx_string_as_str(&"+tm+")")
@@ -3758,7 +3758,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 			recvArg = g.value(x.Recv)
 			prologue = ""
 			epilogue = ""
-		} else if ast.IsPlace(x.Recv) {
+		} else if isLvalue(x.Recv) {
 			recvArg = "(&" + g.value(x.Recv) + ")"
 			prologue = ""
 			epilogue = ""
@@ -3778,7 +3778,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 		case recvIsPtr:
 			// A `&String` / `*String` receiver is already a pointer to the String.
 			core = fn + "(" + g.value(x.Recv) + rest + ")"
-		case ast.IsPlace(x.Recv):
+		case isLvalue(x.Recv):
 			core = fn + "(&" + g.value(x.Recv) + rest + ")"
 		default:
 			t := g.tmpName()
@@ -4006,7 +4006,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 			}
 			return "(" + tm + ").e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Len, 10) + ")]"
 		}
-		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		if rt.NeedsDrop() && !isLvalue(x.Recv) {
 			// The array is an owning temporary: move the element out, then
 			// destroy the array so the remaining slots are freed once.
 			return g.ownedIndexTemp(rt, rt.Elem, recv, acc)
@@ -4026,7 +4026,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
 		g.noteBounds(false)
 		vec := g.derefReceiver(recv, x.Recv)
-		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		if rt.NeedsDrop() && !isLvalue(x.Recv) {
 			// An owning Vec temporary: same as the array case above.
 			return g.ownedIndexTemp(rt, base.Elem, vec, func(tm string) string {
 				return tm + ".ptr[zx_bounds((int64_t)(" + idx + "), (int64_t)" + tm + ".len)]"
@@ -4035,7 +4035,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 		return vecIndex("("+vec+")", idx)
 	}
 	if isSliceLike(rt) {
-		if ast.IsPlace(x.Recv) {
+		if isLvalue(x.Recv) {
 			// Keep the element expression an lvalue so `buf[i] = v` and
 			// `&buf[i]` work. A place receiver has no side effects, so reading
 			// it twice costs nothing observable.
@@ -4265,7 +4265,7 @@ func (g *gen) sliceValue(x *ast.SliceExpr) string {
 		high = g.value(x.High)
 	}
 	if rt != nil && rt.Kind == types.StringKind {
-		if ast.IsPlace(x.Recv) {
+		if isLvalue(x.Recv) {
 			p := g.tmpName()
 			r := g.tmpName()
 			expr := "({ const char *" + p + " = zx_string_as_str(&(" + recv + ")); "
@@ -4290,7 +4290,7 @@ func (g *gen) sliceValue(x *ast.SliceExpr) string {
 		return expr
 	}
 	// str (const char *)
-	if ast.IsPlace(x.Recv) {
+	if isLvalue(x.Recv) {
 		if high != "" {
 			return "zx_string_slice(" + recv + ", " + low + ", " + high + ")"
 		}
@@ -4342,7 +4342,7 @@ func (g *gen) sliceRangeValue(x *ast.SliceExpr) string {
 			// `r[lo..hi]` where `r: &[T; N]`: the receiver is already a pointer
 			// to the array wrapper.
 			b.WriteString(ctype(elem) + " *" + slot + " = (" + recv + ")->e; ")
-		} else if ast.IsPlace(x.Recv) {
+		} else if isLvalue(x.Recv) {
 			b.WriteString(ctype(elem) + " *" + slot + " = (" + recv + ").e; ")
 		} else {
 			// Bind the array value so its elements outlive the view. A
@@ -4383,7 +4383,7 @@ func (g *gen) cstrValue(x *ast.CallExpr) string {
 	arg := x.Args[0]
 	t := g.info.TypeOf(arg)
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(arg) {
+		if isLvalue(arg) {
 			return "((uint8_t *)zx_string_as_str(&(" + g.value(arg) + ")))"
 		}
 		tm := g.tmpName()
@@ -4424,7 +4424,7 @@ func (g *gen) lenValue(x *ast.CallExpr) string {
 	case t != nil && t.Kind == types.VecKind:
 		return g.vecLenValue(x)
 	case t != nil && t.Kind == types.StringKind:
-		if ast.IsPlace(x.Args[0]) {
+		if isLvalue(x.Args[0]) {
 			return "zx_string_len(&" + g.value(x.Args[0]) + ")"
 		}
 		tm := g.tmpName()
@@ -4528,7 +4528,7 @@ func (g *gen) matchScrutineePlan(scrutinee ast.Expr, w *writer) (*types.Type, st
 		// `&(*e)` is always an lvalue, even when `e` is a temporary.
 		return st, "&(*(" + scrutVal + "))", "->", false
 	}
-	if ast.IsPlace(scrutinee) {
+	if isLvalue(scrutinee) {
 		return st, "&(" + scrutVal + ")", "->", false
 	}
 	// An rvalue reached through a borrow: bind the element value to a local
@@ -5087,7 +5087,7 @@ func (g *gen) interpStrValue(x *ast.InterpStrExpr) string {
 		case t.Kind == types.Str:
 			b.WriteString(" zx_string_push_str(&" + s + ", " + v + ");")
 		case t.Kind == types.StringKind:
-			if ast.IsPlace(part) {
+			if isLvalue(part) {
 				b.WriteString(" zx_string_push_str(&" + s + ", zx_string_as_str(&(" + v + ")));")
 			} else {
 				tm := g.tmpName()
@@ -5414,7 +5414,7 @@ func (g *gen) registerDrop(cname string, t *types.Type) {
 // the exception: they are `Copy`, so a by-value read shares the record and
 // takes another reference instead of clearing the source.
 func (g *gen) consume(e ast.Expr) string {
-	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && ast.IsPlace(e) {
+	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && isLvalue(e) {
 		if t.Kind == types.Fn {
 			// A named function in value position lowers to a static record's
 			// address (an rvalue), so retain the value rather than its address.
@@ -5468,7 +5468,7 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 func (g *gen) vecAsSlice(e ast.Expr, sliceT *types.Type) string {
 	name := sliceTypeName(sliceT)
 	vec := g.value(e)
-	if ast.IsPlace(unwrapAmp(e)) {
+	if isLvalue(unwrapAmp(e)) {
 		// A plain `&place` borrow: read the live header directly.
 		return "((" + name + "){ .ptr = (" + vec + ")->ptr, .len = (" + vec + ")->len })"
 	}
@@ -5491,7 +5491,7 @@ func (g *gen) unsize(e ast.Expr, arr *types.Type) string {
 	st := &types.Type{Kind: types.Slice, Elem: arr.Elem}
 	name := sliceTypeName(st)
 	n := strconv.FormatInt(arr.Len, 10)
-	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp && ast.IsPlace(u.X) {
+	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp && isLvalue(u.X) {
 		return "((" + name + "){ .ptr = (" + g.value(u.X) + ").e, .len = " + n + " })"
 	}
 	// A borrow that is not spelled `&place` (for example a function returning
@@ -5617,7 +5617,7 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 	} else {
 		rhs = g.escaping(x.Rhs, lt)
 	}
-	if lt != nil && lt.NeedsDrop() && ast.IsPlace(x.Lhs) {
+	if lt != nil && lt.NeedsDrop() && isLvalue(x.Lhs) {
 		lhs := g.value(x.Lhs)
 		// Materialize the RHS first: it may read the value being overwritten
 		// (e.g. `s = s + "x"`), which the drop would free.
@@ -6102,3 +6102,19 @@ static int64_t zx_string_parse_i64(const zx_String *s) {
 static void zx_drop_String(zx_String *s) { free(s->ptr); s->ptr = NULL; s->len = 0; s->cap = 0; }
 static zx_String zx_move_String(zx_String *v) { zx_String t = *v; v->ptr = NULL; v->len = 0; v->cap = 0; return t; }
 `
+
+// isLvalue reports whether the C expression for e names storage that can be
+// addressed with `&`. A slice (`s[a..b]`) is always a new value, even when its
+// receiver is a place: lowering it yields a call or statement expression, so
+// codegen must bind it to a temporary before taking its address.
+func isLvalue(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.SliceExpr:
+		return false
+	case *ast.FieldExpr:
+		return isLvalue(x.Recv)
+	case *ast.IndexExpr:
+		return isLvalue(x.Recv)
+	}
+	return ast.IsPlace(e)
+}

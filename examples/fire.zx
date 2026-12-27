@@ -211,19 +211,8 @@ fn render_term(f: &Fire, fg: &Vec<String>, bg: &Vec<String>) -> String {
     return out;
 }
 
-// digit_table returns one base-36 character per heat value: entry v is the
-// character for v.
-fn digit_table() -> Vec<String> {
-    let alpha = "0123456789abcdefghijklmnopqrstuvwxyz";
-    let bytes = alpha.as_bytes();
-    let mut table: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        table.push(String::from_bytes(bytes[i..i + 1]));
-        i += 1;
-    }
-    return table;
-}
+// BASE36 holds one character per heat value: heat v is the character at v.
+const BASE36: str = "0123456789abcdefghijklmnopqrstuvwxyz";
 
 // html_page builds a self-contained animated page. The frames are stored as
 // one base-36 character per pixel and drawn on a canvas.
@@ -270,12 +259,12 @@ fn html_page(w: i32, h: i32, fps: i32, frames: &Vec<String>, rgb_js: &String) ->
 }
 
 // encode_frame turns the current state into the base-36 string used by the page.
-fn encode_frame(f: &Fire, digits: &Vec<String>) -> String {
+fn encode_frame(f: &Fire) -> String {
     let mut s = String::new();
     let mut i = 0;
     while i < f.w * f.h {
         let k = f.cells[i as usize] as usize;
-        s.push_str(digits[k].as_str());
+        s.push_str(BASE36[k..k + 1]);
         i += 1;
     }
     return s;
@@ -323,12 +312,11 @@ fn simulate_ansi(f: &mut Fire, frames: i64, fg: &Vec<String>, bg: &Vec<String>) 
 }
 
 fn simulate_html(f: &mut Fire, frames: i64) -> Vec<String> {
-    let digits = digit_table();
     let mut out: Vec<String> = Vec::new();
     let mut n: i64 = 0;
     while n < frames {
         f.step();
-        out.push(encode_frame(f, &digits));
+        out.push(encode_frame(f));
         n += 1;
     }
     return out;
