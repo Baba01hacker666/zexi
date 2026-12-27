@@ -1,0 +1,439 @@
+// examples/fire.zx
+//
+// A fire animation written in Zexi with only the standard library.
+//
+// The simulation is the classic "fire propagation" cellular automaton. A
+// bottom row of heat flickers, and each step every cell takes the heat of the
+// cell below it, cools by a random amount, and drifts sideways by one cell.
+// The heat (0..35) is mapped to a colour ramp black -> red -> orange -> yellow
+// -> white.
+//
+// Usage (flags are optional):
+//
+//   zexic run examples/fire.zx -- term  [--frames N] [--fps N]
+//       Animate in this terminal. Uses 256-colour half-block characters, two
+//       pixels per character row. Ctrl-C stops it. --frames 0 runs forever.
+//
+//   zexic run examples/fire.zx -- ansi  [--frames N]  > fire.ansi
+//       Write the frames to stdout as ANSI text, for piping, e.g.
+//       `| less -R`, or saving. Play the file later with `cat fire.ansi`.
+//
+//   zexic run examples/fire.zx -- file OUT [--frames N]
+//       Save to a file. OUT ending in .html becomes a self-contained animated
+//       web page (open it in a browser). Any other name gets ANSI frames, like
+//       the `ansi` mode.
+//
+//   zexic run examples/fire.zx -- serve [PORT] [--frames N]
+//       Build the HTML page and serve it at http://127.0.0.1:PORT/ (default
+//       8080). The server listens on all interfaces, so the page is reachable
+//       from other machines on the network.
+//
+// Shared flags: --width N (default 80), --height N (default 40, even; the
+// terminal uses height/2 lines), --seed N (default: the clock).
+//
+// Only the standard library is used: random, strconv, fs, sys, http, strings.
+
+use fs;
+use sys;
+use random;
+use strconv;
+use http;
+use strings;
+
+const MAX_HEAT: i32 = 35;
+
+// ---------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------
+
+fn flag_value(args: &Vec<String>, name: str, fallback: i64) -> i64 {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i].as_str() == name {
+            return match strconv::parse_i64(args[i + 1].as_str()) {
+                Some(v) => v,
+                None => fallback,
+            };
+        }
+        i += 1;
+    }
+    return fallback;
+}
+
+// positional returns the first argument after the mode when it is not a flag,
+// or the empty string.
+fn positional(args: &Vec<String>) -> String {
+    if args.len() > 1 && !strings::has_prefix(args[1].as_str(), "--") {
+        return args[1].clone();
+    }
+    return String::new();
+}
+
+fn clamp_i32(v: i64, lo: i32, hi: i32) -> i32 {
+    if v < lo as i64 {
+        return lo;
+    }
+    if v > hi as i64 {
+        return hi;
+    }
+    return v as i32;
+}
+
+// ---------------------------------------------------------------------------
+// Colour ramp
+// ---------------------------------------------------------------------------
+
+fn chan(x: i32) -> i32 {
+    if x < 0 {
+        return 0;
+    }
+    if x > 255 {
+        return 255;
+    }
+    return x;
+}
+
+fn heat_r(v: i32) -> i32 { return chan(v * 9); }
+fn heat_g(v: i32) -> i32 { return chan((v - 10) * 9); }
+fn heat_b(v: i32) -> i32 { return chan((v - 24) * 25); }
+
+// xterm256 maps an RGB colour to the 6x6x6 colour cube of the 256-colour palette.
+fn q5(c: i32) -> i32 {
+    return (c * 5 + 127) / 255;
+}
+
+fn xterm256(r: i32, g: i32, b: i32) -> i32 {
+    return 16 + 36 * q5(r) + 6 * q5(g) + q5(b);
+}
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+
+struct Fire {
+    w: i32,
+    h: i32,
+    cells: Vec<i32>,
+    rng: random::Rng,
+}
+
+impl Fire {
+    fn new(w: i32, h: i32, seed: i64) -> Fire {
+        let mut cells: Vec<i32> = Vec::new();
+        let mut i = 0;
+        while i < w * h {
+            cells.push(0);
+            i += 1;
+        }
+        return Fire { w: w, h: h, cells: cells, rng: random::Rng::new(seed as u64) };
+    }
+
+    // step advances the fire by one frame. Rows are updated from the top down,
+    // so each row reads the previous frame's values from the row below it.
+    fn step(&mut self) {
+        let w = self.w;
+        let h = self.h;
+
+        // The source: the bottom row flickers between hot and very hot.
+        let mut x = 0;
+        while x < w {
+            let heat = 28 + self.rng.int(0, 7) as i32;
+            self.cells[((h - 1) * w + x) as usize] = if heat > MAX_HEAT { MAX_HEAT } else { heat };
+            x += 1;
+        }
+
+        let mut y = 0;
+        while y < h - 1 {
+            let mut x = 0;
+            while x < w {
+                let src = self.cells[((y + 1) * w + x) as usize];
+                let cooling = self.rng.int(0, 2) as i32;
+                let drift = self.rng.int(0, 2) as i32 - 1;
+                let mut dx = x + drift;
+                if dx < 0 {
+                    dx = 0;
+                }
+                if dx >= w {
+                    dx = w - 1;
+                }
+                let mut v = src - cooling;
+                if v < 0 {
+                    v = 0;
+                }
+                self.cells[(y * w + dx) as usize] = v;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+// palette_fg / palette_bg hold the escape sequence for each heat level.
+fn palettes(fg: &mut Vec<String>, bg: &mut Vec<String>, rgb_js: &mut String) {
+    let mut v = 0;
+    while v <= MAX_HEAT {
+        let r = heat_r(v);
+        let g = heat_g(v);
+        let b = heat_b(v);
+        let code = xterm256(r, g, b);
+        fg.push(f"\x1b[38;5;{code}m");
+        bg.push(f"\x1b[48;5;{code}m");
+        if v > 0 {
+            rgb_js.push_str(",");
+        }
+        rgb_js.push_str(f"{r},{g},{b}");
+        v += 1;
+    }
+}
+
+// render_term draws the frame as ANSI text: each character cell is the upper
+// half block, its foreground the top pixel and its background the bottom one.
+fn render_term(f: &Fire, fg: &Vec<String>, bg: &Vec<String>) -> String {
+    let mut out = String::new();
+    let mut py = 0;
+    while py + 1 < f.h {
+        let mut x = 0;
+        while x < f.w {
+            let top = f.cells[(py * f.w + x) as usize] as usize;
+            let bot = f.cells[((py + 1) * f.w + x) as usize] as usize;
+            out.push_str(fg[top].as_str());
+            out.push_str(bg[bot].as_str());
+            out.push_str("▀");
+            x += 1;
+        }
+        out.push_str("\x1b[0m\n");
+        py += 2;
+    }
+    return out;
+}
+
+// BASE36 holds one character per heat value: heat v is the character at v.
+const BASE36: str = "0123456789abcdefghijklmnopqrstuvwxyz";
+
+// html_page builds a self-contained animated page. The frames are stored as
+// one base-36 character per pixel and drawn on a canvas.
+fn html_page(w: i32, h: i32, fps: i32, frames: &Vec<String>, rgb_js: &String) -> String {
+    let mut page = String::new();
+    page.push_str("<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Zexi fire</title>\n");
+    page.push_str("<style>html,body{margin:0;background:#000;height:100%}");
+    page.push_str("canvas{display:block;width:min(100vw,calc(100vh*");
+    page.push_str(format_i64(w as i64).as_str());
+    page.push_str("/");
+    page.push_str(format_i64(h as i64).as_str());
+    page.push_str("));height:auto;margin:auto;image-rendering:pixelated}</style>\n");
+    page.push_str("</head><body><canvas id=\"c\" width=\"");
+    page.push_str(format_i64(w as i64).as_str());
+    page.push_str("\" height=\"");
+    page.push_str(format_i64(h as i64).as_str());
+    page.push_str("\"></canvas>\n<script>\n");
+    page.push_str("const W=");
+    page.push_str(format_i64(w as i64).as_str());
+    page.push_str(",H=");
+    page.push_str(format_i64(h as i64).as_str());
+    page.push_str(",FPS=");
+    page.push_str(format_i64(fps as i64).as_str());
+    page.push_str(";\nconst PAL=[");
+    page.push_str(rgb_js.as_str());
+    page.push_str("];\nconst FRAMES=[\n");
+    let mut i = 0;
+    while i < frames.len() {
+        page.push_str("\"");
+        page.push_str(frames[i].as_str());
+        page.push_str("\",\n");
+        i += 1;
+    }
+    page.push_str("];\n");
+    page.push_str("const cv=document.getElementById('c'),ctx=cv.getContext('2d');\n");
+    page.push_str("const img=ctx.createImageData(W,H),data=img.data;\n");
+    page.push_str("let f=0;\n");
+    page.push_str("function draw(){const s=FRAMES[f];");
+    page.push_str("for(let i=0;i<W*H;i++){const v=parseInt(s[i],36)*3,p=i*4;");
+    page.push_str("data[p]=PAL[v];data[p+1]=PAL[v+1];data[p+2]=PAL[v+2];data[p+3]=255;}");
+    page.push_str("ctx.putImageData(img,0,0);f=(f+1)%FRAMES.length;setTimeout(draw,1000/FPS);}\n");
+    page.push_str("draw();\n</script></body></html>\n");
+    return page;
+}
+
+// encode_frame turns the current state into the base-36 string used by the page.
+fn encode_frame(f: &Fire) -> String {
+    let mut s = String::new();
+    let mut i = 0;
+    while i < f.w * f.h {
+        let k = f.cells[i as usize] as usize;
+        s.push_str(BASE36[k..k + 1]);
+        i += 1;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------
+
+fn usage() {
+    println("usage: fire <term|ansi|file OUT|serve [PORT]> [--frames N] [--fps N] [--width N] [--height N] [--seed N]");
+}
+
+// run_terminal animates the fire in this terminal until the frame count is reached.
+fn run_terminal(f: &mut Fire, frames: i64, fps: i32) -> i32 {
+    let mut fg: Vec<String> = Vec::new();
+    let mut bg: Vec<String> = Vec::new();
+    let mut rgb = String::new();
+    palettes(&mut fg, &mut bg, &mut rgb);
+    let delay = 1000 / (fps as i64);
+    print("\x1b[?25l\x1b[2J");
+    let mut n: i64 = 0;
+    while frames == 0 || n < frames {
+        f.step();
+        let frame = render_term(f, &fg, &bg);
+        print("\x1b[H");
+        print(frame.as_str());
+        n += 1;
+        sys::sleep_ms(delay);
+    }
+    print("\x1b[0m\x1b[?25h\n");
+    return 0;
+}
+
+// simulate runs the simulation and returns every frame as ANSI text.
+fn simulate_ansi(f: &mut Fire, frames: i64, fg: &Vec<String>, bg: &Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut n: i64 = 0;
+    while n < frames {
+        f.step();
+        out.push(render_term(f, fg, bg));
+        n += 1;
+    }
+    return out;
+}
+
+fn simulate_html(f: &mut Fire, frames: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut n: i64 = 0;
+    while n < frames {
+        f.step();
+        out.push(encode_frame(f));
+        n += 1;
+    }
+    return out;
+}
+
+fn main() -> i32 {
+    let mut args: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < arg_count() {
+        args.push(arg_at(i));
+        i += 1;
+    }
+    if args.len() == 0 {
+        usage();
+        return 2;
+    }
+
+    let width = clamp_i32(flag_value(&args, "--width", 80), 8, 400);
+    let height = clamp_i32(flag_value(&args, "--height", 40), 2, 200) / 2 * 2;
+    let fps = clamp_i32(flag_value(&args, "--fps", 24), 1, 120);
+    let frames = flag_value(&args, "--frames", -1);
+    let seed = flag_value(&args, "--seed", sys::time_ms());
+
+    let mode = args[0].clone();
+    let mut fire = Fire::new(width, height, seed);
+
+    if mode.as_str() == "term" {
+        let n: i64 = if frames < 0 { 300 } else { frames };
+        return run_terminal(&mut fire, n, fps);
+    }
+
+    if mode.as_str() == "ansi" {
+        let n: i64 = if frames < 1 { 120 } else { frames };
+        let mut fg: Vec<String> = Vec::new();
+        let mut bg: Vec<String> = Vec::new();
+        let mut rgb = String::new();
+        palettes(&mut fg, &mut bg, &mut rgb);
+        let all = simulate_ansi(&mut fire, n, &fg, &bg);
+        let mut k = 0;
+        while k < all.len() {
+            // Clear the screen before each frame so `cat` plays like an animation.
+            print("\x1b[H\x1b[2J");
+            print(all[k].as_str());
+            k += 1;
+        }
+        print("\x1b[0m\n");
+        return 0;
+    }
+
+    if mode.as_str() == "file" {
+        let path = positional(&args);
+        if path.len() == 0 {
+            println("fire: file mode needs an output path, e.g. fire file fire.html");
+            return 2;
+        }
+        let n: i64 = if frames < 1 { 240 } else { frames };
+        let mut fg: Vec<String> = Vec::new();
+        let mut bg: Vec<String> = Vec::new();
+        let mut rgb = String::new();
+        palettes(&mut fg, &mut bg, &mut rgb);
+        let content = if strings::has_suffix(path.as_str(), ".html") {
+            let all = simulate_html(&mut fire, n);
+            html_page(width, height, fps, &all, &rgb)
+        } else {
+            let all = simulate_ansi(&mut fire, n, &fg, &bg);
+            let mut joined = String::new();
+            let mut k = 0;
+            while k < all.len() {
+                joined.push_str("\x1b[H\x1b[2J");
+                joined.push_str(all[k].as_str());
+                k += 1;
+            }
+            joined
+        };
+        match fs::write_str(path.as_str(), content.as_str()) {
+            Ok(_) => {
+                println(f"wrote {path} ({content.len()} bytes, {n} frames)");
+                return 0;
+            }
+            Err(e) => {
+                println(f"fire: cannot write {path}: {sys::message(e)}");
+                return 1;
+            }
+        }
+    }
+
+    if mode.as_str() == "serve" {
+        let port_arg: i64 = match strconv::parse_i64(positional(&args).as_str()) {
+            Some(v) => v,
+            None => 8080,
+        };
+        let port = clamp_i32(port_arg, 1, 65535);
+        let n: i64 = if frames < 1 { 240 } else { frames };
+        let mut rgb = String::new();
+        let mut fg: Vec<String> = Vec::new();
+        let mut bg: Vec<String> = Vec::new();
+        palettes(&mut fg, &mut bg, &mut rgb);
+        let all = simulate_html(&mut fire, n);
+        let page = html_page(width, height, fps, &all, &rgb);
+
+        // One directory per port, rewritten on each run, so repeated runs do not
+        // leave a new temporary directory behind.
+        let tmp = sys::temp_dir();
+        let dir = f"{tmp}/zexi-fire-{port}";
+        if let Err(e) = fs::create_dir_all(dir.as_str()) {
+            println(f"fire: cannot create {dir}: {sys::message(e)}");
+            return 1;
+        }
+        let index = f"{dir}/index.html";
+        if let Err(e) = fs::write_str(index.as_str(), page.as_str()) {
+            println(f"fire: cannot write {index}: {sys::message(e)}");
+            return 1;
+        }
+        println(f"serving the fire at http://127.0.0.1:{port}/ (ctrl-c to stop)");
+        return http::serve_dir(dir.as_str(), port as i32);
+    }
+
+    usage();
+    return 2;
+}

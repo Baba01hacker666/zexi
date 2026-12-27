@@ -19,6 +19,27 @@ pub fn report_io(tool: str, e: IoError) {
     io::eprintln(sys::message(e).as_str());
 }
 
+// report_file is report_io for an error about a named file, rendered as the
+// usual `tool: path: message`.
+pub fn report_file(tool: str, path: str, e: IoError) {
+    io::eprint(tool);
+    io::eprint(": ");
+    io::eprint(path);
+    io::eprint(": ");
+    io::eprintln(sys::message(e).as_str());
+}
+
+// emit_line prints one line of input. A line that ended in a newline in the
+// input is printed with one; the final line of a file that lacks it is printed
+// without, so head and tail return their input's bytes unchanged.
+pub fn emit_line(line: str, terminated: bool) {
+    if terminated {
+        println(line);
+    } else {
+        print(line);
+    }
+}
+
 // join_path adds one separator, so `join_path(".", "x")` is `./x` and
 // `join_path("src/", "x")` is `src/x`, never `src//x`.
 pub fn join_path(dir: str, name: str) -> String {

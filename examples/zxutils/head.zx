@@ -1,26 +1,38 @@
 // head: print the first N lines (default 10) from a file or standard input.
+// It stops reading as soon as it has printed N lines. The bytes come back
+// exactly as read: a last line without a newline is printed without one.
 
+use bufio;
 use common;
-use text;
+use sys;
 
 pub fn run(count: i64, path: str, use_stdin: bool) -> i32 {
-    let data = match common::read_input(path, use_stdin) {
-        Ok(data) => data,
-        Err(e) => {
-            common::report_io("head", e);
-            return 1;
+    let mut fd: i32 = 0;
+    if !use_stdin {
+        match sys::open_read(path) {
+            Ok(f) => {
+                fd = f;
+            }
+            Err(e) => {
+                common::report_file("head", path, e);
+                return 1;
+            }
         }
-    };
-    let lines = text::lines(data.as_str());
-    let mut i: usize = 0;
-    while i < lines.len() && (i as i64) < count {
-        // A file ending in '\n' has one final empty piece; it is not a line.
-        let trailing = i + 1 == lines.len() && lines[i].len() == 0;
-        if trailing {
+    }
+    let r = bufio::Reader::from_fd(fd);
+    let mut printed: i64 = 0;
+    let mut line = String::new();
+    while printed < count {
+        let st = r.read_raw_into(&mut line);
+        if st == 0 {
             break;
         }
-        println(lines[i].as_str());
-        i += 1;
+        common::emit_line(line.as_str(), st == 1);
+        printed += 1;
+    }
+    r.close();
+    if !use_stdin {
+        let closed = sys::close_fd(fd);
     }
     return 0;
 }

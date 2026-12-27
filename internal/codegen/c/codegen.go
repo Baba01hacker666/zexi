@@ -15,6 +15,7 @@ package c
 
 import (
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strconv"
 	"strings"
@@ -55,6 +56,10 @@ type gen struct {
 	w    *writer
 	opts Options
 	tmp  int
+	// tmpPrefix namespaces temporaries. Inside a function it is derived from
+	// the function's name and the counter restarts, so a function's C text
+	// does not depend on how many temporaries earlier functions used.
+	tmpPrefix string
 	// argPre/argPost hold the declarations and destructors owed by the call
 	// arguments currently being built. `cstr(<computed String>)` binds a
 	// temporary: its declaration has to sit before the call (so the pointer
@@ -242,8 +247,8 @@ func GenerateSplit(info *sema.Info, opts Options, n int) (string, []string, erro
 	for i := range writers {
 		writers[i] = &writer{}
 	}
-	for i, fn := range fns {
-		g.w = writers[i%n]
+	for _, fn := range fns {
+		g.w = writers[unitOf(fn, n)]
 		g.funcDef(fn)
 	}
 	// The char printer is discovered while emitting bodies; each unit gets
@@ -261,8 +266,27 @@ func GenerateSplit(info *sema.Info, opts Options, n int) (string, []string, erro
 	return header, units, nil
 }
 
+// unitOf assigns a function to a translation unit by hashing its name, not by
+// its position in the program. Positional assignment reshuffles every later
+// function whenever one is added or removed, which would invalidate every
+// unit's cached object; a name hash keeps each function in the same unit.
+func unitOf(fn *sema.Fn, n int) int {
+	h := fnv.New32a()
+	h.Write([]byte(funcName(fn)))
+	return int(h.Sum32() % uint32(n))
+}
+
+// fnTmpPrefix is the temporary-name prefix for one function's body. Temporaries
+// are function-local C names, so a per-function prefix only has to be stable,
+// and a 64-bit name hash makes accidental clashes irrelevant in practice.
+func fnTmpPrefix(fn *sema.Fn) string {
+	h := fnv.New64a()
+	h.Write([]byte(funcName(fn)))
+	return fmt.Sprintf("zx__%016x_t", h.Sum64())
+}
+
 func newGen(info *sema.Info, opts Options) *gen {
-	g := &gen{info: info, w: &writer{}, opts: opts, counts: map[string]int{}, arrays: map[string]*types.Type{}, arrSeen: map[string]bool{}, vecs: map[string]*types.Type{}, vecSeen: map[string]bool{}, slices: map[string]*types.Type{}, sliceSeen: map[string]bool{}, maps: map[string]*types.Type{}, mapSeen: map[string]bool{}, hashSeen: map[string]bool{}, dropSeen: map[string]bool{}, externNames: map[string]bool{}}
+	g := &gen{info: info, w: &writer{}, opts: opts, tmpPrefix: "zx__t", counts: map[string]int{}, arrays: map[string]*types.Type{}, arrSeen: map[string]bool{}, vecs: map[string]*types.Type{}, vecSeen: map[string]bool{}, slices: map[string]*types.Type{}, sliceSeen: map[string]bool{}, maps: map[string]*types.Type{}, mapSeen: map[string]bool{}, hashSeen: map[string]bool{}, dropSeen: map[string]bool{}, externNames: map[string]bool{}}
 	g.used = info.ReachedFns()
 	g.lambdas = map[*ast.LambdaExpr]int{}
 	for i, l := range info.ClosureOrd {
@@ -366,6 +390,16 @@ func (g *gen) preamble() {
 	g.w.line("#include <stdlib.h>")
 	g.w.line("#include <string.h>")
 	g.w.line("#include <stdarg.h>")
+	g.w.line("#include <unistd.h>")
+	// print/println of a String or str to stdout (see printOne): the bytes are
+	// written directly, with no format parsing and no strlen. It is inline, so
+	// programs that never print a string carry an unused definition for free.
+	g.w.line("/* print/println of a String or str: write the bytes directly. */")
+	g.w.line("static inline void zx_put_bytes(const char *p, size_t n, int nl) {")
+	g.w.line("    if (n) fwrite_unlocked(p, 1, n, stdout);")
+	g.w.line("    if (nl) putc_unlocked('\\n', stdout);")
+	g.w.line("}")
+	g.w.line("")
 	g.w.line("")
 	g.w.line("// Overflow detection uses the compiler builtins when they exist; without")
 	g.w.line("// them the checked helpers fall back to plain (wrapping) arithmetic.")
@@ -1414,7 +1448,9 @@ func (g *gen) funcDef(fn *sema.Fn) {
 	ret := fn.Ret
 	savedRet := g.ret
 	g.ret = ret
-	defer func() { g.ret = savedRet }()
+	savedTmp, savedPrefix := g.tmp, g.tmpPrefix
+	g.tmp, g.tmpPrefix = 0, fnTmpPrefix(fn)
+	defer func() { g.ret = savedRet; g.tmp, g.tmpPrefix = savedTmp, savedPrefix }()
 	retC := ctype(ret)
 	if fn.Name == "main" {
 		ret = types.I32T // C's main returns int
@@ -1450,6 +1486,10 @@ func (g *gen) funcDef(fn *sema.Fn) {
 	g.openDropFrame() // body frame
 	if fn.Name == "main" {
 		g.w.line("zx_argc = zx_argc_in; zx_argv = zx_argv_in;")
+		// Piped or redirected output is written in 64 KiB blocks instead of
+		// the 4 KiB default, so large outputs make fewer write calls. A
+		// terminal keeps its line buffering, so prompts still appear.
+		g.w.line("if (!isatty(1)) setvbuf(stdout, NULL, _IOFBF, 65536);")
 	}
 	g.blockStmts(fn.Decl.Body, ret)
 	g.closeDropFrame()
@@ -1630,7 +1670,7 @@ func (g *gen) stmtExpr(e ast.Expr) {
 // discard evaluates e for its side effects. If the result is a temporary that
 // owns a heap resource (e.g. an ignored `String` return value), it is freed.
 func (g *gen) discard(e ast.Expr) {
-	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && !ast.IsPlace(e) {
+	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && !isLvalue(e) {
 		tm := g.tmpName()
 		g.w.line("%s %s = %s;", ctype(t), tm, g.value(e))
 		g.w.line("zx_drop_%s(&%s);", typeMangle(t), tm)
@@ -2503,7 +2543,7 @@ func (g *gen) withStrArgs(args []ast.Expr, retType string, stringify bool, call 
 	for i, e := range args {
 		t := g.info.TypeOf(e)
 		if t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -2642,7 +2682,7 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 		wantStr := i < len(wants) && wants[i] != nil && wants[i].Kind == types.Str
 		t := g.info.TypeOf(e)
 		if wantStr && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -2653,7 +2693,7 @@ func (g *gen) withArgs(args []ast.Expr, wants []*types.Type, retType string, cal
 			continue
 		}
 		if variadic && i >= len(wants) && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(e) {
+			if !isLvalue(e) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(e)+";")
 				ps[i] = "zx_string_as_str(&" + tm + ")"
@@ -3296,7 +3336,7 @@ func (g *gen) panicCall(x *ast.CallExpr) string {
 	}
 	t := g.info.TypeOf(x.Args[0])
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(x.Args[0]) {
+		if isLvalue(x.Args[0]) {
 			return `zx_panicf("%s", zx_string_as_str(&` + g.value(x.Args[0]) + `))`
 		}
 		// A temporary owner: bind it so its buffer outlives the call, and let
@@ -3425,7 +3465,19 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		return fmt.Sprintf(`%s("%s%s", %s)`, sink, format, nl, cast("(*"+v+")"))
 	}
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(arg) {
+		if sink == "printf" {
+			nlInt := "0"
+			if nl != "" {
+				nlInt = "1"
+			}
+			if isLvalue(arg) {
+				return fmt.Sprintf(`({ zx_String *zx_pp = &%s; zx_put_bytes(zx_pp->ptr, zx_pp->len, %s); })`, g.value(arg), nlInt)
+			}
+			tm := g.tmpName()
+			return fmt.Sprintf(`({ zx_String %s = %s; zx_put_bytes(%s.ptr, %s.len, %s); zx_drop_String(&%s); })`,
+				tm, g.value(arg), tm, tm, nlInt, tm)
+		}
+		if isLvalue(arg) {
 			return fmt.Sprintf(`%s("%%s%s", zx_string_as_str(&%s))`, sink, nl, g.value(arg))
 		}
 		// A temporary owner is released as soon as it has been printed.
@@ -3434,10 +3486,21 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 			tm, g.value(arg), sink, nl, tm, tm)
 	}
 	if t != nil && t.Kind == types.Str {
+		nlInt := "0"
+		if nl != "" {
+			nlInt = "1"
+		}
+		// `s.as_str()` on a String place: write the String's bytes directly,
+		// which avoids strlen and the format parser.
+		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && sink == "printf" && isLvalue(mc.Recv) {
+			if rt := g.info.TypeOf(mc.Recv); rt != nil && rt.Kind == types.StringKind {
+				return fmt.Sprintf(`({ zx_String *zx_pp = &%s; zx_put_bytes(zx_pp->ptr, zx_pp->len, %s); })`, g.value(mc.Recv), nlInt)
+			}
+		}
 		// A print position fully consumes the borrowed view, so a `String`
 		// temporary behind `as_str()` can be bound and dropped right here
 		// instead of being leaked for the rest of the program.
-		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && !ast.IsPlace(mc.Recv) {
+		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && !isLvalue(mc.Recv) {
 			if rt := g.info.TypeOf(mc.Recv); rt != nil && rt.Kind == types.StringKind {
 				tm := g.tmpName()
 				return fmt.Sprintf(`({ zx_String %s = %s; %s("%%s%s", zx_string_as_str(&%s)); zx_drop_String(&%s); (void)0; })`,
@@ -3446,6 +3509,13 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		}
 	}
 	v := g.value(arg)
+	if t != nil && t.Kind == types.Str && sink == "printf" {
+		nlInt := "0"
+		if nl != "" {
+			nlInt = "1"
+		}
+		return fmt.Sprintf(`({ const char *zx_sp = %s; zx_put_bytes(zx_sp, strlen(zx_sp), %s); })`, v, nlInt)
+	}
 	if t != nil && t.Kind == types.Char {
 		// A `char` is a Unicode scalar value, not a byte: encode it as UTF-8
 		// rather than printing the low byte with `%c`.
@@ -3526,7 +3596,7 @@ func (g *gen) fieldValue(x *ast.FieldExpr) string {
 	if rt != nil && (rt.Kind == types.Ref || rt.Kind == types.Ptr) {
 		return "(" + g.value(x.Recv) + ")->" + fieldName(x.Field)
 	}
-	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+	if rt != nil && rt.NeedsDrop() && !isLvalue(x.Recv) {
 		// The receiver is an owning temporary (e.g. `vec.remove(i).value`).
 		// Bind it so its remaining fields are destroyed, and move the
 		// projected field out first so the temporary's drop cannot free it
@@ -3606,7 +3676,7 @@ func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
 				switch {
 				case isPtr:
 					args = append(args, g.value(x.Recv))
-				case ast.IsPlace(x.Recv):
+				case isLvalue(x.Recv):
 					args = append(args, "(&"+g.value(x.Recv)+")")
 				default:
 					// A temporary receiver: bind it to a local so its address
@@ -3647,7 +3717,7 @@ func (g *gen) preludeTagValue(x *ast.MethodCallExpr, variant string) string {
 		return "(" + g.value(x.Recv) + "->tag == " + strconv.Itoa(v.Index) + ")"
 	}
 	recv := g.value(x.Recv)
-	if rt != nil && rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+	if rt != nil && rt.NeedsDrop() && !isLvalue(x.Recv) {
 		// The receiver is an owning temporary (`make().is_none()`). Reading
 		// its tag borrows it, but it still has to be destroyed afterwards or
 		// a `Some(String)` payload leaks.
@@ -3692,7 +3762,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 		wantStr := want != nil && want.Kind == types.Str
 		t := g.info.TypeOf(a)
 		if wantStr && t != nil && t.Kind == types.StringKind {
-			if !ast.IsPlace(a) {
+			if !isLvalue(a) {
 				tm := g.tmpName()
 				decls = append(decls, "zx_String "+tm+" = "+g.value(a)+";")
 				specs = append(specs, "zx_string_as_str(&"+tm+")")
@@ -3732,7 +3802,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 			recvArg = g.value(x.Recv)
 			prologue = ""
 			epilogue = ""
-		} else if ast.IsPlace(x.Recv) {
+		} else if isLvalue(x.Recv) {
 			recvArg = "(&" + g.value(x.Recv) + ")"
 			prologue = ""
 			epilogue = ""
@@ -3752,7 +3822,7 @@ func (g *gen) stringMethodCall(x *ast.MethodCallExpr) string {
 		case recvIsPtr:
 			// A `&String` / `*String` receiver is already a pointer to the String.
 			core = fn + "(" + g.value(x.Recv) + rest + ")"
-		case ast.IsPlace(x.Recv):
+		case isLvalue(x.Recv):
 			core = fn + "(&" + g.value(x.Recv) + rest + ")"
 		default:
 			t := g.tmpName()
@@ -3980,7 +4050,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 			}
 			return "(" + tm + ").e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Len, 10) + ")]"
 		}
-		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		if rt.NeedsDrop() && !isLvalue(x.Recv) {
 			// The array is an owning temporary: move the element out, then
 			// destroy the array so the remaining slots are freed once.
 			return g.ownedIndexTemp(rt, rt.Elem, recv, acc)
@@ -4000,7 +4070,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
 		g.noteBounds(false)
 		vec := g.derefReceiver(recv, x.Recv)
-		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
+		if rt.NeedsDrop() && !isLvalue(x.Recv) {
 			// An owning Vec temporary: same as the array case above.
 			return g.ownedIndexTemp(rt, base.Elem, vec, func(tm string) string {
 				return tm + ".ptr[zx_bounds((int64_t)(" + idx + "), (int64_t)" + tm + ".len)]"
@@ -4009,7 +4079,7 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 		return vecIndex("("+vec+")", idx)
 	}
 	if isSliceLike(rt) {
-		if ast.IsPlace(x.Recv) {
+		if isLvalue(x.Recv) {
 			// Keep the element expression an lvalue so `buf[i] = v` and
 			// `&buf[i]` work. A place receiver has no side effects, so reading
 			// it twice costs nothing observable.
@@ -4239,7 +4309,7 @@ func (g *gen) sliceValue(x *ast.SliceExpr) string {
 		high = g.value(x.High)
 	}
 	if rt != nil && rt.Kind == types.StringKind {
-		if ast.IsPlace(x.Recv) {
+		if isLvalue(x.Recv) {
 			p := g.tmpName()
 			r := g.tmpName()
 			expr := "({ const char *" + p + " = zx_string_as_str(&(" + recv + ")); "
@@ -4264,7 +4334,7 @@ func (g *gen) sliceValue(x *ast.SliceExpr) string {
 		return expr
 	}
 	// str (const char *)
-	if ast.IsPlace(x.Recv) {
+	if isLvalue(x.Recv) {
 		if high != "" {
 			return "zx_string_slice(" + recv + ", " + low + ", " + high + ")"
 		}
@@ -4316,7 +4386,7 @@ func (g *gen) sliceRangeValue(x *ast.SliceExpr) string {
 			// `r[lo..hi]` where `r: &[T; N]`: the receiver is already a pointer
 			// to the array wrapper.
 			b.WriteString(ctype(elem) + " *" + slot + " = (" + recv + ")->e; ")
-		} else if ast.IsPlace(x.Recv) {
+		} else if isLvalue(x.Recv) {
 			b.WriteString(ctype(elem) + " *" + slot + " = (" + recv + ").e; ")
 		} else {
 			// Bind the array value so its elements outlive the view. A
@@ -4357,7 +4427,7 @@ func (g *gen) cstrValue(x *ast.CallExpr) string {
 	arg := x.Args[0]
 	t := g.info.TypeOf(arg)
 	if t != nil && t.Kind == types.StringKind {
-		if ast.IsPlace(arg) {
+		if isLvalue(arg) {
 			return "((uint8_t *)zx_string_as_str(&(" + g.value(arg) + ")))"
 		}
 		tm := g.tmpName()
@@ -4398,7 +4468,7 @@ func (g *gen) lenValue(x *ast.CallExpr) string {
 	case t != nil && t.Kind == types.VecKind:
 		return g.vecLenValue(x)
 	case t != nil && t.Kind == types.StringKind:
-		if ast.IsPlace(x.Args[0]) {
+		if isLvalue(x.Args[0]) {
 			return "zx_string_len(&" + g.value(x.Args[0]) + ")"
 		}
 		tm := g.tmpName()
@@ -4502,7 +4572,7 @@ func (g *gen) matchScrutineePlan(scrutinee ast.Expr, w *writer) (*types.Type, st
 		// `&(*e)` is always an lvalue, even when `e` is a temporary.
 		return st, "&(*(" + scrutVal + "))", "->", false
 	}
-	if ast.IsPlace(scrutinee) {
+	if isLvalue(scrutinee) {
 		return st, "&(" + scrutVal + ")", "->", false
 	}
 	// An rvalue reached through a borrow: bind the element value to a local
@@ -5061,7 +5131,7 @@ func (g *gen) interpStrValue(x *ast.InterpStrExpr) string {
 		case t.Kind == types.Str:
 			b.WriteString(" zx_string_push_str(&" + s + ", " + v + ");")
 		case t.Kind == types.StringKind:
-			if ast.IsPlace(part) {
+			if isLvalue(part) {
 				b.WriteString(" zx_string_push_str(&" + s + ", zx_string_as_str(&(" + v + ")));")
 			} else {
 				tm := g.tmpName()
@@ -5204,7 +5274,7 @@ func (g *gen) popScope() {
 // cannot collide with locals.
 func (g *gen) tmpName() string {
 	g.tmp++
-	return fmt.Sprintf("zx__t%d", g.tmp)
+	return fmt.Sprintf("%s%d", g.tmpPrefix, g.tmp)
 }
 
 // --- drop frames ----------------------------------------------------------
@@ -5388,7 +5458,7 @@ func (g *gen) registerDrop(cname string, t *types.Type) {
 // the exception: they are `Copy`, so a by-value read shares the record and
 // takes another reference instead of clearing the source.
 func (g *gen) consume(e ast.Expr) string {
-	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && ast.IsPlace(e) {
+	if t := g.info.TypeOf(e); t != nil && t.NeedsDrop() && isLvalue(e) {
 		if t.Kind == types.Fn {
 			// A named function in value position lowers to a static record's
 			// address (an rvalue), so retain the value rather than its address.
@@ -5442,7 +5512,7 @@ func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 func (g *gen) vecAsSlice(e ast.Expr, sliceT *types.Type) string {
 	name := sliceTypeName(sliceT)
 	vec := g.value(e)
-	if ast.IsPlace(unwrapAmp(e)) {
+	if isLvalue(unwrapAmp(e)) {
 		// A plain `&place` borrow: read the live header directly.
 		return "((" + name + "){ .ptr = (" + vec + ")->ptr, .len = (" + vec + ")->len })"
 	}
@@ -5465,7 +5535,7 @@ func (g *gen) unsize(e ast.Expr, arr *types.Type) string {
 	st := &types.Type{Kind: types.Slice, Elem: arr.Elem}
 	name := sliceTypeName(st)
 	n := strconv.FormatInt(arr.Len, 10)
-	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp && ast.IsPlace(u.X) {
+	if u, ok := e.(*ast.UnExpr); ok && u.Op == token.KindAmp && isLvalue(u.X) {
 		return "((" + name + "){ .ptr = (" + g.value(u.X) + ").e, .len = " + n + " })"
 	}
 	// A borrow that is not spelled `&place` (for example a function returning
@@ -5591,7 +5661,7 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 	} else {
 		rhs = g.escaping(x.Rhs, lt)
 	}
-	if lt != nil && lt.NeedsDrop() && ast.IsPlace(x.Lhs) {
+	if lt != nil && lt.NeedsDrop() && isLvalue(x.Lhs) {
 		lhs := g.value(x.Lhs)
 		// Materialize the RHS first: it may read the value being overwritten
 		// (e.g. `s = s + "x"`), which the drop would free.
@@ -6076,3 +6146,19 @@ static int64_t zx_string_parse_i64(const zx_String *s) {
 static void zx_drop_String(zx_String *s) { free(s->ptr); s->ptr = NULL; s->len = 0; s->cap = 0; }
 static zx_String zx_move_String(zx_String *v) { zx_String t = *v; v->ptr = NULL; v->len = 0; v->cap = 0; return t; }
 `
+
+// isLvalue reports whether the C expression for e names storage that can be
+// addressed with `&`. A slice (`s[a..b]`) is always a new value, even when its
+// receiver is a place: lowering it yields a call or statement expression, so
+// codegen must bind it to a temporary before taking its address.
+func isLvalue(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.SliceExpr:
+		return false
+	case *ast.FieldExpr:
+		return isLvalue(x.Recv)
+	case *ast.IndexExpr:
+		return isLvalue(x.Recv)
+	}
+	return ast.IsPlace(e)
+}

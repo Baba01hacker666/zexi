@@ -55,10 +55,17 @@ pub fn str(v: &mut Vec<String>) {
     zxs_str(v);
 }
 
+#[link("pthread")]
 c """
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stdbool.h>
+#include <unistd.h>
 
 /* A Zexi function value is a closure record whose second word is the code
  * pointer; the code receives the record as its first argument. */
@@ -120,9 +127,159 @@ static int zxs_str_cmp(const void *a, const void *b) {
     return (x->len < y->len) ? -1 : ((x->len > y->len) ? 1 : 0);
 }
 
+/* Byte order, shorter prefix first: the same order as zxs_str_cmp. */
+static inline int zxs_str_lt(const zx_String *x, const zx_String *y) {
+    size_t n = x->len < y->len ? x->len : y->len;
+    int c = n ? memcmp(x->ptr, y->ptr, n) : 0;
+    if (c) return c < 0;
+    return x->len < y->len;
+}
+
+/* Sorting works on keys, not on the strings. Each record holds the first
+ * sixteen bytes of a string (big-endian, zero-padded, as two words) and the
+ * string's index. Most comparisons decide on the keys alone, without touching
+ * string bytes. Padding with zero keeps key order a refinement of byte order
+ * (key(x) < key(y) implies x < y), so equal keys are the only case that needs
+ * the full comparison. The strings are written once, at the end. */
+typedef struct { uint64_t k1, k2; size_t idx; } zxs_key;
+
+static inline uint64_t zxs_word(const zx_String *s, size_t from) {
+    uint64_t k = 0;
+    for (size_t i = from; i < from + 8; i++) {
+        k <<= 8;
+        if (i < s->len) k |= (unsigned char)s->ptr[i];
+    }
+    return k;
+}
+
+static inline int zxs_key_lt(const zxs_key *x, const zxs_key *y, const zx_String *S) {
+    if (x->k1 != y->k1) return x->k1 < y->k1;
+    if (x->k2 != y->k2) return x->k2 < y->k2;
+    return zxs_str_lt(&S[x->idx], &S[y->idx]);
+}
+
+/* Records start in index order, so equal strings keep their input order: every
+ * step below moves a record only when it is strictly smaller. */
+static void zxs_key_insertion(zxs_key *a, size_t n, const zx_String *S) {
+    for (size_t i = 1; i < n; i++) {
+        zxs_key x = a[i];
+        size_t j = i;
+        while (j > 0 && zxs_key_lt(&x, &a[j - 1], S)) {
+            a[j] = a[j - 1];
+            j--;
+        }
+        a[j] = x;
+    }
+}
+
+/* One bottom-up merge pass: runs of width w in src are merged into dst. */
+static void zxs_key_merge_pass(const zxs_key *src, zxs_key *dst, size_t n, size_t w, const zx_String *S) {
+    for (size_t lo = 0; lo < n; lo += 2 * w) {
+        size_t mid = lo + w < n ? lo + w : n;
+        size_t hi = lo + 2 * w < n ? lo + 2 * w : n;
+        size_t i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+            if (zxs_key_lt(&src[j], &src[i], S)) dst[k++] = src[j++];
+            else dst[k++] = src[i++];
+        }
+        while (i < mid) dst[k++] = src[i++];
+        while (j < hi) dst[k++] = src[j++];
+    }
+}
+
+/* Records per insertion-sorted block. Each block removes one merge pass. */
+#define ZXS_BLOCK 32
+
+/* Sort n records in place, using tmp (the same length) as scratch. */
+static void zxs_sort_keys(zxs_key *a, zxs_key *tmp, size_t n, const zx_String *S) {
+    size_t b = n < ZXS_BLOCK ? n : ZXS_BLOCK;
+    for (size_t lo = 0; lo < n; lo += b) {
+        size_t len = lo + b <= n ? b : n - lo;
+        zxs_key_insertion(a + lo, len, S);
+    }
+    zxs_key *src = a, *dst = tmp;
+    for (size_t w = b; w < n; w *= 2) {
+        zxs_key_merge_pass(src, dst, n, w, S);
+        zxs_key *t = src; src = dst; dst = t;
+    }
+    if (src != a) memcpy(a, src, n * sizeof(zxs_key));
+}
+
+typedef struct { zxs_key *a, *tmp; size_t n; const zx_String *S; } zxs_run;
+
+static void *zxs_run_thread(void *p) {
+    zxs_run *r = (zxs_run *)p;
+    zxs_sort_keys(r->a, r->tmp, r->n, r->S);
+    return NULL;
+}
+
+/* Below this many records a thread costs more than it saves. */
+#define ZXS_PAR_MIN 32768
+
+/* Sort the Vec in parallel: each CPU sorts one contiguous run of keys, the
+ * sorted runs are merged, and the strings are then gathered into key order.
+ * The sort is stable (equal strings keep their order). */
 void zxs_str(zx_vec_String *v) {
     if (!v || !v->ptr || v->len < 2) return;
-    qsort(v->ptr, v->len, sizeof(zx_String), zxs_str_cmp);
+    size_t n = v->len;
+    zxs_key *keys = (zxs_key *)malloc(n * sizeof(zxs_key));
+    zxs_key *ktmp = (zxs_key *)malloc(n * sizeof(zxs_key));
+    if (!keys || !ktmp) {
+        free(keys);
+        free(ktmp);
+        qsort(v->ptr, n, sizeof(zx_String), zxs_str_cmp);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        keys[i].k1 = zxs_word(&v->ptr[i], 0);
+        keys[i].k2 = zxs_word(&v->ptr[i], 8);
+        keys[i].idx = i;
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 8) ncpu = 8;
+    size_t parts = (n >= ZXS_PAR_MIN && ncpu > 1) ? (size_t)ncpu : 1;
+    size_t c = (n + parts - 1) / parts;
+    parts = (n + c - 1) / c;
+
+    zxs_run runs[8];
+    pthread_t threads[8];
+    int started[8] = {0};
+    for (size_t k = 0; k < parts; k++) {
+        size_t lo = k * c;
+        size_t len = lo + c <= n ? c : n - lo;
+        runs[k].a = keys + lo;
+        runs[k].tmp = ktmp + lo;
+        runs[k].n = len;
+        runs[k].S = v->ptr;
+    }
+    for (size_t k = 1; k < parts; k++)
+        started[k] = pthread_create(&threads[k], NULL, zxs_run_thread, &runs[k]) == 0;
+    zxs_run_thread(&runs[0]);
+    for (size_t k = 1; k < parts; k++) {
+        if (started[k]) pthread_join(threads[k], NULL);
+        else zxs_run_thread(&runs[k]); /* could not start a thread: do it here */
+    }
+
+    /* Runs start at multiples of c, so merging from width c is aligned. */
+    zxs_key *src = keys, *dst = ktmp;
+    for (size_t w = c; w < n; w *= 2) {
+        zxs_key_merge_pass(src, dst, n, w, v->ptr);
+        zxs_key *t = src; src = dst; dst = t;
+    }
+    free(dst); /* the scratch buffer; src holds the sorted keys */
+
+    /* Gather the strings into key order. The strings are not moved in place
+     * until every key is placed, so each record is copied exactly once. */
+    zx_String *out = (zx_String *)malloc(n * sizeof(zx_String));
+    if (!out) {
+        free(src);
+        qsort(v->ptr, n, sizeof(zx_String), zxs_str_cmp);
+        return;
+    }
+    for (size_t j = 0; j < n; j++) out[j] = v->ptr[src[j].idx];
+    memcpy(v->ptr, out, n * sizeof(zx_String));
+    free(out);
+    free(src);
 }
 
 void zxs_reverse_i64(zx_slice_i64 v) {

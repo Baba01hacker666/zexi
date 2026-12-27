@@ -13,6 +13,7 @@ package driver
 // against the target module's exports and honors `pub`.
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -212,6 +213,31 @@ func (l *loader) diskPaths() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// InputFiles returns the on-disk source files the loader would read for paths,
+// resolved through every `use`/`import`/`mod` declaration but without any type
+// checking. It is the dependency closure over disk files: embedded standard
+// libraries and inline `mod { ... }` blocks are not files and are excluded. The
+// check command uses it to address its content cache, so a repeat invocation
+// with unchanged inputs skips the entire front end (Blood's incremental check)
+// rather than re-parsing and re-checking. The load phase is shared with
+// FrontEndFiles, so the file set here is exactly the one a real check would
+// read; only sema and code generation are avoided.
+func InputFiles(paths []string, opts Options) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no input files")
+	}
+	l := newLoader(diag.NewEmitter())
+	l.overlay = normalizeOverlay(opts.Overlay)
+	l.root = ProjectRoot(paths[0], opts.Root)
+	for _, path := range paths {
+		l.loadDiskFile(path)
+	}
+	if l.em.HasErrors() {
+		return nil, fmt.Errorf("input discovery failed")
+	}
+	return l.diskPaths(), nil
 }
 
 func (l *loader) loadDiskFile(filePath string) int {

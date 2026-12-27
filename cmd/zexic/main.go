@@ -342,13 +342,52 @@ func cmdCheck(c cli) int {
 		return 2
 	}
 	c.root = root
+	opts := c.opts()
+	opts.CheckOnly = true // `check` never generates C.
+
+	// Warm path: a content-addressed verdict (Blood's incremental check). The
+	// key folds in the full on-disk dependency closure (entry plus every
+	// use/import/mod the loader reaches) and the options that change meaning,
+	// but not the C toolchain, which check never invokes. On a hit the entire
+	// front end is skipped; the cached "ok" message is returned as-is. Only
+	// error-free checks are cached, so a failing program is always re-checked
+	// and its diagnostics stay fresh.
+	if !c.noCache {
+		if dir, ok := cacheRoot("check"); ok {
+			files, err := driver.InputFiles(paths, opts)
+			if err == nil {
+				if key, ok := checkCacheKey(files, nil, opts); ok {
+					if cached, ok := cacheLookup(dir, key); ok {
+						if data, err := os.ReadFile(cached); err == nil {
+							os.Stdout.Write(data)
+							return 0
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Uncached (or input discovery failed): run the full front end and report.
 	em := diag.NewEmitter()
-	art, ok := driver.FrontEndFiles(paths, c.opts(), em)
+	art, ok := driver.FrontEndFiles(paths, opts, em)
 	if !ok {
 		renderDiags(c, em, emFileID(em))
 		return 1
 	}
-	fmt.Printf("%s: ok (%d function(s), %d constant(s))\n", filepath.Base(paths[0]), len(art.Info.FnOrder), len(art.Info.Consts))
+	msg := fmt.Sprintf("%s: ok (%d function(s), %d constant(s))\n",
+		filepath.Base(paths[0]), len(art.Info.FnOrder), len(art.Info.Consts))
+	os.Stdout.WriteString(msg)
+
+	// Publish the verdict so the next identical `check` skips the front end.
+	if !c.noCache {
+		if dir, ok := cacheRoot("check"); ok {
+			if key, ok := checkCacheKey(art.Files, nil, opts); ok {
+				_ = os.WriteFile(filepath.Join(dir, key), []byte(msg), 0o644)
+				pruneCache(dir)
+			}
+		}
+	}
 	return 0
 }
 
@@ -358,8 +397,45 @@ func cmdBuild(c cli) int {
 		return 2
 	}
 	c.root = root
-	em := diag.NewEmitter()
 	opts, stats := c.optsWithBounds()
+
+	// Warm path: `build` and `run` produce the same binary, so a cached build
+	// (Blood's reused earlier result) skips the C compile and link entirely and
+	// copies the stored binary to the requested output. The check-only front
+	// end here is also the source of the content key used to publish a miss.
+	var warmKey string
+	if !c.noCache {
+		if dir, ok := cacheRoot("build"); ok {
+			checkOpts := opts
+			checkOpts.CheckOnly = true
+			checkOpts.Bounds = nil
+			checkEm := diag.NewEmitter()
+			art, ok := driver.FrontEndFiles(paths, checkOpts, checkEm)
+			if ok {
+				if key, ok := programKey(art.Files, art.Includes, opts, true); ok {
+					warmKey = key
+					if cached, ok := cacheLookup(dir, key); ok {
+						out := c.out
+						if out == "" {
+							out = driver.DefaultOutput(paths[0])
+						}
+						if err := copyFile(cached, out); err == nil {
+							fmt.Printf("built %s\n", out)
+							return 0
+						}
+					}
+				}
+			} else {
+				renderDiags(c, checkEm, checkEm.FirstFileID())
+				return 1
+			}
+		}
+	}
+
+	if !c.noCache {
+		opts.ObjCacheDir = objCacheDir()
+	}
+	em := diag.NewEmitter()
 	out, ok := driver.BuildFiles(paths, c.out, opts, em)
 	if !ok {
 		renderDiags(c, em, emFileID(em))
@@ -367,6 +443,13 @@ func cmdBuild(c cli) int {
 	}
 	reportBounds(c, stats)
 	fmt.Printf("built %s\n", out)
+
+	// Publish the freshly built binary so a later `build` or `run` reuses it.
+	if !c.noCache && warmKey != "" {
+		if dir, ok := cacheRoot("build"); ok {
+			_ = cachePublishBinary(dir, warmKey, out)
+		}
+	}
 	return 0
 }
 
@@ -419,13 +502,16 @@ func cmdRun(c cli) int {
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	out := filepath.Join(dir, driver.DefaultOutput(paths[0]))
+	if !c.noCache {
+		opts.ObjCacheDir = objCacheDir()
+	}
 	if _, ok := driver.BuildFiles(paths, out, opts, em); !ok {
 		renderDiags(c, em, emFileID(em))
 		return 1
 	}
 	reportBounds(c, stats)
 	if cacheDir != "" {
-		if bin, ok := cacheStore(cacheDir, cacheKey, out); ok {
+		if bin, ok := cacheStoreBinary(cacheDir, cacheKey, out); ok {
 			out = bin
 		}
 	}
@@ -630,7 +716,7 @@ options:
   -o <path>                  output path for build (or for bindgen)
   --opt-level=<0|1|2|3|s|z>  optimization profile (default 2; also -O2, -Os)
   --report-bounds            print index checks elided/kept by the C backend
-  --no-cache                 do not reuse run's cached binary
+  --no-cache                 skip the content-addressed cache (check/build/run)
   --cc=<path>                C compiler to use (default $CC or cc)   --emit=<c|mir|llvm>        intermediate form to print
    --backend=<c|llvm>         code generator for build/run (default c)
   --root=<dir>               project root for named imports and mod

@@ -24,7 +24,7 @@ fn walk(dir: str) -> i32 {
             return 0;
         }
         Err(e) => {
-            common::report_io("find", e);
+            common::report_file("find", dir, e);
             return 1;
         }
     }
@@ -32,7 +32,7 @@ fn walk(dir: str) -> i32 {
 
 pub fn run(root: str) -> i32 {
     if !fs::exists(root) {
-        common::report("find", "no such file or directory");
+        common::report_file("find", root, IoError::NotFound);
         return 1;
     }
     println(root);

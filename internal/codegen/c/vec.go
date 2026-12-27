@@ -388,7 +388,7 @@ func vecBorrowedReceiver(t *types.Type) bool {
 // possible; otherwise `prologue` binds it inside the expression and `epilogue`
 // drops it there.
 func (g *gen) methodReceiver(e ast.Expr, t *types.Type) (recv, prologue, epilogue string) {
-	if ast.IsPlace(e) || vecBorrowedReceiver(g.info.TypeOf(e)) {
+	if isLvalue(e) || vecBorrowedReceiver(g.info.TypeOf(e)) {
 		return g.vecReceiverValue(e), "", ""
 	}
 	if tm, ok := g.hoistRecv(e); ok {
@@ -709,7 +709,7 @@ func (g *gen) vecForLoop(x *ast.LoopExpr) string {
 		return ""
 	}
 	recv := g.vecReceiverValue(x.Iter)
-	if !ast.IsPlace(x.Iter) && !vecBorrowedReceiver(g.info.TypeOf(x.Iter)) {
+	if !isLvalue(x.Iter) && !vecBorrowedReceiver(g.info.TypeOf(x.Iter)) {
 		// Materialize the temporary and register it in the *enclosing* drop
 		// frame, so a `break` out of the loop still frees it at scope exit.
 		tm := g.tmpName()
@@ -747,7 +747,7 @@ func (g *gen) vecLenValue(x *ast.CallExpr) string {
 	if len(x.Args) != 1 {
 		return "0"
 	}
-	if ast.IsPlace(x.Args[0]) || vecBorrowedReceiver(g.info.TypeOf(x.Args[0])) {
+	if isLvalue(x.Args[0]) || vecBorrowedReceiver(g.info.TypeOf(x.Args[0])) {
 		return "(" + g.vecReceiverValue(x.Args[0]) + ").len"
 	}
 	t := g.info.TypeOf(x.Args[0])
