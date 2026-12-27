@@ -390,6 +390,16 @@ func (g *gen) preamble() {
 	g.w.line("#include <stdlib.h>")
 	g.w.line("#include <string.h>")
 	g.w.line("#include <stdarg.h>")
+	g.w.line("#include <unistd.h>")
+	// print/println of a String or str to stdout (see printOne): the bytes are
+	// written directly, with no format parsing and no strlen. It is inline, so
+	// programs that never print a string carry an unused definition for free.
+	g.w.line("/* print/println of a String or str: write the bytes directly. */")
+	g.w.line("static inline void zx_put_bytes(const char *p, size_t n, int nl) {")
+	g.w.line("    if (n) fwrite_unlocked(p, 1, n, stdout);")
+	g.w.line("    if (nl) putc_unlocked('\\n', stdout);")
+	g.w.line("}")
+	g.w.line("")
 	g.w.line("")
 	g.w.line("// Overflow detection uses the compiler builtins when they exist; without")
 	g.w.line("// them the checked helpers fall back to plain (wrapping) arithmetic.")
@@ -1476,6 +1486,10 @@ func (g *gen) funcDef(fn *sema.Fn) {
 	g.openDropFrame() // body frame
 	if fn.Name == "main" {
 		g.w.line("zx_argc = zx_argc_in; zx_argv = zx_argv_in;")
+		// Piped or redirected output is written in 64 KiB blocks instead of
+		// the 4 KiB default, so large outputs make fewer write calls. A
+		// terminal keeps its line buffering, so prompts still appear.
+		g.w.line("if (!isatty(1)) setvbuf(stdout, NULL, _IOFBF, 65536);")
 	}
 	g.blockStmts(fn.Decl.Body, ret)
 	g.closeDropFrame()
@@ -3451,6 +3465,18 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		return fmt.Sprintf(`%s("%s%s", %s)`, sink, format, nl, cast("(*"+v+")"))
 	}
 	if t != nil && t.Kind == types.StringKind {
+		if sink == "printf" {
+			nlInt := "0"
+			if nl != "" {
+				nlInt = "1"
+			}
+			if isLvalue(arg) {
+				return fmt.Sprintf(`({ zx_String *zx_pp = &%s; zx_put_bytes(zx_pp->ptr, zx_pp->len, %s); })`, g.value(arg), nlInt)
+			}
+			tm := g.tmpName()
+			return fmt.Sprintf(`({ zx_String %s = %s; zx_put_bytes(%s.ptr, %s.len, %s); zx_drop_String(&%s); })`,
+				tm, g.value(arg), tm, tm, nlInt, tm)
+		}
 		if isLvalue(arg) {
 			return fmt.Sprintf(`%s("%%s%s", zx_string_as_str(&%s))`, sink, nl, g.value(arg))
 		}
@@ -3460,6 +3486,17 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 			tm, g.value(arg), sink, nl, tm, tm)
 	}
 	if t != nil && t.Kind == types.Str {
+		nlInt := "0"
+		if nl != "" {
+			nlInt = "1"
+		}
+		// `s.as_str()` on a String place: write the String's bytes directly,
+		// which avoids strlen and the format parser.
+		if mc, ok := arg.(*ast.MethodCallExpr); ok && mc.Name == "as_str" && sink == "printf" && isLvalue(mc.Recv) {
+			if rt := g.info.TypeOf(mc.Recv); rt != nil && rt.Kind == types.StringKind {
+				return fmt.Sprintf(`({ zx_String *zx_pp = &%s; zx_put_bytes(zx_pp->ptr, zx_pp->len, %s); })`, g.value(mc.Recv), nlInt)
+			}
+		}
 		// A print position fully consumes the borrowed view, so a `String`
 		// temporary behind `as_str()` can be bound and dropped right here
 		// instead of being leaked for the rest of the program.
@@ -3472,6 +3509,13 @@ func (g *gen) printOne(arg ast.Expr, nl, sink string) string {
 		}
 	}
 	v := g.value(arg)
+	if t != nil && t.Kind == types.Str && sink == "printf" {
+		nlInt := "0"
+		if nl != "" {
+			nlInt = "1"
+		}
+		return fmt.Sprintf(`({ const char *zx_sp = %s; zx_put_bytes(zx_sp, strlen(zx_sp), %s); })`, v, nlInt)
+	}
 	if t != nil && t.Kind == types.Char {
 		// A `char` is a Unicode scalar value, not a byte: encode it as UTF-8
 		// rather than printing the low byte with `%c`.
