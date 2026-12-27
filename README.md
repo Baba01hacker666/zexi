@@ -310,6 +310,8 @@ go run ./cmd/zexic run examples/site                        # a pooled site: tem
 go run ./cmd/zexic run examples/http_app.zx                  # LEAN HTTP server: handle_get + listen (port 8000)
 go run ./cmd/zexic run examples/http_full.zx -- 8080 4       # FULL HTTP server: notes app, JSON API, forms, workers
 go run ./cmd/zexic run examples/static_server.zx -- .         # one-call static server
+go run ./cmd/zexic run examples/fire.zx -- term              # fire animation in the terminal
+go run ./cmd/zexic run examples/fire.zx -- file fire.html   # save an animated fire page (or serve 8080)
 go run ./cmd/zexic run examples/local_tools.zx -- release-42  # local os + regex helpers
 go run ./cmd/zexic run examples/zxutils -- ls examples       # BusyBox-style ls, cat, grep, wc, head, tail, find, sort, uniq
 go run ./cmd/zexic run examples/math_tools.zx                 # roots, logs, angles, and geometry
