@@ -69,3 +69,70 @@ func TestFireExample(t *testing.T) {
 		t.Errorf("ANSI output has no colour cells")
 	}
 }
+
+// fireCheckJS runs the page's script in Node against a stub canvas. It checks
+// that the palette and frame sizes match, that every pixel is opaque, and that
+// the animation loop draws the first frame and then cycles through the rest.
+const fireCheckJS = `
+const fs = require('fs');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const script = html.split('<script>')[1].split('</script>')[0];
+let drawn = 0, timers = 0, lastOn = 0;
+const ctx = {
+  createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+  putImageData(img) {
+    drawn++;
+    lastOn = 0;
+    for (let i = 0; i < img.data.length; i += 4) {
+      if (img.data[i] || img.data[i + 1] || img.data[i + 2]) lastOn++;
+      if (img.data[i + 3] !== 255) throw new Error('pixel not opaque');
+    }
+  },
+};
+global.document = { getElementById: (id) => (id === 'c' ? { getContext: () => ctx } : null) };
+global.setTimeout = (fn) => { timers++; if (timers <= 9) fn(); };
+eval(script + ';globalThis.__info = {W, H, pal: PAL.length, frames: FRAMES.length, cells: FRAMES[0].length};');
+const info = globalThis.__info;
+if (info.pal !== 36 * 3) throw new Error('palette size ' + info.pal);
+if (info.cells !== info.W * info.H) throw new Error('cell count ' + info.cells);
+if (drawn !== 10) throw new Error('draws ' + drawn + ', want 10');
+console.log('ok frames=' + info.frames + ' lastOn=' + lastOn);
+`
+
+// TestFirePageScript runs the generated page's JavaScript under Node, when Node
+// is installed, so the browser code is exercised and not only the file text.
+func TestFirePageScript(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("skipping in short mode")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler available")
+	}
+	bin := filepath.Join(t.TempDir(), "fire")
+	em := diag.NewEmitter()
+	if _, ok := driver.BuildFiles([]string{"../../examples/fire.zx"}, bin, testOptions(), em); !ok {
+		em.Render(os.Stderr, em.FirstFileID())
+		t.Fatal("failed to build examples/fire.zx")
+	}
+	dir := t.TempDir()
+	page := filepath.Join(dir, "fire.html")
+	if out, err := exec.Command(bin, "file", page, "--frames", "4", "--width", "24", "--height", "12", "--seed", "3").CombinedOutput(); err != nil {
+		t.Fatalf("fire file: %v\n%s", err, out)
+	}
+	check := filepath.Join(dir, "check.js")
+	if err := os.WriteFile(check, []byte(fireCheckJS), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(node, check, page).CombinedOutput()
+	if err != nil {
+		t.Fatalf("page script failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "ok frames=4") {
+		t.Errorf("unexpected output: %s", out)
+	}
+}

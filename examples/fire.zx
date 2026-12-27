@@ -417,9 +417,10 @@ fn main() -> i32 {
         let all = simulate_html(&mut fire, n);
         let page = html_page(width, height, fps, &all, &rgb);
 
+        // One directory per port, rewritten on each run, so repeated runs do not
+        // leave a new temporary directory behind.
         let tmp = sys::temp_dir();
-        let pid = sys::pid();
-        let dir = f"{tmp}/zexi-fire-{pid}";
+        let dir = f"{tmp}/zexi-fire-{port}";
         if let Err(e) = fs::create_dir_all(dir.as_str()) {
             println(f"fire: cannot create {dir}: {sys::message(e)}");
             return 1;
