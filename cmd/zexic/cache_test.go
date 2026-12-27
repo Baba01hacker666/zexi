@@ -113,9 +113,9 @@ func TestRunCacheStoreAndLookup(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := strings.Repeat("ab", 32)
-	got, ok := cacheStore(dir, key, built)
+	got, ok := cacheStoreBinary(dir, key, built)
 	if !ok {
-		t.Fatal("cacheStore failed")
+		t.Fatal("cacheStoreBinary failed")
 	}
 	if _, err := os.Stat(built); !os.IsNotExist(err) {
 		t.Fatalf("the temporary build still exists at %s", built)
@@ -129,8 +129,62 @@ func TestRunCacheStoreAndLookup(t *testing.T) {
 	if err := os.WriteFile(built2, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	again, ok := cacheStore(dir, key, built2)
+	again, ok := cacheStoreBinary(dir, key, built2)
 	if !ok || again != got {
 		t.Fatalf("second store = %q, %v; want the existing entry", again, ok)
+	}
+}
+
+// TestCheckCacheKeyOmitsToolchain checks that `check`'s key ignores the C
+// compiler's identity: checking never invokes cc, so swapping the toolchain
+// must not invalidate a cached verdict.
+func TestCheckCacheKeyOmitsToolchain(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.zx")
+	if err := os.WriteFile(src, []byte("fn main() { println(1); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	k1, ok := checkCacheKey([]string{src}, nil, driver.Options{OptLevel: "2"})
+	if !ok {
+		t.Fatal("checkCacheKey failed")
+	}
+	k2, ok := checkCacheKey([]string{src}, nil, driver.Options{OptLevel: "2", CC: "clang"})
+	if !ok {
+		t.Fatal("checkCacheKey failed with a different CC")
+	}
+	if k1 != k2 {
+		t.Fatal("check key changed with the C compiler, though check never invokes cc")
+	}
+	// The check key must still differ from the run key for the same source:
+	// the run key folds in the toolchain.
+	rk, ok := runCacheKey([]string{src}, nil, driver.Options{OptLevel: "2"})
+	if !ok || rk == k1 {
+		t.Fatal("check and run keys must differ")
+	}
+}
+
+// TestBuildCachePublishAndRestore checks that a built binary can be published
+// into the build cache (leaving the original in place) and later restored to a
+// new output path, the path a repeated `build` would skip the C compile for.
+func TestBuildCachePublishAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "prog")
+	if err := os.WriteFile(out, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key := strings.Repeat("cd", 32)
+	if !cachePublishBinary(dir, key, out) {
+		t.Fatal("cachePublishBinary failed")
+	}
+	if _, err := os.Stat(out); err != nil {
+		t.Fatalf("the original output should survive publishing: %v", err)
+	}
+	restored := filepath.Join(dir, "prog2")
+	if err := copyFile(filepath.Join(dir, key), restored); err != nil {
+		t.Fatalf("copy from cache failed: %v", err)
+	}
+	hit, ok := cacheLookup(dir, key)
+	if !ok || hit != filepath.Join(dir, key) {
+		t.Fatalf("cacheLookup = %q, %v", hit, ok)
 	}
 }
