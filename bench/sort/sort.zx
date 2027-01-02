@@ -38,10 +38,12 @@ fn main() -> i32 {
     let mut checksum: i64 = 0;
     let mut round: i64 = 0;
     while round < 4 * scale {
+        // The generator wraps on purpose: `*%` and `+%` are modular in every
+        // profile, where a plain `*` would trip the debug overflow check.
         let mut x: i64 = 12345 + round;
         let mut i: i64 = 0;
         while i < N {
-            x = x * 6364136223846793005 + 1442695040888963407;
+            x = x *% 6364136223846793005 +% 1442695040888963407;
             a[i as usize] = (x & 0x7fffffffffffffff) % 1000000;
             i += 1;
         }

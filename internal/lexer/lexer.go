@@ -533,24 +533,40 @@ func (l *Lexer) scanOperator(startPos token.Position, startOff int) token.Token 
 			kind = token.KindPipe
 		}
 	case '+':
-		if l.peekAt(1) == '=' {
+		// `+%` is the wrapping form: `%` cannot start an operand, so it never
+		// begins anything else.
+		switch {
+		case l.peekAt(1) == '%' && l.peekAt(2) == '=':
+			kind, n = token.KindPlusPctEq, 3
+		case l.peekAt(1) == '%':
+			kind, n = token.KindPlusPct, 2
+		case l.peekAt(1) == '=':
 			kind, n = token.KindPlusEq, 2
-		} else {
+		default:
 			kind = token.KindPlus
 		}
 	case '-':
-		switch l.peekAt(1) {
-		case '=':
+		switch {
+		case l.peekAt(1) == '%' && l.peekAt(2) == '=':
+			kind, n = token.KindMinusPctEq, 3
+		case l.peekAt(1) == '%':
+			kind, n = token.KindMinusPct, 2
+		case l.peekAt(1) == '=':
 			kind, n = token.KindMinusEq, 2
-		case '>':
+		case l.peekAt(1) == '>':
 			kind, n = token.KindArrow, 2
 		default:
 			kind = token.KindMinus
 		}
 	case '*':
-		if l.peekAt(1) == '=' {
+		switch {
+		case l.peekAt(1) == '%' && l.peekAt(2) == '=':
+			kind, n = token.KindStarPctEq, 3
+		case l.peekAt(1) == '%':
+			kind, n = token.KindStarPct, 2
+		case l.peekAt(1) == '=':
 			kind, n = token.KindStarEq, 2
-		} else {
+		default:
 			kind = token.KindStar
 		}
 	case '/':

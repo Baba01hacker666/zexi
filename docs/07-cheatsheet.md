@@ -130,14 +130,17 @@ r#"say "hi""#  r##"a #" b"##       // raw strings with `#`s may contain quotes
 ## 7.5 Bindings
 
 ```zx
-let a = 40;          // immutable, type inferred
-let mut b: i64 = 2;  // mutable, annotated
+let a = 40;          // read-only, type inferred
+let mut b: i64 = 2;  // explicit mut, annotated
 b += 3;
+let c = 1;           // optional mut: c is mutable because the next line changes it
+c = 2;
 ```
 
-A non-`mut` binding cannot be assigned to — not directly, not through a field
-or index (`a.x = 1`, `xs[0] = 1`), not by taking `&mut`, and not by calling a
-`&mut self` method (E0596).
+`mut` is optional. A `let` is mutable when the rest of its block assigns to it
+(directly, through a field or index, or with `+=`), takes `&mut` of it, or calls
+a method on it. Write `let mut` to say so up front. Mutation through an
+immutable `&T` or a `&self` receiver is still an error (E0596).
 
 ## 7.6 Operators
 
@@ -404,6 +407,7 @@ copy instead of moving.
 
 ```zx
 let mut v: Vec<i64> = Vec::new();     // or Vec::with_capacity(100)
+let w: Vec<i64> = vec![1, 2, 3];      // literal; element type from the annotation
 v.push(10);
 v.push(20);
 v.insert(1, 15);                      // shift-insert at an index

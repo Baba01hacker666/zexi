@@ -84,7 +84,7 @@ milliseconds, peak RSS, and checksum, for tooling.
 
 `bench/bounds` is the target of the conservative bounds-check elimination in
 the C backend: the accumulation loop indexes a shared slice with
-`for i in 0..s.len()`, which the compiler can prove in range without the C
+`for i in 0..s.len()`, which the fact analyser proves in range without the C
 optimizer's help. `zexic build bench/bounds/bounds.zx --report-bounds` reports
 `2 elided, 0 kept`. At `-O0` this is a large win (the helper call disappears);
 at `-O2` GCC already removes the check from this shape, so the row measures

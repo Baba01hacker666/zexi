@@ -47,10 +47,14 @@ type Fn struct {
 	ParamNames []string
 	Defaults   []ast.Expr
 	Ret        *types.Type
-	Self       *SelfParam
-	Recv       *types.Type // receiver type for methods (struct or enum), else nil
-	Extern     bool
-	ABI        string
+	// InferRet marks a non-generic function written without `->`: its return
+	// type is the type of its body's tail, found by checkBodies before any
+	// caller is checked (see inferReturnTypes).
+	InferRet bool
+	Self     *SelfParam
+	Recv     *types.Type // receiver type for methods (struct or enum), else nil
+	Extern   bool
+	ABI      string
 	// Variadic marks an `extern "C"` declaration whose parameter list ends
 	// with `...`: the fixed parameters are checked as usual, and any
 	// further arguments are passed through with C's default argument
@@ -200,7 +204,21 @@ func (in *Info) PlaceThroughBorrow(e ast.Expr) bool {
 
 // Check resolves names and infers types across the file.
 func Check(file *ast.File) (*Info, []diag.Diagnostic) {
+	return CheckLazy(file, nil)
+}
+
+// CheckLazy is Check, except that a function in lazy has its body checked only
+// when checked code can reach it. Its signature is still collected, so callers
+// type-check against it. A lazy function nothing reaches is dropped from
+// Info.FnOrder, so later passes and codegen never see it. Callers pass only
+// functions whose bodies cannot change a caller's types (an explicit return
+// type), and whose unchecked bodies cannot hide a diagnostic the user can act
+// on (the standard library).
+func CheckLazy(file *ast.File, lazy map[*ast.FnDecl]bool) (*Info, []diag.Diagnostic) {
 	c := &checker{
+		lazy:    lazy,
+		reached: map[*Fn]bool{},
+		visited: map[*Fn]bool{},
 		info: &Info{
 			File:           file,
 			Fns:            map[string]*Fn{},
@@ -268,8 +286,11 @@ func dedupeDiags(ds []diag.Diagnostic) []diag.Diagnostic {
 }
 
 type checker struct {
-	info *Info
-	errs []diag.Diagnostic
+	// vecWant is the Vec type a `vec![...]` block was given; its binding
+	// reads it when checked.
+	vecWant *types.Type
+	info    *Info
+	errs    []diag.Diagnostic
 
 	aliasDecls map[string]*ast.TypeAlias
 	aliasTypes map[string]*types.Type
@@ -294,11 +315,26 @@ type checker struct {
 	// integer type in place (see adoptInt).
 	pending map[*types.Type]*pendingInt
 
-	scope     []map[string]*types.Type // local bindings, innermost last
-	mutScope  []map[string]bool        // mutability of tracked bindings (else permissive)
-	typeEnv   map[string]*types.Type   // in-scope type parameters (name -> type)
-	cur       *Fn
-	loopDepth int
+	scope    []map[string]*types.Type // local bindings, innermost last
+	mutScope []map[string]bool        // mutability of tracked bindings (else permissive)
+	// inferredMut marks `let` bindings written without `mut` that the rest of
+	// their block mutates; they are treated as mutable (optional `mut`).
+	inferredMut map[*ast.LetStmt]bool
+	// bodyDone records functions whose bodies inferReturnTypes already checked.
+	bodyDone map[*Fn]bool
+	// lazy, reached, and visited drive CheckLazy: the lazy declarations, the
+	// functions checked code refers to, and the functions whose bodies ran.
+	lazy    map[*ast.FnDecl]bool
+	reached map[*Fn]bool
+	visited map[*Fn]bool
+	// bareReturn is set when the body being inferred contains `return;`.
+	bareReturn bool
+	// waitingUnit[g] lists the functions whose bodies called g while g's
+	// return type was unknown, so they assumed g returns `()`.
+	waitingUnit map[*Fn][]*Fn
+	typeEnv     map[string]*types.Type // in-scope type parameters (name -> type)
+	cur         *Fn
+	loopDepth   int
 	// lambdas is the stack of closures being checked, innermost last. Each
 	// frame remembers the scope depth it opened at, so resolving a name below
 	// that depth is a capture.
@@ -893,6 +929,7 @@ func (c *checker) collectImpl(d *ast.ImplBlock) {
 			}
 			c.info.Methods[name][m.Name] = fn
 			if !fn.Generic {
+				markInferRet(fn)
 				c.info.FnOrder = append(c.info.FnOrder, fn)
 			}
 		}
@@ -1071,6 +1108,7 @@ func (c *checker) collectFn(d *ast.FnDecl, extern bool, abi string) {
 	}
 	c.info.Fns[d.Name] = fn
 	if !fn.Generic {
+		markInferRet(fn)
 		c.info.FnOrder = append(c.info.FnOrder, fn)
 	}
 }
@@ -1356,50 +1394,250 @@ func (c *checker) checkCBody(fn *Fn, cb *ast.CBodyExpr) {
 }
 
 func (c *checker) checkBodies() {
+	c.inferReturnTypes()
+	// A C caller reaches a `no_mangle` function by name, so it is a root.
+	for _, fn := range c.info.FnOrder {
+		if fn.NoMangle {
+			c.reached[fn] = true
+		}
+	}
 	// A worklist: instantiating a generic call appends the concrete function to
 	// FnOrder, and it must be checked in turn. `len` is re-evaluated on every
 	// iteration on purpose, so the bound must not be hoisted (intrange would
-	// range over a snapshot of the original length).
-	for i := 0; i < len(c.info.FnOrder); i++ { //nolint:intrange // FnOrder grows during the loop
-		fn := c.info.FnOrder[i]
-		if fn.Decl.Body == nil {
+	// range over a snapshot of the original length). A lazy function reached
+	// late in the list is picked up by the next pass.
+	closuresSeen := 0
+	for progress := true; progress; {
+		progress = false
+		// Closures are emitted unconditionally, so a callee named only in a
+		// closure body is reachable (see ReachedFns).
+		for ; closuresSeen < len(c.info.ClosureOrd); closuresSeen++ {
+			lam := c.info.ClosureOrd[closuresSeen]
+			ast.Walk(lam.Body, func(e ast.Expr) { c.markRef(e) })
+			progress = true
+		}
+		for i := 0; i < len(c.info.FnOrder); i++ { //nolint:intrange // FnOrder grows during the loop
+			fn := c.info.FnOrder[i]
+			if fn.Decl.Body == nil || c.visited[fn] || c.deferred(fn) {
+				continue
+			}
+			c.visited[fn] = true
+			// inferReturnTypes may already have checked this body; its
+			// callees still need marking.
+			if !c.bodyDone[fn] {
+				c.checkFnBody(fn)
+			}
+			c.markCallees(fn)
+			progress = true
+		}
+	}
+	c.pruneUnchecked()
+}
+
+// deferred reports whether fn is a lazy function that checked code has not
+// reached yet, so its body must not be checked.
+func (c *checker) deferred(fn *Fn) bool {
+	return c.lazy[fn.Decl] && !c.reached[fn]
+}
+
+// markCallees records every function the checked body of fn refers to, as a
+// call or as a function value. Any reference is kept, not only calls, so the
+// set is a superset of what codegen reaches.
+func (c *checker) markCallees(fn *Fn) {
+	ast.Walk(fn.Decl.Body, func(e ast.Expr) { c.markRef(e) })
+}
+
+// markRef records the function an expression refers to, if any. It mirrors
+// Info.calleeOf for the checked program, so sema and codegen agree.
+func (c *checker) markRef(e ast.Expr) {
+	if f := c.info.Resolved[e]; f != nil {
+		c.reached[f] = true
+	}
+	if f := c.info.FnValues[e]; f != nil {
+		c.reached[f] = true
+	}
+	if id, ok := e.(*ast.IdentExpr); ok {
+		if f := c.info.Fns[id.Name]; f != nil {
+			c.reached[f] = true
+		}
+	}
+	if p, ok := e.(*ast.PathExpr); ok && len(p.Segments) == 1 {
+		if f := c.info.Fns[p.Segments[0]]; f != nil {
+			c.reached[f] = true
+		}
+	}
+}
+
+// pruneUnchecked removes the lazy functions whose bodies were never checked.
+func (c *checker) pruneUnchecked() {
+	kept := c.info.FnOrder[:0]
+	for _, fn := range c.info.FnOrder {
+		if c.deferred(fn) && !c.visited[fn] && !c.bodyDone[fn] {
 			continue
 		}
-		c.cur = fn
-		c.scope = c.scope[:0]
-		c.pushScope()
-		for i, p := range fn.Decl.Params {
-			if i >= len(fn.Params) {
-				break
-			}
-			c.declare(p.Name, fn.Params[i])
+		kept = append(kept, fn)
+	}
+	c.info.FnOrder = kept
+}
+
+// checkFnBody type-checks one function body against its signature and returns
+// the type of the body block.
+func (c *checker) checkFnBody(fn *Fn) *types.Type {
+	var bt *types.Type
+	c.cur = fn
+	c.scope = c.scope[:0]
+	c.pushScope()
+	for i, p := range fn.Decl.Params {
+		if i >= len(fn.Params) {
+			break
 		}
-		if fn.Self != nil && fn.Self.ByRef && !fn.Self.Mut {
-			// `&self` methods may not mutate the receiver.
-			c.markMut("self", false)
+		c.declare(p.Name, fn.Params[i])
+	}
+	if fn.Self != nil && fn.Self.ByRef && !fn.Self.Mut {
+		// `&self` methods may not mutate the receiver.
+		c.markMut("self", false)
+	}
+	var want *types.Type
+	if fn.Ret.Kind != types.Unit {
+		want = fn.Ret
+	}
+	c.cbodyOK = cbodyOf(fn.Decl.Body)
+	c.withBindings(fn.Bindings, func() {
+		bt = c.checkBlockWith(fn.Decl.Body, want)
+		if cb := cbodyOf(fn.Decl.Body); cb != nil && c.info.Types[cb] != nil && c.info.Types[cb].Kind != types.Invalid {
+			c.checkCBody(fn, cb)
 		}
-		var want *types.Type
+		c.cbodyOK = nil
 		if fn.Ret.Kind != types.Unit {
-			want = fn.Ret
-		}
-		c.cbodyOK = cbodyOf(fn.Decl.Body)
-		c.withBindings(fn.Bindings, func() {
-			bt := c.checkBlockWith(fn.Decl.Body, want)
-			if cb := cbodyOf(fn.Decl.Body); cb != nil && c.info.Types[cb] != nil && c.info.Types[cb].Kind != types.Invalid {
-				c.checkCBody(fn, cb)
-			}
-			c.cbodyOK = nil
-			if fn.Ret.Kind != types.Unit {
-				// An invalid body type has already been diagnosed; don't pile on.
-				if !c.exprAlwaysReturns(fn.Decl.Body) && bt.Kind != types.Never && bt.Kind != types.Invalid {
-					if !c.assignable(fn.Ret, bt) {
-						c.errf(fn.Decl.Body.Sp, "E0308", "function `%s` returns `%s` but its body has type `%s`", fn.Name, fn.Ret, bt)
-					}
+			// An invalid body type has already been diagnosed; don't pile on.
+			if !c.exprAlwaysReturns(fn.Decl.Body) && bt.Kind != types.Never && bt.Kind != types.Invalid {
+				if !c.assignable(fn.Ret, bt) {
+					c.errf(fn.Decl.Body.Sp, "E0308", "function `%s` returns `%s` but its body has type `%s`", fn.Name, fn.Ret, bt)
 				}
 			}
-		})
-		c.popScope()
+		}
+	})
+	c.popScope()
+	return bt
+}
+
+// markInferRet flags a non-generic function that has a body but no `->`.
+// `main` keeps its established rule (no annotation means `()`).
+func markInferRet(fn *Fn) {
+	fn.InferRet = fn.Decl.Ret == nil && fn.Decl.Body != nil && !fn.Extern && fn.QualName != "main"
+}
+
+// inferReturnTypes checks the bodies of every InferRet function, callees
+// before callers, so that each caller sees the inferred type. A cycle among
+// inferred functions cannot be ordered, so it is an error: one of them needs
+// an explicit `->`.
+func (c *checker) inferReturnTypes() {
+	c.bodyDone = map[*Fn]bool{}
+	c.waitingUnit = map[*Fn][]*Fn{}
+	var todo []*Fn
+	byName := map[string][]*Fn{}
+	for _, fn := range c.info.FnOrder {
+		if fn.InferRet && fn.Decl.Body != nil {
+			todo = append(todo, fn)
+			byName[fn.Name] = append(byName[fn.Name], fn)
+		}
 	}
+	// Name matching only orders the work: `x.push()` may be any `push`, so a
+	// name cycle is not yet an error. inferBody reports a real cycle from the
+	// calls that type checking resolved (see recursiveCallee).
+	state := map[*Fn]int{}
+	var visit func(fn *Fn)
+	visit = func(fn *Fn) {
+		if state[fn] != 0 {
+			return
+		}
+		state[fn] = 1
+		for name := range calledNames(fn.Decl.Body) {
+			for _, callee := range byName[name] {
+				visit(callee)
+			}
+		}
+		c.inferBody(fn)
+		state[fn] = 2
+	}
+	for _, fn := range todo {
+		visit(fn)
+	}
+}
+
+// inferBody checks an InferRet function's body and records its return type:
+// the type of the tail expression, or `()` when the body has no value.
+func (c *checker) inferBody(fn *Fn) {
+	c.bareReturn = false
+	bt := c.checkFnBody(fn)
+	ret := types.UnitT
+	switch {
+	case bt == nil, bt.Kind == types.Never, bt.Kind == types.Unit:
+	case bt.Kind == types.Invalid:
+		ret = types.InvalidT
+	default:
+		ret = bt
+	}
+	if c.bareReturn && ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		c.errf(fn.Decl.Sp, "E0308", "`%s` returns `%s`, so its `return` needs a value: write `-> %s`", fn.Name, ret, ret)
+	}
+	// A call to a function whose type is still unknown was checked as `()`.
+	// That is consistent only if the final type is `()` too, so the assumption
+	// is recorded and checked when the callee is known.
+	selfCall := false
+	for _, g := range c.unknownCallees(fn) {
+		if g == fn {
+			selfCall = true
+			continue
+		}
+		c.waitingUnit[g] = append(c.waitingUnit[g], fn)
+	}
+	if selfCall && ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		c.errf(fn.Decl.Sp, "E0282", "recursive function `%s` needs an explicit return type: write `-> T`", fn.Name)
+		ret = types.InvalidT
+	}
+	fn.Ret = ret
+	c.bodyDone[fn] = true
+	if ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		for _, f := range c.waitingUnit[fn] {
+			c.errf(f.Decl.Sp, "E0282", "`%s` calls `%s` before its return type was known, so it assumed `()`: write `-> %s` on `%s`", f.Name, fn.Name, ret, fn.Name)
+		}
+	}
+}
+
+// unknownCallees returns the functions fn's body calls whose return type is
+// still being inferred, fn itself included.
+func (c *checker) unknownCallees(fn *Fn) []*Fn {
+	var out []*Fn
+	seen := map[*Fn]bool{}
+	ast.Walk(fn.Decl.Body, func(e ast.Expr) {
+		target := c.info.Resolved[e]
+		if target != nil && target.InferRet && !c.bodyDone[target] && !seen[target] {
+			seen[target] = true
+			out = append(out, target)
+		}
+	})
+	return out
+}
+
+// calledNames collects the identifiers a body refers to: callees, methods
+// called, and names used as values. Over-approximating is safe here: it can
+// only add ordering edges.
+func calledNames(body *ast.Block) map[string]bool {
+	names := map[string]bool{}
+	ast.Walk(body, func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.IdentExpr:
+			names[x.Name] = true
+		case *ast.PathExpr:
+			if n := len(x.Segments); n > 0 {
+				names[x.Segments[n-1]] = true
+			}
+		case *ast.MethodCallExpr:
+			names[x.Name] = true
+		}
+	})
+	return names
 }
 
 // exprAlwaysReturns reports whether evaluating e diverges via `return`.
@@ -1440,6 +1678,10 @@ func (c *checker) checkBlock(b *ast.Block) { c.checkBlockWith(b, nil) }
 func (c *checker) checkBlockWith(b *ast.Block, want *types.Type) *types.Type {
 	c.pushScope()
 	defer c.popScope()
+	c.inferMutLets(b)
+	if b.VecLit {
+		c.vecWant = want
+	}
 	for _, s := range b.Stmts {
 		c.checkStmt(s)
 	}
@@ -1466,6 +1708,9 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		if st.Ty != nil {
 			declared = c.resolveType(st.Ty)
 		}
+		if st.VecLit {
+			declared = c.vecLitType(st.Sp)
+		}
 		var initT *types.Type
 		if st.Val != nil {
 			initT = c.checkExpr(st.Val, declared)
@@ -1487,7 +1732,7 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		c.info.DeclTypes[st] = ty
 		c.bindPattern(st.Pat, ty)
 		if bp, ok := st.Pat.(*ast.BindPat); ok {
-			c.markMut(bp.Name, st.Mut)
+			c.markMut(bp.Name, st.Mut || c.inferredMut[st])
 		}
 	case *ast.DeferStmt:
 		if exprHasJump(st.X) {
@@ -2340,6 +2585,12 @@ func (c *checker) inferBinary(x *ast.BinExpr, expected *types.Type) *types.Type 
 			c.errAt(x, "E0308", "bitwise operators require integers, found `%s`", lt)
 		}
 		return lt
+	case token.KindPlusPct, token.KindMinusPct, token.KindStarPct:
+		// Wrapping arithmetic is modulo 2^N, which only integers have.
+		if !lt.Kind.IsInt() {
+			c.errAt(x, "E0308", "wrapping operators require integers, found `%s`", lt)
+		}
+		return lt
 	case token.KindPlus, token.KindMinus, token.KindStar, token.KindSlash:
 		if !lt.Kind.IsNumeric() {
 			c.errAt(x, "E0308", "arithmetic operators require numbers, found `%s`", lt)
@@ -2433,6 +2684,8 @@ func (c *checker) inferAssign(x *ast.AssignExpr) *types.Type {
 			}
 		case x.Op == token.KindPercentEq && !lt.Kind.IsInt():
 			c.errAt(x, "E0308", "`%%=` requires integers, found `%s`", lt)
+		case x.Op.IsWrapping() && !lt.Kind.IsInt():
+			c.errAt(x, "E0308", "wrapping operators require integers, found `%s`", lt)
 		case !lt.Kind.IsNumeric():
 			c.errAt(x, "E0308", "compound assignment requires a numeric type, found `%s`", lt)
 		}
@@ -4009,6 +4262,24 @@ func (c *checker) inferSlice(x *ast.SliceExpr) *types.Type {
 		}
 	}
 	return types.StringT
+}
+
+// vecLitType gives the binding of a `vec![...]` block its Vec type from the
+// block's expected type. Without one, or with a different expected type, it
+// reports the error once here and returns `<invalid>`, which keeps the
+// element checks quiet.
+func (c *checker) vecLitType(sp token.Span) *types.Type {
+	want := c.vecWant
+	c.vecWant = nil
+	switch {
+	case want != nil && (want.Kind == types.VecKind || want.Kind == types.Invalid):
+		return want
+	case want != nil:
+		c.errf(sp, "E0308", "mismatched types: expected `%s`, found `Vec` from `vec![...]`", want)
+	default:
+		c.errf(sp, "E0282", "cannot infer the element type of `vec![...]`; annotate the binding, as in `let v: Vec<T> = vec![...]`")
+	}
+	return &types.Type{Kind: types.Invalid}
 }
 
 // inferArrayLit checks `[a, b, c]` and `[value; count]`, using the expected
@@ -5743,6 +6014,15 @@ func (c *checker) returnType() *types.Type {
 func (c *checker) inferJump(x *ast.JumpExpr) *types.Type {
 	switch x.Kind {
 	case token.KindReturn:
+		if c.cur != nil && c.cur.InferRet && len(c.lambdas) == 0 {
+			if x.Val != nil {
+				c.checkExpr(x.Val, nil)
+				c.errf(x.Sp, "E0308", "this function has no `-> T`, so `return` cannot take a value; write the return type")
+			} else {
+				c.bareReturn = true
+			}
+			return types.NeverT
+		}
 		if c.returnType() == nil {
 			return types.NeverT
 		}
@@ -5908,6 +6188,11 @@ func (c *checker) resolveType(t ast.Type) *types.Type {
 		c.indirect++
 		elem := c.resolveType(x.Elem)
 		c.indirect--
+		// `str` is already the borrowed string type (literals, std, docs), so
+		// a shared `&str` is the same type. `&mut str` stays a real reference.
+		if !x.Mut && elem != nil && elem.Kind == types.Str {
+			return types.StrT
+		}
 		return types.RefTo(elem, x.Mut)
 	case *ast.PtrType:
 		c.indirect++
@@ -5967,6 +6252,10 @@ func (c *checker) assignable(dst, src *types.Type) bool {
 	// `&mut T` coerces to `&T`.
 	if dst.Kind == types.Ref && src.Kind == types.Ref && !dst.Mut && src.Mut {
 		return types.Equal(dst.Elem, src.Elem)
+	}
+	// `&String` is a `str` view of the same text.
+	if dst.Kind == types.Str && src.Kind == types.Ref && !src.Mut && src.Elem != nil && src.Elem.Kind == types.StringKind {
+		return true
 	}
 	// Unsizing: a borrow of a fixed array is a slice of the same elements.
 	// `&mut [T; N]` also satisfies `&[T]`; the other direction does not hold.
@@ -6036,6 +6325,96 @@ func (c *checker) popScope() {
 	if len(c.mutScope) > 0 {
 		c.mutScope = c.mutScope[:len(c.mutScope)-1]
 	}
+}
+
+// inferMutLets decides, for each `let x` without `mut` in block b, whether the
+// rest of the block mutates x: an assignment to it (or a field/index of it), a
+// `&mut` borrow, or a method call on it. If so the binding is mutable, so `mut`
+// is optional. A later `let` of the same name ends the scan, because it shadows
+// x from then on. The scan is conservative: a method call counts as a possible
+// mutation, which can only grant mutability, never take it away.
+func (c *checker) inferMutLets(b *ast.Block) {
+	var sets []map[string]bool
+	for i, s := range b.Stmts {
+		l, ok := s.(*ast.LetStmt)
+		if !ok || l.Mut {
+			continue
+		}
+		bp, ok := l.Pat.(*ast.BindPat)
+		if !ok || bp.Name == "" || bp.Name == "_" {
+			continue
+		}
+		// The per-statement mutation sets are built once per block, on the
+		// first immutable `let`, so a block costs one walk rather than one
+		// walk per binding.
+		if sets == nil {
+			sets = mutationSets(b)
+		}
+		if mutatedAfter(b, sets, i+1, bp.Name) {
+			if c.inferredMut == nil {
+				c.inferredMut = map[*ast.LetStmt]bool{}
+			}
+			c.inferredMut[l] = true
+		}
+	}
+}
+
+// mutationSets returns, for each statement of b and then for its tail, the set
+// of names that statement mutates (see mutatedNames).
+func mutationSets(b *ast.Block) []map[string]bool {
+	sets := make([]map[string]bool, len(b.Stmts)+1)
+	for i, s := range b.Stmts {
+		sets[i] = mutatedNames(s)
+	}
+	if b.Tail != nil {
+		sets[len(b.Stmts)] = mutatedNames(b.Tail)
+	}
+	return sets
+}
+
+// mutatedAfter reports whether name is mutated by the statements and tail that
+// follow its binding in the same block, stopping at a shadowing `let`.
+func mutatedAfter(b *ast.Block, sets []map[string]bool, from int, name string) bool {
+	for j := from; j < len(b.Stmts); j++ {
+		if l, ok := b.Stmts[j].(*ast.LetStmt); ok {
+			if bp, ok := l.Pat.(*ast.BindPat); ok && bp.Name == name {
+				// The initializer still sees the old binding.
+				return sets[j][name]
+			}
+		}
+		if sets[j][name] {
+			return true
+		}
+	}
+	return b.Tail != nil && sets[len(b.Stmts)][name]
+}
+
+// mutatedNames returns the binding names that the expressions under root
+// mutate: assigned to or a part of them, borrowed mutably, or a method called
+// on them.
+func mutatedNames(root any) map[string]bool {
+	var out map[string]bool
+	add := func(e ast.Expr) {
+		if n := mutRoot(e); n != "" {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[n] = true
+		}
+	}
+	ast.Walk(root, func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.AssignExpr:
+			add(x.Lhs)
+		case *ast.UnExpr:
+			if x.Op == token.KindAmp && x.Mut {
+				add(x.X)
+			}
+		case *ast.MethodCallExpr:
+			add(x.Recv)
+		}
+	})
+	return out
 }
 
 // markMut records whether a `let`/`for` binding is mutable. Names that are
@@ -6485,6 +6864,18 @@ func (c *checker) evalConstBinary(x *ast.BinExpr) (ConstVal, bool) {
 	}
 	a, b := l.Int, r.Int
 	var out int64
+	if base, ok := x.Op.WrappingBase(); ok {
+		// Modulo 2^64 here, which is the low bits of every narrower result.
+		switch base {
+		case token.KindPlus:
+			out = int64(uint64(a) + uint64(b))
+		case token.KindMinus:
+			out = int64(uint64(a) - uint64(b))
+		case token.KindStar:
+			out = int64(uint64(a) * uint64(b))
+		}
+		return ConstVal{Ty: types.I32T, Int: out, Uint: uint64(out), Untyped: l.Untyped && r.Untyped}, true
+	}
 	switch x.Op {
 	case token.KindPlus:
 		out = a + b
@@ -6670,7 +7061,7 @@ func (c *checker) compoundKindOK(op token.Kind, lhs *types.Type) bool {
 	case token.KindPlusEq:
 		return lhs.Kind.IsNumeric() || lhs.Kind == types.StringKind
 	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
-		token.KindCaretEq, token.KindPercentEq:
+		token.KindCaretEq, token.KindPercentEq, token.KindPlusPctEq, token.KindMinusPctEq, token.KindStarPctEq:
 		return lhs.Kind.IsInt()
 	default:
 		return lhs.Kind.IsNumeric()
@@ -6688,7 +7079,7 @@ func (c *checker) compoundOperandOK(op token.Kind, lhs, rhs *types.Type) bool {
 	}
 	switch op {
 	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
-		token.KindCaretEq, token.KindPercentEq:
+		token.KindCaretEq, token.KindPercentEq, token.KindPlusPctEq, token.KindMinusPctEq, token.KindStarPctEq:
 		return rhs.Kind.IsInt()
 	default:
 		// Mixed integer widths are allowed, as they always have been in

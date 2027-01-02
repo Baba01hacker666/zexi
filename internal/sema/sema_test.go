@@ -637,9 +637,25 @@ func TestErgonomicsAccepted(t *testing.T) {
 	}
 }
 
-// TestImmutableBindings covers the `mut` enforcement pass.
+// TestImmutableBindings covers the `mut` enforcement pass. `mut` is optional:
+// a `let` is mutable when the rest of its block mutates it, so most of these
+// programs compile. Mutating through an immutable shared reference is still an
+// error, because that reference's type forbids it, not the binding.
 func TestImmutableBindings(t *testing.T) {
 	rejected := []struct{ name, src string }{
+		{"assign-field-in-ref-self",
+			"struct C { n: i32 }\nimpl C { fn bad(&self) { self.n += 1; } }\nfn main() -> i32 { let c = C { n: 0 }; c.bad(); 0 }"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, codes := check(t, tc.src)
+			if ok || !has(codes, "E0596") {
+				t.Fatalf("expected E0596, got %v", codes)
+			}
+		})
+	}
+
+	inferred := []struct{ name, src string }{
 		{"assign-to-let",
 			"fn main() -> i32 { let x = 1; x = 2; println(x); 0 }"},
 		{"compound-assign-to-let",
@@ -651,17 +667,20 @@ func TestImmutableBindings(t *testing.T) {
 		{"ref-mut-of-let",
 			"fn f(p: &mut i32) { *p = 1; }\nfn main() -> i32 { let x = 0; f(&mut x); println(x); 0 }"},
 		{"str-method-on-let",
-			"fn main() -> i32 { let s = String::from(\"a\"); s.push(98); println(s); 0 }"},
+			"fn main() -> i32 { let s = String::from(\"a\"); s.push_str(\"b\"); println(s); 0 }"},
 		{"str-pluseq-on-let",
 			"fn main() -> i32 { let s = String::from(\"a\"); s += \"b\"; println(s); 0 }"},
-		{"assign-field-in-ref-self",
-			"struct C { n: i32 }\nimpl C { fn bad(&self) { self.n += 1; } }\nfn main() -> i32 { let c = C { n: 0 }; c.bad(); 0 }"},
+		{"mutation-in-tail",
+			"fn main() -> i32 { let x = 1; { x = 5; }; println(x); 0 }"},
+		{"deferred-init-let",
+			"fn main() -> i32 { let x: i32; x = 4; println(x); 0 }"},
+		{"read-only-let-stays-fine",
+			"fn main() -> i32 { let x = 1; let y = x + 1; println(y); 0 }"},
 	}
-	for _, tc := range rejected {
+	for _, tc := range inferred {
 		t.Run(tc.name, func(t *testing.T) {
-			ok, codes := check(t, tc.src)
-			if ok || !has(codes, "E0596") {
-				t.Fatalf("expected E0596, got %v", codes)
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected the binding to be inferred mutable, got %v", codes)
 			}
 		})
 	}
@@ -2525,5 +2544,39 @@ fn main() {
 		if ok, codes := check(t, src); !ok {
 			t.Errorf("%s: rejected with %v", name, codes)
 		}
+	}
+}
+
+// TestInferredReturnTypes covers functions written without `->`: the return
+// type is the tail's type, callers may come first, and recursion needs `->`
+// unless the function returns `()`.
+func TestInferredReturnTypes(t *testing.T) {
+	accepted := []struct{ name, src string }{
+		{"tail-type", "fn square(n: i64) { n * n }\nfn main() -> i32 { let x: i64 = square(3); 0 }"},
+		{"caller-first", "fn main() -> i32 { let x: i64 = twice(2); 0 }\nfn twice(n: i64) { n * 2 }"},
+		{"unit-when-no-tail", "fn show(n: i64) { println(n) }\nfn main() -> i32 { show(1); 0 }"},
+		{"unit-recursion", "fn walk(n: i64) { if n > 0 { walk(n - 1) } }\nfn main() -> i32 { walk(2); 0 }"},
+		{"chain", "fn a() { b() + 1 }\nfn b() { 41 }\nfn main() -> i32 { let x: i32 = a(); 0 }"},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected success, got %v", codes)
+			}
+		})
+	}
+	rejected := []struct{ name, src, code string }{
+		{"value-recursion", "fn fact(n: i64) { if n < 2 { 1 } else { n * fact(n - 1) } }\nfn main() -> i32 { let _ = fact(3); 0 }", "E0308"},
+		{"mutual-recursion", "fn ping(n: i64) { if n > 0 { pong(n - 1) } else { 0 } }\nfn pong(n: i64) { ping(n) }\nfn main() -> i32 { let _ = ping(3); 0 }", "E0308"},
+		{"return-value-without-arrow", "fn f(n: i64) { return n + 1; }\nfn main() -> i32 { let _ = f(3); 0 }", "E0308"},
+		{"bare-return-in-value-fn", "fn f(n: i64) { if n > 0 { return; } n + 1 }\nfn main() -> i32 { let _ = f(3); 0 }", "E0308"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, codes := check(t, tc.src)
+			if ok || !has(codes, tc.code) {
+				t.Fatalf("expected %s, got %v", tc.code, codes)
+			}
+		})
 	}
 }

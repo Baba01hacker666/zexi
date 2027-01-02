@@ -88,6 +88,12 @@ const (
 	KindAmpEq
 	KindPipeEq
 	KindCaretEq
+	KindPlusPct
+	KindMinusPct
+	KindStarPct
+	KindPlusPctEq
+	KindMinusPctEq
+	KindStarPctEq
 	KindShlEq
 	KindShrEq
 	KindArrow
@@ -167,6 +173,28 @@ func (k Kind) String() string {
 		return s
 	}
 	return fmt.Sprintf("Kind(%d)", int(k))
+}
+
+// WrappingBase returns the ordinary operator that a wrapping operator (`+%`,
+// `-%`, `*%`, or their compound forms `+%=`, `-%=`, `*%=`) computes modulo
+// 2^N. It reports false for any other kind.
+func (k Kind) WrappingBase() (Kind, bool) {
+	switch k {
+	case KindPlusPct, KindPlusPctEq:
+		return KindPlus, true
+	case KindMinusPct, KindMinusPctEq:
+		return KindMinus, true
+	case KindStarPct, KindStarPctEq:
+		return KindStar, true
+	}
+	return k, false
+}
+
+// IsWrapping reports whether k is a wrapping operator or a compound wrapping
+// assignment operator.
+func (k Kind) IsWrapping() bool {
+	_, ok := k.WrappingBase()
+	return ok
 }
 
 // IsKeyword reports whether the kind is one of the reserved words.
@@ -251,6 +279,12 @@ var kindNames = map[Kind]string{
 	KindAmpEq:      "&=",
 	KindPipeEq:     "|=",
 	KindCaretEq:    "^=",
+	KindPlusPct:    "+%",
+	KindMinusPct:   "-%",
+	KindStarPct:    "*%",
+	KindPlusPctEq:  "+%=",
+	KindMinusPctEq: "-%=",
+	KindStarPctEq:  "*%=",
 	KindShlEq:      "<<=",
 	KindShrEq:      ">>=",
 	KindArrow:      "->",

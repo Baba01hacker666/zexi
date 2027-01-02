@@ -120,6 +120,18 @@ func FrontEnd(path string, opts Options, em *diag.Emitter) (*Artifacts, bool) {
 	return FrontEndFiles([]string{path}, opts, em)
 }
 
+// EmitC returns the C translation unit for a program split across source files.
+// It is the text `zexic emit --emit=c` prints: one unit, with the runtime and
+// every native block in it, so it can be read or compiled on its own.
+func EmitC(paths []string, opts Options, em *diag.Emitter) (string, bool) {
+	opts.Jobs = 1
+	art, ok := FrontEndFiles(paths, opts, em)
+	if !ok {
+		return "", false
+	}
+	return art.CSrc, true
+}
+
 // FrontEndFiles is FrontEnd for a program split across several source files.
 // The files are parsed independently (each keeps its own identity for
 // diagnostics) and loaded as modules (see modules.go). `use` / `import`
@@ -162,7 +174,7 @@ func FrontEndFiles(paths []string, opts Options, em *diag.Emitter) (*Artifacts, 
 	}
 	merged := l.merged
 
-	info, semaDiags := sema.Check(merged)
+	info, semaDiags := sema.CheckLazy(merged, l.lazy)
 	em.Report(semaDiags...)
 	if em.HasErrors() {
 		if opts.CheckOnly {

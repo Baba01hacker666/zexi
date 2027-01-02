@@ -130,6 +130,10 @@ func (c *checker) vecResultType(sp token.Span, sig vecMethodSig, elem *types.Typ
 // appears where one is known (`let v: Vec<i64> = Vec::new();`).
 func (c *checker) inferVecCtor(x *ast.CallExpr, p *ast.PathExpr, name string, expected *types.Type) *types.Type {
 	want, ok := vecCtorSigs[name]
+	if expected != nil && expected.Kind == types.Invalid {
+		// An earlier error already covers this expectation.
+		return &types.Type{Kind: types.Invalid}
+	}
 	if !ok {
 		c.errf(p.Sp, "E0599", "no function `Vec::%s`", name)
 		for _, a := range x.Args {

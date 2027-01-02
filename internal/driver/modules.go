@@ -162,6 +162,8 @@ type importBinding struct {
 type loader struct {
 	em     *diag.Emitter
 	merged *ast.File
+	// lazy holds standard-library functions sema may skip when unreachable.
+	lazy map[*ast.FnDecl]bool
 
 	// root is the project root named imports and `mod` search from, after the
 	// importing file's own directory (see ProjectRoot).
@@ -190,6 +192,7 @@ func newLoader(em *diag.Emitter) *loader {
 	return &loader{
 		em:         em,
 		merged:     &ast.File{},
+		lazy:       map[*ast.FnDecl]bool{},
 		mods:       map[string]*module{},
 		useTargets: map[*ast.UseDecl]*module{},
 	}
@@ -747,23 +750,28 @@ func (l *loader) finish() {
 		newRewriter(l, m).items(m.file.Items)
 	}
 	for _, m := range l.order {
-		l.appendItems(m.file.Items)
+		l.appendItems(m.file.Items, m.std)
 	}
 }
 
 // appendItems copies a module's items into the merged program, flattening
 // inline modules and dropping the directives sema never sees.
-func (l *loader) appendItems(items []ast.Item) {
+func (l *loader) appendItems(items []ast.Item, std bool) {
 	for _, it := range items {
 		switch d := it.(type) {
 		case *ast.UseDecl:
 			// Resolved by the loader.
 		case *ast.ModDecl:
 			if d.Inline {
-				l.appendItems(d.Items)
+				l.appendItems(d.Items, std)
 			}
 		default:
 			l.merged.Items = append(l.merged.Items, it)
+			if std {
+				if fd, ok := it.(*ast.FnDecl); ok && fd.Body != nil && fd.Ret != nil && len(fd.Generics) == 0 {
+					l.lazy[fd] = true
+				}
+			}
 		}
 	}
 }
