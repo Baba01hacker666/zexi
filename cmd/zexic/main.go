@@ -471,14 +471,13 @@ func cmdEmit(c cli) int {
 		return emitLLVM(paths, c, em)
 	}
 	opts, stats := c.optsWithBounds()
-	opts.Jobs = 1 // emit prints one translation unit
-	art, ok := driver.FrontEndFiles(paths, opts, em)
+	csrc, ok := driver.EmitC(paths, opts, em)
 	if !ok {
 		renderDiags(c, em, emFileID(em))
 		return 1
 	}
 	reportBounds(c, stats)
-	fmt.Print(art.CSrc)
+	fmt.Print(csrc)
 	return 0
 }
 

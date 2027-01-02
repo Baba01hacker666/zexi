@@ -57,12 +57,10 @@ func TestArrayRepeatSourceSize(t *testing.T) {
 	if err := os.WriteFile(src, []byte(prog), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	em := diag.NewEmitter()
-	art, ok := driver.FrontEnd(src, driver.Options{OptLevel: "0"}, em)
-	if !ok || art == nil {
+	c, ok := driver.EmitC([]string{src}, driver.Options{OptLevel: "0"}, diag.NewEmitter())
+	if !ok {
 		t.Fatal("front end reported errors")
 	}
-	c := art.CSrc
 	if len(c) > 64*1024 {
 		t.Fatalf("emitted C is %d bytes; a 100000-element repeat should be a loop", len(c))
 	}
