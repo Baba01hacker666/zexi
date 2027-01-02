@@ -35,3 +35,6 @@ __pycache__/
 
 # Notes written by examples/http_full.zx
 /examples/http_full_data/
+
+# Local Python virtualenv (holds the go-bin toolchain); never commit it
+/.venv/
