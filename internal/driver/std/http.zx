@@ -1770,7 +1770,16 @@ impl Router {
     // the socket readable (the pool poller, or await_request on the serial path).
     fn serve_one(&self, c: &Conn, served: i64, started: i64) -> i32 {
         c.set_timeout(self.header_timeout_ms);
-        let head = c.read_head_until(zxh_now_ms() + (self.header_timeout_ms as i64));
+        let deadline = zxh_now_ms() + (self.header_timeout_ms as i64);
+        let head = c.read_head_until(deadline);
+        // A head still arriving when its budget ran out is a slow client: 408.
+        // EOF mid-head is a malformed request and gets 400 below.
+        if head.len() > 0 && head_end(&head) < 0 && zxh_now_ms() >= deadline {
+            let late = Response::empty(408);
+            send_response(c, &late);
+            c.drain(DRAIN_MS);
+            return 0;
+        }
         return self.serve_one_with_head(c, served, started, &head);
     }
 

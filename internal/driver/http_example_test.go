@@ -325,9 +325,8 @@ func TestHTTPExampleServer(t *testing.T) {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		resp, _ := readRawResponse(t, bufio.NewReader(conn), "GET")
-		// A stalled head gets a prompt 400 and a close, as std http answers it.
-		if resp.StatusCode != 400 {
-			t.Errorf("status %d, want 400", resp.StatusCode)
+		if resp.StatusCode != 408 {
+			t.Errorf("status %d, want 408", resp.StatusCode)
 		}
 	})
 

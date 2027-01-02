@@ -2009,8 +2009,8 @@ fn main() -> i32 {
 	}
 	_ = c.Close()
 
-	// A stalled half-head must get a prompt 400 and a close (not a keep-alive
-	// idle hold): it counts as the third budgeted request, so the server exits.
+	// A stalled half-head must get a 408 and a close (not a keep-alive idle
+	// hold): it counts as the third budgeted request, so the server exits.
 	c2, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -2020,8 +2020,8 @@ fn main() -> i32 {
 		t.Fatal(err)
 	}
 	st, _, _ = readResp(c2)
-	if st != "400" {
-		t.Fatalf("partial head got status %s, want 400", st)
+	if st != "408" {
+		t.Fatalf("partial head got status %s, want 408", st)
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("partial head answered after %s, want within the 1s head timeout", d)

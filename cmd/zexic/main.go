@@ -263,6 +263,8 @@ func run(args []string) int {
 		return cmdBindgen(c)
 	case "add", "install":
 		return cmdAdd(c)
+	case "new":
+		return cmdNew(c)
 	case "check":
 		return cmdCheck(c)
 	case "build":
@@ -608,6 +610,7 @@ commands:
   emit       print an intermediate form (--emit=c, --emit=mir, --emit=llvm)
   tokenize   print the token stream
   bindgen    generate Zexi extern declarations from a C header
+  new        create a project directory with main.zx, a module, and lib/
   add        install a C-library module into lib/ (no argument: list them)
   lsp        run the language server on stdio (optional argument: program entry)
   version    print the compiler version

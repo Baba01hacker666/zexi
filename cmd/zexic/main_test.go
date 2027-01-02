@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // TestParseArgsRejectsUnknownFlags keeps a mistyped flag from silently building
 // the program with different settings than the user asked for.
@@ -61,5 +64,22 @@ func TestParseArgsAdd(t *testing.T) {
 	}
 	if c := parseArgs([]string{"--list"}); !c.list {
 		t.Fatal("--list was not recorded")
+	}
+}
+
+// TestNewScaffoldsRunnableProject checks that `zexic new` writes the files the
+// loader needs and refuses to write into a directory that already has content.
+func TestNewScaffoldsRunnableProject(t *testing.T) {
+	dir := t.TempDir() + "/app"
+	if code := cmdNew(parseArgs([]string{dir})); code != 0 {
+		t.Fatalf("cmdNew exit %d", code)
+	}
+	for _, rel := range []string{"main.zx", "greet.zx", "README.md", ".gitignore", "lib/.gitkeep"} {
+		if _, err := os.Stat(dir + "/" + rel); err != nil {
+			t.Errorf("missing %s: %v", rel, err)
+		}
+	}
+	if code := cmdNew(parseArgs([]string{dir})); code == 0 {
+		t.Errorf("cmdNew over an existing project succeeded; it must refuse")
 	}
 }
