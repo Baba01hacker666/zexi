@@ -1580,6 +1580,21 @@ func (g *gen) letStmt(st *ast.LetStmt) {
 		return
 	}
 	ct := ctype(ty)
+	if lit, ok := st.Val.(*ast.ArrayLitExpr); ok && lit.Repeat && ty.Kind == types.Array &&
+		ty.Len > repeatUnrollMax && !ty.Elem.NeedsDrop() {
+		// Fill the local in place. Building the array as a value first and
+		// copying it in doubles the stack use, which overflows the default
+		// stack for a large array.
+		tm := g.tmpName()
+		g.w.line("%s %s;", ct, name)
+		g.w.line("{ %s %s = %s;", ctype(ty.Elem), tm, g.value(lit.Value))
+		g.w.indent++
+		g.w.line("%s", repeatFill(name, tm, ty.Len))
+		g.w.indent--
+		g.w.line("}")
+		g.registerDrop(name, ty)
+		return
+	}
 	if st.Val != nil {
 		// A `let` binding keeps any borrow it produces in this scope, so a
 		// temporary behind `as_str`/`as_bytes` is materialized and dropped at
@@ -3926,6 +3941,18 @@ func (g *gen) enumConstruct(ctor *sema.Ctor, args []ast.Expr) string {
 }
 
 // arrayLitValue emits a compound literal for an array wrapper struct.
+// repeatUnrollMax is the largest `[v; N]` written out element by element. Past
+// it the array is filled by a loop.
+const repeatUnrollMax = 16
+
+// repeatFill returns the C loop that sets every element of the array `dst` to
+// the value held in the (already evaluated) temporary `tm`.
+func repeatFill(dst, tm string, n int64) string {
+	ctr := "zx__fill"
+	return "for (size_t " + ctr + " = 0; " + ctr + " < " + strconv.FormatInt(n, 10) + "; " + ctr + "++) " +
+		dst + ".e[" + ctr + "] = " + tm + ";"
+}
+
 func (g *gen) arrayLitValue(x *ast.ArrayLitExpr) string {
 	t := g.info.TypeOf(x)
 	if t == nil || t.Kind != types.Array {
@@ -3937,6 +3964,13 @@ func (g *gen) arrayLitValue(x *ast.ArrayLitExpr) string {
 	}
 	if x.Repeat {
 		if !t.Elem.NeedsDrop() {
+			// A long repeat is a loop, not N copies of the element in the C
+			// source: `[0; 524288]` would otherwise emit megabytes of text.
+			if t.Len > repeatUnrollMax {
+				tm, res := g.tmpName(), g.tmpName()
+				return "({ " + ctype(t.Elem) + " " + tm + " = " + g.value(x.Value) + "; " +
+					name + " " + res + "; " + repeatFill(res, tm, t.Len) + " " + res + "; })"
+			}
 			v := g.value(x.Value)
 			parts := make([]string, t.Len)
 			for i := range parts {

@@ -38,11 +38,14 @@ fn main() -> i32 {
     let mut checksum: i64 = 0;
     let mut round: i64 = 0;
     while round < 4 * scale {
-        let mut x: i64 = 12345 + round;
+        // The generator wraps on purpose. Unsigned arithmetic wraps by
+        // definition, so it is the same in debug and release builds; a signed
+        // multiply would trip the debug overflow check.
+        let mut x: u64 = (12345 + round) as u64;
         let mut i: i64 = 0;
         while i < N {
             x = x * 6364136223846793005 + 1442695040888963407;
-            a[i as usize] = (x & 0x7fffffffffffffff) % 1000000;
+            a[i as usize] = ((x & 0x7fffffffffffffff) % 1000000) as i64;
             i += 1;
         }
         quicksort(&mut a, 0, N - 1);

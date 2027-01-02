@@ -120,6 +120,13 @@ automatically. Lifetimes are erased before codegen.
 
 - **Stack by default.** Locals live on the stack; escape analysis + inlining
   keep many `Vec`s/`Box`es off the heap entirely (M2 optimization).
+- **Large arrays are still stack values.** A local `[T; N]` takes `N * size_of(T)`
+  bytes of the thread's stack (8 MB on Linux by default), so a few hundred
+  thousand `i64`s fit but a multi-megabyte array of several locals does not.
+  Two things keep the cost to one copy: `let a = [v; N]` fills the local in
+  place (no temporary is built and copied), and a long `[v; N]` is emitted as
+  a loop, not as `N` literal elements. Use a `Vec` for data that must outlive
+  a small stack.
 - **Heap is explicit.** `Box::new`, `Vec`, `String`, arenas. The one implicit
   allocation is a closure that captures anything: it gets a heap environment
   that owns its captures. There is no boxing from interfaces and no reification
