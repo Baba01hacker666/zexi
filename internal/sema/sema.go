@@ -272,8 +272,11 @@ func dedupeDiags(ds []diag.Diagnostic) []diag.Diagnostic {
 }
 
 type checker struct {
-	info *Info
-	errs []diag.Diagnostic
+	// vecWant is the Vec type a `vec![...]` block was given; its binding
+	// reads it when checked.
+	vecWant *types.Type
+	info    *Info
+	errs    []diag.Diagnostic
 
 	aliasDecls map[string]*ast.TypeAlias
 	aliasTypes map[string]*types.Type
@@ -1585,6 +1588,9 @@ func (c *checker) checkBlockWith(b *ast.Block, want *types.Type) *types.Type {
 	c.pushScope()
 	defer c.popScope()
 	c.inferMutLets(b)
+	if b.VecLit {
+		c.vecWant = want
+	}
 	for _, s := range b.Stmts {
 		c.checkStmt(s)
 	}
@@ -1610,6 +1616,9 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		var declared *types.Type
 		if st.Ty != nil {
 			declared = c.resolveType(st.Ty)
+		}
+		if st.VecLit {
+			declared = c.vecLitType(st.Sp)
 		}
 		var initT *types.Type
 		if st.Val != nil {
@@ -4162,6 +4171,24 @@ func (c *checker) inferSlice(x *ast.SliceExpr) *types.Type {
 		}
 	}
 	return types.StringT
+}
+
+// vecLitType gives the binding of a `vec![...]` block its Vec type from the
+// block's expected type. Without one, or with a different expected type, it
+// reports the error once here and returns `<invalid>`, which keeps the
+// element checks quiet.
+func (c *checker) vecLitType(sp token.Span) *types.Type {
+	want := c.vecWant
+	c.vecWant = nil
+	switch {
+	case want != nil && (want.Kind == types.VecKind || want.Kind == types.Invalid):
+		return want
+	case want != nil:
+		c.errf(sp, "E0308", "mismatched types: expected `%s`, found `Vec` from `vec![...]`", want)
+	default:
+		c.errf(sp, "E0282", "cannot infer the element type of `vec![...]`; annotate the binding, as in `let v: Vec<T> = vec![...]`")
+	}
+	return &types.Type{Kind: types.Invalid}
 }
 
 // inferArrayLit checks `[a, b, c]` and `[value; count]`, using the expected

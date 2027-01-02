@@ -407,6 +407,7 @@ copy instead of moving.
 
 ```zx
 let mut v: Vec<i64> = Vec::new();     // or Vec::with_capacity(100)
+let w: Vec<i64> = vec![1, 2, 3];      // literal; element type from the annotation
 v.push(10);
 v.push(20);
 v.insert(1, 15);                      // shift-insert at an index

@@ -10,6 +10,7 @@ package parser
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"zexi/internal/ast"
@@ -1316,6 +1317,52 @@ func (p *parser) parseArrayLit() ast.Expr {
 	return lit
 }
 
+// parseVecLit parses `vec![a, b, c]` into a block that creates a Vec and pushes
+// each element. The binding's name contains a space, so no Zexi identifier can
+// clash with it, and codegen escapes it.
+func (p *parser) parseVecLit() ast.Expr {
+	start := p.cur().Pos.Offset
+	p.bump() // vec
+	p.bump() // !
+	p.bump() // [
+	var elems []ast.Expr
+	if !p.at(token.KindRBracket) {
+		elems = append(elems, p.parseExpr())
+		for p.accept(token.KindComma) {
+			if p.at(token.KindRBracket) {
+				break
+			}
+			elems = append(elems, p.parseExpr())
+		}
+	}
+	p.expect(token.KindRBracket, " to close vec![...]")
+	sp := p.spanFrom(start)
+	const name = "vec literal"
+	ident := func() ast.Expr {
+		return &ast.IdentExpr{Name: name, Sp: sp}
+	}
+	body := &ast.Block{Sp: sp, VecLit: true}
+	body.Stmts = append(body.Stmts, &ast.LetStmt{
+		Mut: true,
+		Pat: &ast.BindPat{Name: name, Sp: sp},
+		Val: &ast.CallExpr{
+			Callee: &ast.PathExpr{Segments: []string{"Vec", "with_capacity"}, Sp: sp},
+			Args:   []ast.Expr{&ast.LiteralExpr{Kind: token.KindInteger, Text: strconv.Itoa(len(elems)), Sp: sp}},
+			Sp:     sp,
+		},
+		Sp:     sp,
+		VecLit: true,
+	})
+	for _, e := range elems {
+		body.Stmts = append(body.Stmts, &ast.ExprStmt{
+			X:  &ast.MethodCallExpr{Recv: ident(), Name: "push", Args: []ast.Expr{e}, Sp: e.Span()},
+			Sp: e.Span(),
+		})
+	}
+	body.Tail = ident()
+	return body
+}
+
 func (p *parser) parseArgs() []ast.Expr {
 	var args []ast.Expr
 	p.bump() // (
@@ -1390,6 +1437,9 @@ func (p *parser) parsePrimary() ast.Expr {
 			p.bump() // `c`
 			body := p.bump().Lit
 			return &ast.CBodyExpr{Body: body, Sp: p.spanFrom(start)}
+		}
+		if t.Lit == "vec" && p.peekKind() == token.KindBang && p.tokAt(2).Kind == token.KindLBracket {
+			return p.parseVecLit()
 		}
 		p.bump()
 		var typeArgs []ast.Type

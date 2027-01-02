@@ -34,7 +34,7 @@ A directory is a project: `zexic` looks for `main.zx`, then `src/main.zx`.
 
 ## Gotchas (checked against the compiler)
 
-- There is no `vec![...]`. Use `let mut v: Vec<i64> = Vec::new()` and `v.push(1)`.
+- `vec![a, b, c]` builds a Vec from its elements. Its element type comes from the binding or parameter it lands in, so write `let v: Vec<i64> = vec![1, 2, 3];`. Without that context it is an error (E0282). For an empty or incremental Vec, use `Vec::new()` or `Vec::with_capacity(n)` and `push`.
 - `Err` takes a `String`: write `Err(String::from("empty"))`, not `Err("empty")`.
 - A worked example that compiles and runs:
 

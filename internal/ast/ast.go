@@ -318,6 +318,9 @@ type LetStmt struct {
 	Ty  Type // may be nil
 	Val Expr // may be nil (uninitialized binding)
 	Sp  token.Span
+	// VecLit marks the binding a `vec![...]` block creates; it takes the
+	// block's expected Vec type.
+	VecLit bool
 }
 
 func (*LetStmt) stmtNode()          {}
@@ -358,6 +361,10 @@ type Block struct {
 	Stmts []Stmt
 	Tail  Expr // may be nil (block evaluates to `()`)
 	Sp    token.Span
+	// VecLit marks the block the parser builds for `vec![...]`. Its first
+	// statement is the fresh Vec that the rest pushes into; the element type
+	// comes from the expected type, as for `Vec::with_capacity`.
+	VecLit bool
 }
 
 func (*Block) exprNode()          {}
