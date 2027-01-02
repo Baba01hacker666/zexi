@@ -204,7 +204,21 @@ func (in *Info) PlaceThroughBorrow(e ast.Expr) bool {
 
 // Check resolves names and infers types across the file.
 func Check(file *ast.File) (*Info, []diag.Diagnostic) {
+	return CheckLazy(file, nil)
+}
+
+// CheckLazy is Check, except that a function in lazy has its body checked only
+// when checked code can reach it. Its signature is still collected, so callers
+// type-check against it. A lazy function nothing reaches is dropped from
+// Info.FnOrder, so later passes and codegen never see it. Callers pass only
+// functions whose bodies cannot change a caller's types (an explicit return
+// type), and whose unchecked bodies cannot hide a diagnostic the user can act
+// on (the standard library).
+func CheckLazy(file *ast.File, lazy map[*ast.FnDecl]bool) (*Info, []diag.Diagnostic) {
 	c := &checker{
+		lazy:    lazy,
+		reached: map[*Fn]bool{},
+		visited: map[*Fn]bool{},
 		info: &Info{
 			File:           file,
 			Fns:            map[string]*Fn{},
@@ -308,6 +322,11 @@ type checker struct {
 	inferredMut map[*ast.LetStmt]bool
 	// bodyDone records functions whose bodies inferReturnTypes already checked.
 	bodyDone map[*Fn]bool
+	// lazy, reached, and visited drive CheckLazy: the lazy declarations, the
+	// functions checked code refers to, and the functions whose bodies ran.
+	lazy    map[*ast.FnDecl]bool
+	reached map[*Fn]bool
+	visited map[*Fn]bool
 	// bareReturn is set when the body being inferred contains `return;`.
 	bareReturn bool
 	// waitingUnit[g] lists the functions whose bodies called g while g's
@@ -1376,17 +1395,89 @@ func (c *checker) checkCBody(fn *Fn, cb *ast.CBodyExpr) {
 
 func (c *checker) checkBodies() {
 	c.inferReturnTypes()
+	// A C caller reaches a `no_mangle` function by name, so it is a root.
+	for _, fn := range c.info.FnOrder {
+		if fn.NoMangle {
+			c.reached[fn] = true
+		}
+	}
 	// A worklist: instantiating a generic call appends the concrete function to
 	// FnOrder, and it must be checked in turn. `len` is re-evaluated on every
 	// iteration on purpose, so the bound must not be hoisted (intrange would
-	// range over a snapshot of the original length).
-	for i := 0; i < len(c.info.FnOrder); i++ { //nolint:intrange // FnOrder grows during the loop
-		fn := c.info.FnOrder[i]
-		if fn.Decl.Body == nil || c.bodyDone[fn] {
+	// range over a snapshot of the original length). A lazy function reached
+	// late in the list is picked up by the next pass.
+	closuresSeen := 0
+	for progress := true; progress; {
+		progress = false
+		// Closures are emitted unconditionally, so a callee named only in a
+		// closure body is reachable (see ReachedFns).
+		for ; closuresSeen < len(c.info.ClosureOrd); closuresSeen++ {
+			lam := c.info.ClosureOrd[closuresSeen]
+			ast.Walk(lam.Body, func(e ast.Expr) { c.markRef(e) })
+			progress = true
+		}
+		for i := 0; i < len(c.info.FnOrder); i++ { //nolint:intrange // FnOrder grows during the loop
+			fn := c.info.FnOrder[i]
+			if fn.Decl.Body == nil || c.visited[fn] || c.deferred(fn) {
+				continue
+			}
+			c.visited[fn] = true
+			// inferReturnTypes may already have checked this body; its
+			// callees still need marking.
+			if !c.bodyDone[fn] {
+				c.checkFnBody(fn)
+			}
+			c.markCallees(fn)
+			progress = true
+		}
+	}
+	c.pruneUnchecked()
+}
+
+// deferred reports whether fn is a lazy function that checked code has not
+// reached yet, so its body must not be checked.
+func (c *checker) deferred(fn *Fn) bool {
+	return c.lazy[fn.Decl] && !c.reached[fn]
+}
+
+// markCallees records every function the checked body of fn refers to, as a
+// call or as a function value. Any reference is kept, not only calls, so the
+// set is a superset of what codegen reaches.
+func (c *checker) markCallees(fn *Fn) {
+	ast.Walk(fn.Decl.Body, func(e ast.Expr) { c.markRef(e) })
+}
+
+// markRef records the function an expression refers to, if any. It mirrors
+// Info.calleeOf for the checked program, so sema and codegen agree.
+func (c *checker) markRef(e ast.Expr) {
+	if f := c.info.Resolved[e]; f != nil {
+		c.reached[f] = true
+	}
+	if f := c.info.FnValues[e]; f != nil {
+		c.reached[f] = true
+	}
+	if id, ok := e.(*ast.IdentExpr); ok {
+		if f := c.info.Fns[id.Name]; f != nil {
+			c.reached[f] = true
+		}
+	}
+	if p, ok := e.(*ast.PathExpr); ok && len(p.Segments) == 1 {
+		if f := c.info.Fns[p.Segments[0]]; f != nil {
+			c.reached[f] = true
+		}
+	}
+}
+
+// pruneUnchecked removes the lazy functions whose bodies were never checked.
+func (c *checker) pruneUnchecked() {
+	kept := c.info.FnOrder[:0]
+	for _, fn := range c.info.FnOrder {
+		if c.deferred(fn) && !c.visited[fn] && !c.bodyDone[fn] {
 			continue
 		}
-		c.checkFnBody(fn)
+		kept = append(kept, fn)
 	}
+	c.info.FnOrder = kept
 }
 
 // checkFnBody type-checks one function body against its signature and returns

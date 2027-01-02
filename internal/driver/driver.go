@@ -174,7 +174,7 @@ func FrontEndFiles(paths []string, opts Options, em *diag.Emitter) (*Artifacts, 
 	}
 	merged := l.merged
 
-	info, semaDiags := sema.Check(merged)
+	info, semaDiags := sema.CheckLazy(merged, l.lazy)
 	em.Report(semaDiags...)
 	if em.HasErrors() {
 		if opts.CheckOnly {
