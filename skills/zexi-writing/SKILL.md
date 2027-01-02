@@ -35,6 +35,7 @@ A directory is a project: `zexic` looks for `main.zx`, then `src/main.zx`.
 ## Gotchas (checked against the compiler)
 
 - `vec![a, b, c]` builds a Vec from its elements. Its element type comes from the binding or parameter it lands in, so write `let v: Vec<i64> = vec![1, 2, 3];`. Without that context it is an error (E0282). For an empty or incremental Vec, use `Vec::new()` or `Vec::with_capacity(n)` and `push`.
+- Write string views as `str` (or `&str`, the same type). A literal fills it, and a shared `&String` converts to it in a `let`, a field, an argument, a return, or a `Vec` push. `&mut String` does not convert.
 - `Err` takes a `String`: write `Err(String::from("empty"))`, not `Err("empty")`.
 - A worked example that compiles and runs:
 

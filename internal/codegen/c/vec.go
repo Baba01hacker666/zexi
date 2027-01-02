@@ -479,10 +479,10 @@ func (g *gen) vecMethodCall(x *ast.MethodCallExpr) string {
 	case "push":
 		// A non-`Copy` element moves into the buffer, leaving the caller's
 		// copy empty so the buffer is not freed twice.
-		expr = "zx_vec_push_" + vn + "(&" + recv + ", " + g.consume(x.Args[0]) + ")"
+		expr = "zx_vec_push_" + vn + "(&" + recv + ", " + g.coerce(x.Args[0], t.Elem) + ")"
 	case "insert":
 		expr = "zx_vec_insert_" + vn + "(&" + recv + ", (size_t)(" + g.value(x.Args[0]) + "), " +
-			g.consume(x.Args[1]) + ")"
+			g.coerce(x.Args[1], t.Elem) + ")"
 	case "clone":
 		expr = "zx_vec_clone_" + vn + "(&" + recv + ")"
 	case "pop":

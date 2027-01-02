@@ -6097,6 +6097,11 @@ func (c *checker) resolveType(t ast.Type) *types.Type {
 		c.indirect++
 		elem := c.resolveType(x.Elem)
 		c.indirect--
+		// `str` is already the borrowed string type (literals, std, docs), so
+		// a shared `&str` is the same type. `&mut str` stays a real reference.
+		if !x.Mut && elem != nil && elem.Kind == types.Str {
+			return types.StrT
+		}
 		return types.RefTo(elem, x.Mut)
 	case *ast.PtrType:
 		c.indirect++
@@ -6156,6 +6161,10 @@ func (c *checker) assignable(dst, src *types.Type) bool {
 	// `&mut T` coerces to `&T`.
 	if dst.Kind == types.Ref && src.Kind == types.Ref && !dst.Mut && src.Mut {
 		return types.Equal(dst.Elem, src.Elem)
+	}
+	// `&String` is a `str` view of the same text.
+	if dst.Kind == types.Str && src.Kind == types.Ref && !src.Mut && src.Elem != nil && src.Elem.Kind == types.StringKind {
+		return true
 	}
 	// Unsizing: a borrow of a fixed array is a slice of the same elements.
 	// `&mut [T; N]` also satisfies `&[T]`; the other direction does not hold.

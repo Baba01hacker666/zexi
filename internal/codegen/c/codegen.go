@@ -5301,6 +5301,10 @@ func (g *gen) consume(e ast.Expr) string {
 // Slices are `Copy` views, so borrowing a slice value is a no-op.
 func (g *gen) coerce(e ast.Expr, want *types.Type) string {
 	got := g.info.TypeOf(e)
+	if want != nil && want.Kind == types.Str && got != nil && got.Kind == types.Ref && !got.Mut &&
+		got.Elem != nil && got.Elem.Kind == types.StringKind {
+		return "zx_string_as_str(" + g.value(e) + ")"
+	}
 	if want != nil && want.Kind == types.Ref && want.Elem != nil && want.Elem.Kind == types.Slice {
 		if got != nil && got.Kind == types.Ref && got.Elem != nil {
 			switch got.Elem.Kind {
@@ -5387,6 +5391,14 @@ func (g *gen) emitReturn(val ast.Expr) {
 		}
 		g.emitDropsFrom(0)
 		g.w.line("return;")
+		return
+	}
+	// A `&String` returned as `str` is viewed as `str`, as in `coerce`.
+	if g.ret != nil && g.ret.Kind == types.Str && t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.StringKind {
+		tmp := g.tmpName()
+		g.w.line("%s %s = %s;", ctype(g.ret), tmp, g.coerce(val, g.ret))
+		g.emitDropsFrom(0)
+		g.w.line("return %s;", tmp)
 		return
 	}
 	// Materialize the value *before* running destructors: the expression may

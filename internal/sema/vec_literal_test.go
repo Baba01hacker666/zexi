@@ -38,3 +38,12 @@ func TestVecLiteralDiagnostics(t *testing.T) {
 		t.Fatalf("annotated vec![...] rejected: %v", codes)
 	}
 }
+
+// TestMutableStringIsNotStrView: only a shared `&String` is a `str` view; a
+// `&mut String` still needs a `&mut`-typed parameter.
+func TestMutableStringIsNotStrView(t *testing.T) {
+	ok, codes := check(t, "fn takes(t: &str) -> usize { t.len() }\nfn main() -> i32 { let mut s = String::from(\"x\"); takes(&mut s); 0 }")
+	if ok || !slices.Contains(codes, "E0308") {
+		t.Fatalf("ok=%v codes=%v; want E0308", ok, codes)
+	}
+}
