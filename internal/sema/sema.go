@@ -6243,6 +6243,7 @@ func (c *checker) popScope() {
 // x from then on. The scan is conservative: a method call counts as a possible
 // mutation, which can only grant mutability, never take it away.
 func (c *checker) inferMutLets(b *ast.Block) {
+	var sets []map[string]bool
 	for i, s := range b.Stmts {
 		l, ok := s.(*ast.LetStmt)
 		if !ok || l.Mut {
@@ -6252,7 +6253,13 @@ func (c *checker) inferMutLets(b *ast.Block) {
 		if !ok || bp.Name == "" || bp.Name == "_" {
 			continue
 		}
-		if mutatedAfter(b.Stmts[i+1:], b.Tail, bp.Name) {
+		// The per-statement mutation sets are built once per block, on the
+		// first immutable `let`, so a block costs one walk rather than one
+		// walk per binding.
+		if sets == nil {
+			sets = mutationSets(b)
+		}
+		if mutatedAfter(b, sets, i+1, bp.Name) {
 			if c.inferredMut == nil {
 				c.inferredMut = map[*ast.LetStmt]bool{}
 			}
@@ -6261,42 +6268,62 @@ func (c *checker) inferMutLets(b *ast.Block) {
 	}
 }
 
+// mutationSets returns, for each statement of b and then for its tail, the set
+// of names that statement mutates (see mutatedNames).
+func mutationSets(b *ast.Block) []map[string]bool {
+	sets := make([]map[string]bool, len(b.Stmts)+1)
+	for i, s := range b.Stmts {
+		sets[i] = mutatedNames(s)
+	}
+	if b.Tail != nil {
+		sets[len(b.Stmts)] = mutatedNames(b.Tail)
+	}
+	return sets
+}
+
 // mutatedAfter reports whether name is mutated by the statements and tail that
 // follow its binding in the same block, stopping at a shadowing `let`.
-func mutatedAfter(stmts []ast.Stmt, tail ast.Expr, name string) bool {
-	for _, s := range stmts {
-		if l, ok := s.(*ast.LetStmt); ok {
+func mutatedAfter(b *ast.Block, sets []map[string]bool, from int, name string) bool {
+	for j := from; j < len(b.Stmts); j++ {
+		if l, ok := b.Stmts[j].(*ast.LetStmt); ok {
 			if bp, ok := l.Pat.(*ast.BindPat); ok && bp.Name == name {
 				// The initializer still sees the old binding.
-				return l.Val != nil && mutatesName(l.Val, name)
+				return sets[j][name]
 			}
 		}
-		if mutatesName(s, name) {
+		if sets[j][name] {
 			return true
 		}
 	}
-	return tail != nil && mutatesName(tail, name)
+	return b.Tail != nil && sets[len(b.Stmts)][name]
 }
 
-// mutatesName reports whether any expression under root mutates the binding
-// name: assigns to it or a part of it, borrows it mutably, or calls a method on
-// it.
-func mutatesName(root any, name string) bool {
-	found := false
-	ast.Walk(root, func(e ast.Expr) {
-		if found {
-			return
+// mutatedNames returns the binding names that the expressions under root
+// mutate: assigned to or a part of them, borrowed mutably, or a method called
+// on them.
+func mutatedNames(root any) map[string]bool {
+	var out map[string]bool
+	add := func(e ast.Expr) {
+		if n := mutRoot(e); n != "" {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[n] = true
 		}
+	}
+	ast.Walk(root, func(e ast.Expr) {
 		switch x := e.(type) {
 		case *ast.AssignExpr:
-			found = mutRoot(x.Lhs) == name
+			add(x.Lhs)
 		case *ast.UnExpr:
-			found = x.Op == token.KindAmp && x.Mut && mutRoot(x.X) == name
+			if x.Op == token.KindAmp && x.Mut {
+				add(x.X)
+			}
 		case *ast.MethodCallExpr:
-			found = mutRoot(x.Recv) == name
+			add(x.Recv)
 		}
 	})
-	return found
+	return out
 }
 
 // markMut records whether a `let`/`for` binding is mutable. Names that are
