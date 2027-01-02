@@ -38,7 +38,7 @@ fn main() -> i32 {
 ```zx
 fn main() -> i32 {
     let answer = 42;          // immutable
-    let mut count = 0;        // `mut` to assign, borrow mutably, or call `&mut self`
+    let mut count = 0;        // `mut` is optional here: count changes below, so it is inferred
     count += 1;
     println(answer, count);
     0

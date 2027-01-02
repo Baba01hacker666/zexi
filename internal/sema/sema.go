@@ -294,11 +294,14 @@ type checker struct {
 	// integer type in place (see adoptInt).
 	pending map[*types.Type]*pendingInt
 
-	scope     []map[string]*types.Type // local bindings, innermost last
-	mutScope  []map[string]bool        // mutability of tracked bindings (else permissive)
-	typeEnv   map[string]*types.Type   // in-scope type parameters (name -> type)
-	cur       *Fn
-	loopDepth int
+	scope    []map[string]*types.Type // local bindings, innermost last
+	mutScope []map[string]bool        // mutability of tracked bindings (else permissive)
+	// inferredMut marks `let` bindings written without `mut` that the rest of
+	// their block mutates; they are treated as mutable (optional `mut`).
+	inferredMut map[*ast.LetStmt]bool
+	typeEnv     map[string]*types.Type // in-scope type parameters (name -> type)
+	cur         *Fn
+	loopDepth   int
 	// lambdas is the stack of closures being checked, innermost last. Each
 	// frame remembers the scope depth it opened at, so resolving a name below
 	// that depth is a capture.
@@ -1440,6 +1443,7 @@ func (c *checker) checkBlock(b *ast.Block) { c.checkBlockWith(b, nil) }
 func (c *checker) checkBlockWith(b *ast.Block, want *types.Type) *types.Type {
 	c.pushScope()
 	defer c.popScope()
+	c.inferMutLets(b)
 	for _, s := range b.Stmts {
 		c.checkStmt(s)
 	}
@@ -1487,7 +1491,7 @@ func (c *checker) checkStmt(s ast.Stmt) {
 		c.info.DeclTypes[st] = ty
 		c.bindPattern(st.Pat, ty)
 		if bp, ok := st.Pat.(*ast.BindPat); ok {
-			c.markMut(bp.Name, st.Mut)
+			c.markMut(bp.Name, st.Mut || c.inferredMut[st])
 		}
 	case *ast.DeferStmt:
 		if exprHasJump(st.X) {
@@ -6044,6 +6048,69 @@ func (c *checker) popScope() {
 	if len(c.mutScope) > 0 {
 		c.mutScope = c.mutScope[:len(c.mutScope)-1]
 	}
+}
+
+// inferMutLets decides, for each `let x` without `mut` in block b, whether the
+// rest of the block mutates x: an assignment to it (or a field/index of it), a
+// `&mut` borrow, or a method call on it. If so the binding is mutable, so `mut`
+// is optional. A later `let` of the same name ends the scan, because it shadows
+// x from then on. The scan is conservative: a method call counts as a possible
+// mutation, which can only grant mutability, never take it away.
+func (c *checker) inferMutLets(b *ast.Block) {
+	for i, s := range b.Stmts {
+		l, ok := s.(*ast.LetStmt)
+		if !ok || l.Mut {
+			continue
+		}
+		bp, ok := l.Pat.(*ast.BindPat)
+		if !ok || bp.Name == "" || bp.Name == "_" {
+			continue
+		}
+		if mutatedAfter(b.Stmts[i+1:], b.Tail, bp.Name) {
+			if c.inferredMut == nil {
+				c.inferredMut = map[*ast.LetStmt]bool{}
+			}
+			c.inferredMut[l] = true
+		}
+	}
+}
+
+// mutatedAfter reports whether name is mutated by the statements and tail that
+// follow its binding in the same block, stopping at a shadowing `let`.
+func mutatedAfter(stmts []ast.Stmt, tail ast.Expr, name string) bool {
+	for _, s := range stmts {
+		if l, ok := s.(*ast.LetStmt); ok {
+			if bp, ok := l.Pat.(*ast.BindPat); ok && bp.Name == name {
+				// The initializer still sees the old binding.
+				return l.Val != nil && mutatesName(l.Val, name)
+			}
+		}
+		if mutatesName(s, name) {
+			return true
+		}
+	}
+	return tail != nil && mutatesName(tail, name)
+}
+
+// mutatesName reports whether any expression under root mutates the binding
+// name: assigns to it or a part of it, borrows it mutably, or calls a method on
+// it.
+func mutatesName(root any, name string) bool {
+	found := false
+	ast.Walk(root, func(e ast.Expr) {
+		if found {
+			return
+		}
+		switch x := e.(type) {
+		case *ast.AssignExpr:
+			found = mutRoot(x.Lhs) == name
+		case *ast.UnExpr:
+			found = x.Op == token.KindAmp && x.Mut && mutRoot(x.X) == name
+		case *ast.MethodCallExpr:
+			found = mutRoot(x.Recv) == name
+		}
+	})
+	return found
 }
 
 // markMut records whether a `let`/`for` binding is mutable. Names that are

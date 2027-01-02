@@ -29,7 +29,7 @@ A directory is a project: `zexic` looks for `main.zx`, then `src/main.zx`.
 
 - Prefer borrowing over copying: take `&T` to read, `&mut T` to change.
 - Owning values (`String`, `Vec`, `HashMap`, structs holding them) move on assignment. Pass `&x` to keep using `x`.
-- Add `mut` only to bindings you change. Add `.clone()` only when you need two owners.
+- `mut` is optional: a `let` is mutable when its block changes it. Write `let mut` to state that up front, or leave it off. Add `.clone()` only when you need two owners.
 - A `println` or f-string borrows its arguments; it never moves them.
 
 ## Gotchas (checked against the compiler)

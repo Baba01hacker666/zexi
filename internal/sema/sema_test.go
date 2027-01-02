@@ -637,9 +637,25 @@ func TestErgonomicsAccepted(t *testing.T) {
 	}
 }
 
-// TestImmutableBindings covers the `mut` enforcement pass.
+// TestImmutableBindings covers the `mut` enforcement pass. `mut` is optional:
+// a `let` is mutable when the rest of its block mutates it, so most of these
+// programs compile. Mutating through an immutable shared reference is still an
+// error, because that reference's type forbids it, not the binding.
 func TestImmutableBindings(t *testing.T) {
 	rejected := []struct{ name, src string }{
+		{"assign-field-in-ref-self",
+			"struct C { n: i32 }\nimpl C { fn bad(&self) { self.n += 1; } }\nfn main() -> i32 { let c = C { n: 0 }; c.bad(); 0 }"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, codes := check(t, tc.src)
+			if ok || !has(codes, "E0596") {
+				t.Fatalf("expected E0596, got %v", codes)
+			}
+		})
+	}
+
+	inferred := []struct{ name, src string }{
 		{"assign-to-let",
 			"fn main() -> i32 { let x = 1; x = 2; println(x); 0 }"},
 		{"compound-assign-to-let",
@@ -651,17 +667,20 @@ func TestImmutableBindings(t *testing.T) {
 		{"ref-mut-of-let",
 			"fn f(p: &mut i32) { *p = 1; }\nfn main() -> i32 { let x = 0; f(&mut x); println(x); 0 }"},
 		{"str-method-on-let",
-			"fn main() -> i32 { let s = String::from(\"a\"); s.push(98); println(s); 0 }"},
+			"fn main() -> i32 { let s = String::from(\"a\"); s.push_str(\"b\"); println(s); 0 }"},
 		{"str-pluseq-on-let",
 			"fn main() -> i32 { let s = String::from(\"a\"); s += \"b\"; println(s); 0 }"},
-		{"assign-field-in-ref-self",
-			"struct C { n: i32 }\nimpl C { fn bad(&self) { self.n += 1; } }\nfn main() -> i32 { let c = C { n: 0 }; c.bad(); 0 }"},
+		{"mutation-in-tail",
+			"fn main() -> i32 { let x = 1; { x = 5; }; println(x); 0 }"},
+		{"deferred-init-let",
+			"fn main() -> i32 { let x: i32; x = 4; println(x); 0 }"},
+		{"read-only-let-stays-fine",
+			"fn main() -> i32 { let x = 1; let y = x + 1; println(y); 0 }"},
 	}
-	for _, tc := range rejected {
+	for _, tc := range inferred {
 		t.Run(tc.name, func(t *testing.T) {
-			ok, codes := check(t, tc.src)
-			if ok || !has(codes, "E0596") {
-				t.Fatalf("expected E0596, got %v", codes)
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected the binding to be inferred mutable, got %v", codes)
 			}
 		})
 	}

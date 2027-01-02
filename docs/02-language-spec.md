@@ -332,10 +332,12 @@ type is an error (`E0599`/`E0308`), never a silently wrong answer. A unit payloa
 - **Coercions are limited to:** `&mut T -> &T`, `[T; N] -> [T]`,
   `T -> dyn Trait`, `never -> T`, and unsizing arrays to slices.
 - **Exhaustiveness:** `match` over an `enum` must be exhaustive.
-- **Mutability:** a `let` binding is immutable. Assigning to it, to a field or
-  element reachable from it, taking `&mut` of it, or calling a `&mut self`
-  method on it requires `let mut` (or a binding that is already a `&mut`/`*mut`
-  handle). `&self` methods may not mutate the receiver.
+- **Mutability:** `mut` is optional. A `let` binding is mutable when the rest of
+  its block assigns to it, to a field or element reachable from it, takes `&mut`
+  of it, or calls a method on it; `let mut` states the same thing explicitly.
+  The compiler infers this from the block, so it never rejects a `let` for
+  lacking `mut`. Mutation through a shared `&T` or a `&self` receiver is still
+  an error (E0596), because that reference's type forbids it.
 - **Null:** there is no null pointer value in safe code. Absence is `Option<T>`.
   A `*T` cannot be dereferenced from Zexi at all — it is produced by `as` and
   consumed by `extern "C"` calls and `c` bodies, so the C side is where the
