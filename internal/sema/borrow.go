@@ -1,6 +1,7 @@
 package sema
 
 import (
+	"slices"
 	"zexi/internal/ast"
 	"zexi/internal/token"
 	"zexi/internal/types"
@@ -35,6 +36,10 @@ type borrowBinding struct {
 	// first. A binding is alive only while the walk is inside a block it
 	// encloses, which is what isPrefix tests.
 	chain []int
+	// loops are the loops the declaration sits in. A loop that contains the
+	// declaration runs it afresh each time, so a read of this binding cannot
+	// repeat across that loop's iterations.
+	loops []int
 	off   token.Pos
 	// t is the binding's type, when the walk knows it. A binding that only
 	// holds a borrow (`Option<&T>`, a struct with a reference field) is not a
@@ -170,6 +175,7 @@ func (b *borrowChecker) declare(name string, sp token.Span, t *types.Type) *borr
 		name:   name,
 		sp:     sp,
 		chain:  append([]int(nil), b.chain...),
+		loops:  append([]int(nil), b.loops...),
 		off:    sp.Start,
 		t:      t,
 		borrow: t != nil && (t.Kind == types.Ref || t.Kind == types.Ptr),
@@ -223,6 +229,14 @@ func (b *borrowChecker) deferPos(off token.Pos) token.Pos {
 
 // mutate records a write to the storage of the local that e names, if any.
 func (b *borrowChecker) mutate(e ast.Expr, sp token.Span) {
+	b.mutateAt(e, sp, sp.Start)
+}
+
+// mutateAt records a mutation of e reported at sp and ordered at off. A method
+// call mutates its receiver only after its arguments are evaluated, so its off
+// is the end of the call: an argument that reads the receiver's borrow (two-
+// phase borrows, `m.insert(k, *r + 1)` with `r` from `m`) is not a conflict.
+func (b *borrowChecker) mutateAt(e ast.Expr, sp token.Span, off token.Pos) {
 	bind := b.placeRoot(e)
 	if bind == nil {
 		return
@@ -235,7 +249,7 @@ func (b *borrowChecker) mutate(e ast.Expr, sp token.Span) {
 	b.mutations = append(b.mutations, borrowMutation{
 		b:     bind,
 		sp:    sp,
-		off:   sp.Start,
+		off:   off,
 		loops: append([]int(nil), b.loops...),
 		chain: append([]int(nil), b.chain...),
 	})
@@ -370,38 +384,33 @@ func (b *borrowChecker) rootsOf(e ast.Expr) map[*borrowBinding]bool {
 		return b.callRoots(nil, x.Args)
 	case *ast.MethodCallExpr:
 		// A method that returns a borrow returns one into its receiver's
-		// storage, or into an argument it was handed.
-		return b.callRoots(b.origin(x.Recv), x.Args)
+		// storage, or into an argument it was handed. With a `&self` receiver
+		// the elision rule makes the result borrow from `self` alone, and a
+		// builtin method (`map.get(key)`) does the same, so only a user method
+		// without `self` may borrow from its arguments.
+		recv := b.origin(x.Recv)
+		fn := b.c.info.Resolved[ast.Expr(x)]
+		if fn == nil || (fn.Self != nil && fn.Self.ByRef) {
+			return recv
+		}
+		return b.callRoots(recv, x.Args)
 	}
 	return nil
 }
 
-// callRoots narrows a call's origins to a single known owner: with two
-// candidate owners the result could borrow from either, and guessing would
-// reject programs that are fine.
+// callRoots gives the owners a call's result may borrow from. Without
+// lifetime annotations the result could come from any borrowed argument, and
+// the body of the callee is not consulted, so every candidate is kept: a later
+// mutation of any of them while the result is still used is an error. That can
+// reject a valid program whose result really borrows from only one argument;
+// the sound choice is still the one that keeps the loan.
 func (b *borrowChecker) callRoots(seed map[*borrowBinding]bool, args []ast.Expr) map[*borrowBinding]bool {
 	out := seed
-	if len(out) > 1 {
-		return nil
-	}
 	for _, a := range args {
 		if !b.passesBorrow(a) {
 			continue
 		}
-		r := b.origin(a)
-		if len(r) == 0 {
-			continue
-		}
-		if len(r) > 1 {
-			return nil
-		}
-		if out == nil {
-			out = r
-			continue
-		}
-		if !sameRoots(out, r) {
-			return nil
-		}
+		out = unionRoots(out, b.origin(a))
 	}
 	return out
 }
@@ -793,9 +802,9 @@ func (b *borrowChecker) call(x *ast.CallExpr, m *ast.MethodCallExpr, args []ast.
 		return
 	}
 	if fn := b.c.info.Resolved[ast.Expr(m)]; fn != nil && fn.Self != nil && fn.Self.ByRef && fn.Self.Mut {
-		b.mutate(m.Recv, m.Sp)
+		b.mutateAt(m.Recv, m.Sp, m.Sp.End)
 	} else if _, resolved := b.c.info.Resolved[ast.Expr(m)]; !resolved && mutatingMethods[m.Name] {
-		b.mutate(m.Recv, m.Sp)
+		b.mutateAt(m.Recv, m.Sp, m.Sp.End)
 	}
 	if !storeMethods[m.Name] {
 		return
@@ -901,15 +910,18 @@ func liveAt(holder *borrowBinding, m borrowMutation) bool {
 		}
 		// The same loop runs this read again after the mutation, whatever the
 		// source order inside the body.
-		if r.off <= m.off && sharesLoop(r.loops, m.loops) {
+		if r.off <= m.off && sharesLoop(r.loops, m.loops, holder.loops) {
 			return true
 		}
 	}
 	return false
 }
 
-func sharesLoop(a, b []int) bool {
+func sharesLoop(a, b, declaredIn []int) bool {
 	for _, x := range a {
+		if slices.Contains(declaredIn, x) {
+			continue
+		}
 		for _, y := range b {
 			if x == y {
 				return true

@@ -102,6 +102,13 @@ fn dangling() -> &i32 {
 }
 ```
 
+Without a lifetime annotation, a call's result borrows from every borrowed
+argument, so `let r = first(&a, &b)` keeps both `a` and `b` borrowed while `r`
+is used. A `&self` method's result borrows from `self` alone, as the elision
+rule says. This is sound without new syntax, and it can reject a valid program
+whose result really borrows from one argument; an explicit lifetime
+(section 3.4) is the fix for that case.
+
 ## 3.4 Lifetimes
 
 M1 introduces explicit lifetime parameters only when elision fails:
