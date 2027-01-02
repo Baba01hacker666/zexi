@@ -2340,6 +2340,12 @@ func (c *checker) inferBinary(x *ast.BinExpr, expected *types.Type) *types.Type 
 			c.errAt(x, "E0308", "bitwise operators require integers, found `%s`", lt)
 		}
 		return lt
+	case token.KindPlusPct, token.KindMinusPct, token.KindStarPct:
+		// Wrapping arithmetic is modulo 2^N, which only integers have.
+		if !lt.Kind.IsInt() {
+			c.errAt(x, "E0308", "wrapping operators require integers, found `%s`", lt)
+		}
+		return lt
 	case token.KindPlus, token.KindMinus, token.KindStar, token.KindSlash:
 		if !lt.Kind.IsNumeric() {
 			c.errAt(x, "E0308", "arithmetic operators require numbers, found `%s`", lt)
@@ -2433,6 +2439,8 @@ func (c *checker) inferAssign(x *ast.AssignExpr) *types.Type {
 			}
 		case x.Op == token.KindPercentEq && !lt.Kind.IsInt():
 			c.errAt(x, "E0308", "`%%=` requires integers, found `%s`", lt)
+		case x.Op.IsWrapping() && !lt.Kind.IsInt():
+			c.errAt(x, "E0308", "wrapping operators require integers, found `%s`", lt)
 		case !lt.Kind.IsNumeric():
 			c.errAt(x, "E0308", "compound assignment requires a numeric type, found `%s`", lt)
 		}
@@ -6485,6 +6493,18 @@ func (c *checker) evalConstBinary(x *ast.BinExpr) (ConstVal, bool) {
 	}
 	a, b := l.Int, r.Int
 	var out int64
+	if base, ok := x.Op.WrappingBase(); ok {
+		// Modulo 2^64 here, which is the low bits of every narrower result.
+		switch base {
+		case token.KindPlus:
+			out = int64(uint64(a) + uint64(b))
+		case token.KindMinus:
+			out = int64(uint64(a) - uint64(b))
+		case token.KindStar:
+			out = int64(uint64(a) * uint64(b))
+		}
+		return ConstVal{Ty: types.I32T, Int: out, Uint: uint64(out), Untyped: l.Untyped && r.Untyped}, true
+	}
 	switch x.Op {
 	case token.KindPlus:
 		out = a + b
@@ -6670,7 +6690,7 @@ func (c *checker) compoundKindOK(op token.Kind, lhs *types.Type) bool {
 	case token.KindPlusEq:
 		return lhs.Kind.IsNumeric() || lhs.Kind == types.StringKind
 	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
-		token.KindCaretEq, token.KindPercentEq:
+		token.KindCaretEq, token.KindPercentEq, token.KindPlusPctEq, token.KindMinusPctEq, token.KindStarPctEq:
 		return lhs.Kind.IsInt()
 	default:
 		return lhs.Kind.IsNumeric()
@@ -6688,7 +6708,7 @@ func (c *checker) compoundOperandOK(op token.Kind, lhs, rhs *types.Type) bool {
 	}
 	switch op {
 	case token.KindShlEq, token.KindShrEq, token.KindAmpEq, token.KindPipeEq,
-		token.KindCaretEq, token.KindPercentEq:
+		token.KindCaretEq, token.KindPercentEq, token.KindPlusPctEq, token.KindMinusPctEq, token.KindStarPctEq:
 		return rhs.Kind.IsInt()
 	default:
 		// Mixed integer widths are allowed, as they always have been in

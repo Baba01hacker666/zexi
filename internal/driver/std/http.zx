@@ -59,6 +59,7 @@
 use net;
 use thread;
 use io;
+use time;
 
 // File helpers are declared by `net`, which owns the shared opt-in C shim.
 
@@ -582,6 +583,12 @@ impl Request {
         collect_query_into(&self.body, out);
     }
 
+    // supported_version reports whether the request line names HTTP/1.0 or
+    // HTTP/1.1. Anything else is answered with 505.
+    pub fn supported_version(&self) -> bool {
+        return self.version.as_str() == "HTTP/1.1" || self.version.as_str() == "HTTP/1.0";
+    }
+
     // wants_keep_alive reports whether the client asked to reuse the socket.
     pub fn wants_keep_alive(&self) -> bool {
         let cv = self.header("Connection");
@@ -673,6 +680,26 @@ impl Response {
         self.set_header("Set-Cookie", cookie.as_str());
     }
 
+    // set_cookie_opts sets a cookie with Path=/, an optional Max-Age (a
+    // negative max_age leaves it a session cookie; 0 expires it) and HttpOnly.
+    pub fn set_cookie_opts(&mut self, name: str, value: str, max_age: i64, http_only: bool) {
+        if contains_crlf(name) || contains_crlf(value) {
+            return;
+        }
+        let mut cookie = String::from(name);
+        cookie.push_byte(61); // '='
+        cookie.push_str(value);
+        cookie.push_str("; Path=/");
+        if max_age >= 0 {
+            cookie.push_str("; Max-Age=");
+            push_int(&mut cookie, max_age);
+        }
+        if http_only {
+            cookie.push_str("; HttpOnly");
+        }
+        self.set_header("Set-Cookie", cookie.as_str());
+    }
+
     // header returns the value of the named header (case-insensitive), or "".
     pub fn header(&self, name: str) -> String {
         return header_value(&self.headers, name);
@@ -698,6 +725,14 @@ impl Response {
 // --- server ----------------------------------------------------------------
 
 // reason_phrase returns the conventional reason phrase for a status code.
+// known_method reports whether a method token is defined by HTTP/1.1 (RFC 9110)
+// or is a registered method the router may be asked about.
+fn known_method(method: str) -> bool {
+    return method == "GET" || method == "HEAD" || method == "POST" || method == "PUT"
+        || method == "DELETE" || method == "OPTIONS" || method == "PATCH"
+        || method == "TRACE" || method == "CONNECT";
+}
+
 pub fn reason_phrase(status: i32) -> str {
     if status == 200 { return "OK"; }
     if status == 201 { return "Created"; }
@@ -718,11 +753,13 @@ pub fn reason_phrase(status: i32) -> str {
     if status == 405 { return "Method Not Allowed"; }
     if status == 409 { return "Conflict"; }
     if status == 413 { return "Payload Too Large"; }
+    if status == 418 { return "I'm a teapot"; }
     if status == 415 { return "Unsupported Media Type"; }
     if status == 422 { return "Unprocessable Entity"; }
     if status == 429 { return "Too Many Requests"; }
     if status == 500 { return "Internal Server Error"; }
     if status == 501 { return "Not Implemented"; }
+    if status == 505 { return "HTTP Version Not Supported"; }
     if status == 502 { return "Bad Gateway"; }
     if status == 503 { return "Service Unavailable"; }
     if status == 504 { return "Gateway Timeout"; }
@@ -758,7 +795,9 @@ pub fn response_head(r: &Response) -> String {
     out.push_str(r.content_type.as_str());
     out.push_str("\r\nContent-Length: ");
     push_int(&mut out, r.body.len() as i64);
-    out.push_str("\r\n");
+    out.push_str("\r\nDate: ");
+    out.push_str(time::format(time::now_s(), "%a, %d %b %Y %H:%M:%S GMT").as_str());
+    out.push_str("\r\nServer: zexi-http/0.1\r\n");
     out.push_str(r.headers.as_str());
     out.push_str("Connection: ");
     if r.keep_alive {
@@ -1626,6 +1665,11 @@ impl Router {
         if !req.valid() {
             return Response::empty(400);
         }
+        // A method the protocol does not define is 501, not 405: 405 means the
+        // method is known but this resource does not allow it.
+        if !known_method(req.method.as_str()) {
+            return Response::empty(501);
+        }
         let path = req.path_only();
         req.params = String::new();
 
@@ -1677,6 +1721,16 @@ impl Router {
             if best >= 0 {
                 let rest = path.substr(best_len, SUBSTR_ALL);
                 res = serve_page(self.roots[best as usize], rest.as_str());
+                matched = true;
+            }
+        }
+        if !matched && method.as_str() == "OPTIONS" {
+            // OPTIONS on a known path lists its methods without a handler.
+            let allow = self.allowed_methods(&path);
+            if allow.len() > 0 {
+                let mut r = Response::empty(204);
+                r.set_header("Allow", allow.as_str());
+                res = r;
                 matched = true;
             }
         }
@@ -1748,6 +1802,20 @@ impl Router {
             // then hold the connection open.
             let bad = Response::empty(400);
             send_response(c, &bad);
+            c.drain(DRAIN_MS);
+            return 0;
+        }
+        // A request line without an HTTP/x.y version is malformed (400); a
+        // version we do not speak is 505.
+        if !req.version.starts_with("HTTP/") || req.header("Content-Length").len() > 0 && req.content_length() < 0 {
+            let bad = Response::empty(400);
+            send_response(c, &bad);
+            c.drain(DRAIN_MS);
+            return 0;
+        }
+        if !req.supported_version() {
+            let unsupported = Response::empty(505);
+            send_response(c, &unsupported);
             c.drain(DRAIN_MS);
             return 0;
         }

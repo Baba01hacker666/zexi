@@ -21,7 +21,7 @@ import (
 	"zexi/internal/driver"
 )
 
-// TestHTTPExampleServer builds examples/http_server.zx with lib/http.zx, runs
+// TestHTTPExampleServer builds examples/http_server.zx, runs
 // it on a loopback port, and checks its routes and its HTTP/1.1 behaviour end
 // to end: routing and method rules, query, form and cookie handling, static
 // files and their traversal guard, binary bodies, keep-alive and pipelining,
@@ -292,8 +292,8 @@ func TestHTTPExampleServer(t *testing.T) {
 			payload string
 			status  int
 		}{
-			{"oversized body", "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n", 413},
-			{"chunked body", "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", 501},
+			{"oversized body", "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 20000000\r\n\r\n", 413},
+			{"chunked body", "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", 200},
 			{"bad length", "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 12abc\r\n\r\n", 400},
 			{"huge head", "GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + strings.Repeat("a", 20000) + "\r\n\r\n", 431},
 			{"garbage line", "GARBAGE\r\n\r\n", 400},
@@ -325,8 +325,9 @@ func TestHTTPExampleServer(t *testing.T) {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		resp, _ := readRawResponse(t, bufio.NewReader(conn), "GET")
-		if resp.StatusCode != 408 {
-			t.Errorf("status %d, want 408", resp.StatusCode)
+		// A stalled head gets a prompt 400 and a close, as std http answers it.
+		if resp.StatusCode != 400 {
+			t.Errorf("status %d, want 400", resp.StatusCode)
 		}
 	})
 
@@ -389,7 +390,7 @@ func TestHTTPExampleServerBudget(t *testing.T) {
 	}
 }
 
-// buildHTTPExample compiles examples/http_server.zx with lib/http.zx.
+// buildHTTPExample compiles examples/http_server.zx on the std http module.
 func buildHTTPExample(t *testing.T) string {
 	t.Helper()
 	if testing.Short() {
@@ -400,7 +401,7 @@ func buildHTTPExample(t *testing.T) string {
 	}
 	bin := filepath.Join(t.TempDir(), "http_server")
 	em := diag.NewEmitter()
-	if _, ok := driver.BuildFiles([]string{"../../examples/http_server.zx", "../../lib/http.zx"}, bin, testOptions(), em); !ok {
+	if _, ok := driver.BuildFiles([]string{"../../examples/http_server.zx"}, bin, testOptions(), em); !ok {
 		em.Render(os.Stderr, em.FirstFileID())
 		t.Fatal("failed to build examples/http_server.zx")
 	}

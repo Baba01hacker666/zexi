@@ -998,7 +998,7 @@ func (l *lowerer) binaryInto(x *ast.BinExpr, dest Place) error {
 	if err != nil {
 		return err
 	}
-	l.emit(&Assign{Place: dest, RV: &BinOp{Op: x.Op, L: lop, R: rop, Ty: l.ty(x)}, Sp: x.Sp})
+	l.emit(&Assign{Place: dest, RV: &BinOp{Op: mirBinOp(x.Op), L: lop, R: rop, Ty: l.ty(x)}, Sp: x.Sp})
 	return nil
 }
 
@@ -1160,7 +1160,21 @@ func (l *lowerer) assignInto(x *ast.AssignExpr) error {
 	return nil
 }
 
+// mirBinOp is the operator MIR computes for a source operator. MIR does not
+// check overflow, and integer results are stored at their declared width, so
+// a wrapping operator is the plain operator here: `a +% b` and `a + b` only
+// differ in the C backend, which checks `+` in debug builds.
+func mirBinOp(op token.Kind) token.Kind {
+	if base, ok := op.WrappingBase(); ok {
+		return base
+	}
+	return op
+}
+
 func compoundBase(op token.Kind) token.Kind {
+	if base, ok := op.WrappingBase(); ok {
+		return base
+	}
 	switch op {
 	case token.KindPlusEq:
 		return token.KindPlus

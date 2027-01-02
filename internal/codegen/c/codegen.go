@@ -2792,6 +2792,9 @@ func (g *gen) binValue(x *ast.BinExpr) string {
 	if x.Op == token.KindShl || x.Op == token.KindShr {
 		return g.shiftValue(x)
 	}
+	if base, ok := x.Op.WrappingBase(); ok {
+		return wrappingExpr(base, ctype(g.info.TypeOf(x)), g.value(x.L), g.value(x.R))
+	}
 	if g.checkedInt(x) {
 		return g.checkedBinOp(x)
 	}
@@ -5438,6 +5441,15 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 			})
 		}
 	}
+	if base, ok := x.Op.WrappingBase(); ok {
+		// `x +%= y`: the place is bound once through a pointer, as in the
+		// checked forms, and the right operand is narrowed to the place's type
+		// first. That is the same modulo 2^N, since the low bits are unchanged.
+		ct := ctype(g.info.TypeOf(x.Lhs))
+		p, b := g.tmpName(), g.tmpName()
+		return fmt.Sprintf("({ %s *%s = &(%s); %s %s = %s; *%s = %s; *%s; })",
+			ct, p, g.value(x.Lhs), ct, b, g.value(x.Rhs), p, wrappingExpr(base, ct, "*"+p, b), p)
+	}
 	if x.Op != token.KindEq {
 		if op, ok := compoundArithOp[x.Op]; ok && g.opts.DebugChecks {
 			if t := g.info.TypeOf(x.Lhs); t != nil && t.Kind.IsInt() {
@@ -5491,6 +5503,16 @@ func (g *gen) assignValue(x *ast.AssignExpr) string {
 }
 
 // --- types and literals ---------------------------------------------------
+
+// wrappingExpr computes `a base b` modulo 2^N in the C type ct. The operands
+// are widened to uint64_t, where the operation cannot trap and the low bits
+// are exactly the modular result, then narrowed to ct. That holds for every
+// width, and for signed types the conversion back is the two's-complement one
+// the wrapping operators promise.
+func wrappingExpr(base token.Kind, ct, a, b string) string {
+	sym := map[token.Kind]string{token.KindPlus: "+", token.KindMinus: "-", token.KindStar: "*"}[base]
+	return "((" + ct + ")((uint64_t)(" + a + ") " + sym + " (uint64_t)(" + b + ")))"
+}
 
 // compoundArithOp maps a compound assignment operator to the checked helper
 // that implements its arithmetic.

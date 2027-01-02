@@ -995,7 +995,10 @@ var infixPrec = map[token.Kind]int{
 	token.KindDotDotEq: 8,
 	token.KindPlus:     9,
 	token.KindMinus:    9,
+	token.KindPlusPct:  9,
+	token.KindMinusPct: 9,
 	token.KindStar:     10,
+	token.KindStarPct:  10,
 	token.KindSlash:    10,
 	token.KindPercent:  10,
 }
@@ -1004,7 +1007,8 @@ func isAssignOp(k token.Kind) bool {
 	switch k {
 	case token.KindEq, token.KindPlusEq, token.KindMinusEq, token.KindStarEq,
 		token.KindSlashEq, token.KindPercentEq, token.KindAmpEq, token.KindPipeEq,
-		token.KindCaretEq, token.KindShlEq, token.KindShrEq:
+		token.KindCaretEq, token.KindShlEq, token.KindShrEq,
+		token.KindPlusPctEq, token.KindMinusPctEq, token.KindStarPctEq:
 		return true
 	}
 	return false
