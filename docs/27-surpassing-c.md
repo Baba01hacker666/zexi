@@ -75,23 +75,35 @@ m.insert(...) }` pays two probes on a miss. Borrowing a value out of a map
 also still relies on the local borrow checker rather than lifetimes across
 calls (27.5, item 3).
 
-### Bounds checks with a partial elision rule
+### Bounds checks with a fact analyser
 
-The C backend proves a check away when the index is a local loop variable and
-the receiver's length is visible in the loop condition:
+The C backend's fact analyser (`internal/codegen/c/bounds_facts.go`) proves a
+check away when an index local is known to be in range at that point:
 
-- `for i in 0..hi` with a constant `hi` over a fixed array of at least `hi`
-  elements;
-- `for i in 0..s.len()` over a shared slice `s` (a `&[T]` binding, not an
-  owning `Vec`), as long as `s` is not reassigned in the body;
-- `while i < s.len()` (or `i < len(s)`) at the top of the body for a shared
-  slice or fixed array, until `i` or `s` is assigned or borrowed exclusively.
+- `for i in lo..hi` with a constant `lo >= 0` and a constant `hi`, over a fixed
+  array of at least `hi` elements;
+- `for i in lo..s.len()` with a constant `lo >= 0`, over a fixed array, a
+  shared slice `s`, a `&Vec` or an owned `Vec` local, while the body does not
+  write or resize `s`;
+- `while i < s.len()` (or `i < len(s)`) at the top of the body, and
+  `if i < n` / `if i < s.len()` in the then-block, including `&&` chains. The
+  index must be unsigned, since `i < n` alone does not rule out a negative one;
+- an owned or shared `Vec` local named by any of the above, indexed directly.
+
+A fact dies on the first write to its index or length local: assignment, a
+write through a deref or field, `&mut`, or a method other than `len` and
+`is_empty` on the receiver. Every loop kills the facts its body may invalidate
+before the body is emitted, so a write later in the body, seen again on the
+next iteration, re-arms the check. The loop variable is a copy of the C counter
+taken at the top of each iteration, so a write to it cannot carry over. A cast
+on the index is looked through only when the target type holds every index the
+fact allows. Closure bodies start with no facts.
 
 `zexic build --report-bounds` reports how many checks were elided and kept, so
 the proof is inspectable. That covers the idiomatic slice walk, including
-`bench/bounds` (`2 elided, 0 kept`), but not a nonzero lower bound, compound
-conditions, an owning `Vec` receiver, a slice reached through a field or a
-function call, or a range established by an earlier `if` guard.
+`bench/bounds` (`2 elided, 0 kept`). Still not covered: indexes derived from a
+proven range (`a[i + 1]`), a slice reached through a field or a function call,
+a `&mut Vec` receiver, and ranges from an `else` branch or an early return.
 
 C's own code reads `p[i]` with no check at all, so on any indexing-heavy loop
 outside those shapes the comparison is still C's cost plus a branch. The ways

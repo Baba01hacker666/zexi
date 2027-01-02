@@ -132,22 +132,10 @@ type gen struct {
 	// ret is the declared return type of the function being emitted, used to
 	// coerce a returned array borrow into a slice.
 	ret *types.Type
-	// boundsFacts are loop-variable ranges proven while their loop body is
-	// being emitted. A fact is dropped when the loop ends, and killed if the
-	// variable (or the slice whose length it was compared against) is
-	// assigned or borrowed exclusively inside the body.
+	// boundsFacts are the index ranges proven at the current point of
+	// emission (see bounds_facts.go). Each branch or loop body truncates the
+	// list back to its mark when it ends; a write to a fact's local kills it.
 	boundsFacts []boundsFact
-}
-
-// boundsFact records that loop variable `cvar` is in `[0, hi)` throughout the
-// current loop body. When `sliceC` is set, the body's exclusive bound is also
-// the length of that local slice, so indexing `sliceC` with the variable is in
-// range too.
-type boundsFact struct {
-	cvar   string
-	hi     int64
-	sliceC string
-	dead   bool
 }
 
 // pendingMove is an owned pattern binding whose move out of the scrutinee is
@@ -1642,10 +1630,14 @@ func (g *gen) discard(e ast.Expr) {
 }
 
 func (g *gen) ifStmt(x *ast.IfExpr) {
+	// A condition's guarantees hold only inside its own then-block.
+	mark := len(g.boundsFacts)
 	g.w.write("if (%s) {\n", g.value(x.Cond))
 	g.w.indent++
 	g.openDropFrame()
+	g.pushCondFacts(x.Cond)
 	g.blockStmts(x.Then, nil)
+	g.boundsFacts = g.boundsFacts[:mark]
 	g.closeDropFrame()
 	g.w.indent--
 	cur := x
@@ -1654,7 +1646,9 @@ func (g *gen) ifStmt(x *ast.IfExpr) {
 			g.w.write("} else if (%s) {\n", g.condValue(elif.Cond))
 			g.w.indent++
 			g.openDropFrame()
+			g.pushCondFacts(elif.Cond)
 			g.blockStmts(elif.Then, nil)
+			g.boundsFacts = g.boundsFacts[:mark]
 			g.closeDropFrame()
 			g.w.indent--
 			cur = elif
@@ -1677,6 +1671,9 @@ func (g *gen) ifStmt(x *ast.IfExpr) {
 }
 
 func (g *gen) loopStmt(x *ast.LoopExpr) string {
+	// Any local the loop may write invalidates the facts about it before the
+	// body is emitted: the body runs again after the write.
+	g.killWritten(writtenNames(x))
 	switch x.Kind {
 	case token.KindLoop:
 		res := g.loopResult(x)
@@ -1699,16 +1696,15 @@ func (g *gen) loopStmt(x *ast.LoopExpr) string {
 		g.openLoop(res)
 		g.w.line("while (%s) {", cond)
 		g.w.indent++
-		// A `while i < s.len()` condition proves `s[i]` in range at the top
-		// of the body; `until` negates it, so it proves nothing.
-		pushed := false
+		// A `while i < s.len()` condition holds at the top of the body, and
+		// is re-checked before every iteration. `until` negates it, so it
+		// proves nothing.
+		mark := len(g.boundsFacts)
 		if x.Kind == token.KindWhile {
-			pushed = g.pushWhileBoundsFact(x.Cond)
+			g.pushCondFacts(x.Cond)
 		}
 		g.blockStmts(x.Body, nil)
-		if pushed {
-			g.popBoundsFact()
-		}
+		g.boundsFacts = g.boundsFacts[:mark]
 		l := g.closeLoop()
 		g.endLoopBody(l)
 		g.w.indent--
@@ -1743,6 +1739,8 @@ func (g *gen) forStmt(x *ast.LoopExpr) string {
 	if !ok || (rng.Op != token.KindDotDot && rng.Op != token.KindDotDotEq) {
 		return g.forArray(x)
 	}
+	written := writtenNames(x)
+	g.killWritten(written)
 	lt := g.info.TypeOf(rng.L)
 	op := "<"
 	if rng.Op == token.KindDotDotEq {
@@ -1760,15 +1758,24 @@ func (g *gen) forStmt(x *ast.LoopExpr) string {
 	// name in this scope, so references to the outer variable inside a nested
 	// loop would resolve to a C name that is never declared.
 	name := g.bindLoopVar(x.Pat)
-	g.w.line("for (%s %s = %s; %s %s %s; %s++) {", ctype(lt), name, lo, name, op, hi, name)
+	// The C counter is a compiler temporary, and the user's variable is a copy
+	// taken at the top of each iteration. A write to the variable in the body
+	// therefore cannot carry into the next iteration, so the range holds at
+	// the top of every body.
+	ctr := g.tmpName()
+	g.w.line("for (%s %s = %s; %s %s %s; %s++) {", ctype(lt), ctr, lo, ctr, op, hi, ctr)
 	g.w.indent++
-	g.pushBoundsFact(rng, name)
+	g.w.line("%s %s = %s;", ctype(lt), name, ctr)
+	mark := len(g.boundsFacts)
+	if f, ok := g.rangeFact(rng, name, written); ok {
+		g.boundsFacts = append(g.boundsFacts, f)
+	}
 	res := g.loopResult(x)
 	g.openLoop(res)
 	g.blockStmts(x.Body, nil)
 	l := g.closeLoop()
 	g.endLoopBody(l)
-	g.popBoundsFact()
+	g.boundsFacts = g.boundsFacts[:mark]
 	g.w.indent--
 	g.w.line("}")
 	g.endLoopBreak(l)
@@ -2081,7 +2088,11 @@ func (g *gen) lambdaParamDecls(cl *sema.Closure) string {
 func (g *gen) lambdaBody(l *ast.LambdaExpr, cl *sema.Closure) {
 	savedRet := g.ret
 	g.ret = cl.Ret
-	defer func() { g.ret = savedRet }()
+	// A closure body may run after the enclosing code has changed a local, so
+	// no fact from outside it holds inside.
+	savedFacts := g.boundsFacts
+	g.boundsFacts = nil
+	defer func() { g.ret = savedRet; g.boundsFacts = savedFacts }()
 	g.counts = map[string]int{}
 	g.pushScope()
 	g.openDropFrame()
@@ -2352,7 +2363,7 @@ func (g *gen) value(e ast.Expr) string {
 			if x.Mut {
 				// An exclusive borrow can write the local, so any proven range
 				// for it (or for the slice it names) no longer holds.
-				g.killBoundsFact(x.X)
+				g.killWrite(x.X)
 			}
 			if t := g.info.TypeOf(x); t != nil && t.Kind == types.Ref && isSliceLike(t) {
 				return g.value(x.X)
@@ -3547,6 +3558,11 @@ func (g *gen) fieldValue(x *ast.FieldExpr) string {
 // methodCallValue emits a resolved method call, passing the receiver by value
 // or by address according to the method's `self` parameter.
 func (g *gen) methodCallValue(x *ast.MethodCallExpr) string {
+	// A method may resize its receiver (`v.push`), so a length fact about it
+	// dies here, unless the method only reads the length.
+	if !readOnlyMethod(x.Name) {
+		g.killWrite(x.Recv)
+	}
 	// Builtin `Option`/`Result` methods: the tag tests compare the discriminant,
 	// the extractors are the `match` sema desugared them to.
 	if variant, ok := g.info.PreludeTag[x]; ok {
@@ -3998,14 +4014,24 @@ func (g *gen) indexValue(x *ast.IndexExpr) string {
 		return "(" + recv + ")->e[zx_bounds(" + idx + ", " + strconv.FormatInt(rt.Elem.Len, 10) + ")]"
 	}
 	if base := types.Deref(rt); base != nil && base.Kind == types.VecKind {
-		g.noteBounds(false)
 		vec := g.derefReceiver(recv, x.Recv)
 		if rt.NeedsDrop() && !ast.IsPlace(x.Recv) {
 			// An owning Vec temporary: same as the array case above.
+			g.noteBounds(false)
 			return g.ownedIndexTemp(rt, base.Elem, vec, func(tm string) string {
 				return tm + ".ptr[zx_bounds((int64_t)(" + idx + "), (int64_t)" + tm + ".len)]"
 			})
 		}
+		// A Vec local can be named by a length fact (`if i < v.len()`).
+		local := ""
+		if id, ok := x.Recv.(*ast.IdentExpr); ok {
+			local, _ = g.lookupLocal(id.Name)
+		}
+		if g.indexInRange(x.Index, rt, local) {
+			g.noteBounds(true)
+			return "(" + vec + ").ptr[" + idx + "]"
+		}
+		g.noteBounds(false)
 		return vecIndex("("+vec+")", idx)
 	}
 	if isSliceLike(rt) {
@@ -4038,177 +4064,6 @@ func (g *gen) noteBounds(elided bool) {
 		g.opts.Bounds.Elided++
 	} else {
 		g.opts.Bounds.Checked++
-	}
-}
-
-// indexInRange reports whether `idx` is a loop variable whose proven range
-// covers the fixed array (recvLen > 0) or the shared slice whose C expression
-// is recvC. `idx` may be wrapped in integer casts (`i as usize`).
-func (g *gen) indexInRange(idx ast.Expr, recvTy *types.Type, recvC string) bool {
-	base := idx
-	for {
-		c, ok := base.(*ast.CastExpr)
-		if !ok {
-			break
-		}
-		base = c.X
-	}
-	id, ok := base.(*ast.IdentExpr)
-	if !ok {
-		return false
-	}
-	cvar, ok := g.lookupLocal(id.Name)
-	if !ok {
-		return false
-	}
-	for i := len(g.boundsFacts) - 1; i >= 0; i-- {
-		f := &g.boundsFacts[i]
-		if f.dead || f.cvar != cvar || (f.hi <= 0 && f.sliceC == "") {
-			continue
-		}
-		switch {
-		case recvTy != nil && recvTy.Kind == types.Array:
-			// A slice-length fact says nothing about this array (the slice
-			// may view a different object), so only a constant range counts.
-			if f.hi > 0 {
-				return f.hi <= recvTy.Len
-			}
-		case recvTy != nil && (recvTy.Kind == types.Ref || recvTy.Kind == types.Ptr) && recvTy.Elem != nil && recvTy.Elem.Kind == types.Array:
-			if f.hi > 0 {
-				return f.hi <= recvTy.Elem.Len
-			}
-		case recvC != "" && f.sliceC != "" && f.sliceC == recvC:
-			return true
-		}
-	}
-	return false
-}
-
-// pushBoundsFact records the range proven by a `for i in lo..hi` loop. Only
-// `lo == 0` is used: a nonzero lower bound would need the index check to stay
-// (the fact is about the upper bound alone).
-func (g *gen) pushBoundsFact(rng *ast.BinExpr, cvar string) {
-	if v, ok := g.constInt(rng.L); !ok || v != 0 {
-		return
-	}
-	f := boundsFact{cvar: cvar}
-	if rng.Op == token.KindDotDotEq {
-		v, ok := g.constInt(rng.R)
-		if !ok || v == maxInt64 {
-			return
-		}
-		f.hi = v + 1
-	} else if v, ok := g.constInt(rng.R); ok {
-		f.hi = v
-	} else if recv, ok := sliceLenArg(rng.R); ok {
-		// `for i in 0..s.len()` over a shared slice `s`: the bound is the
-		// runtime length, so only the same local place can use it, and only
-		// while it is not reassigned (assignValue kills the fact).
-		id, ok := recv.(*ast.IdentExpr)
-		if !ok {
-			return
-		}
-		t := g.info.TypeOf(recv)
-		if t == nil {
-			return
-		}
-		shared := t.Kind == types.Slice ||
-			(t.Kind == types.Ref && !t.Mut && t.Elem != nil && t.Elem.Kind == types.Slice)
-		if !shared {
-			return
-		}
-		c, ok := g.lookupLocal(id.Name)
-		if !ok {
-			return
-		}
-		f.sliceC = c
-	} else {
-		return
-	}
-	if f.hi == 0 && f.sliceC == "" {
-		return
-	}
-	g.boundsFacts = append(g.boundsFacts, f)
-}
-
-func (g *gen) popBoundsFact() {
-	if n := len(g.boundsFacts); n > 0 {
-		g.boundsFacts = g.boundsFacts[:n-1]
-	}
-}
-
-// pushWhileBoundsFact records the range proven by a `while i < s.len()`
-// condition: at the top of the body `i` is below the length of `s`, so `s[i]`
-// needs no check. It reports whether a fact was pushed, so the caller pops
-// only then. The fact dies on the first assignment to `i` or `s`
-// (killBoundsFact), which is exactly where the condition stops guaranteeing
-// it until the next iteration re-checks it. `s` may be a shared slice (the
-// bound is its runtime length) or a fixed array (the bound is its size).
-func (g *gen) pushWhileBoundsFact(cond ast.Expr) bool {
-	bin, ok := cond.(*ast.BinExpr)
-	if !ok || bin.Op != token.KindLt {
-		return false
-	}
-	id, ok := bin.L.(*ast.IdentExpr)
-	if !ok {
-		return false
-	}
-	recv, ok := sliceLenArg(bin.R)
-	if !ok {
-		return false
-	}
-	rid, ok := recv.(*ast.IdentExpr)
-	if !ok {
-		return false
-	}
-	t := g.info.TypeOf(recv)
-	if t == nil {
-		return false
-	}
-	cvar, ok := g.lookupLocal(id.Name)
-	if !ok {
-		return false
-	}
-	switch {
-	case t.Kind == types.Slice ||
-		(t.Kind == types.Ref && !t.Mut && t.Elem != nil && t.Elem.Kind == types.Slice):
-		// A shared slice: the bound is its runtime length, so only the same
-		// local place can use the fact (sliceC), and only while it is not
-		// reassigned (killBoundsFact).
-		c, ok := g.lookupLocal(rid.Name)
-		if !ok {
-			return false
-		}
-		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, sliceC: c})
-		return true
-	case t.Kind == types.Array:
-		// A fixed array: the bound is its compile-time size.
-		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Len})
-		return true
-	case t.Kind == types.Ref && t.Elem != nil && t.Elem.Kind == types.Array:
-		g.boundsFacts = append(g.boundsFacts, boundsFact{cvar: cvar, hi: t.Elem.Len})
-		return true
-	}
-	return false
-}
-
-// killBoundsFact invalidates any fact that mentions `lhs` after it is assigned
-// (or borrowed exclusively), so a reassigned loop variable or slice never
-// keeps a stale range.
-func (g *gen) killBoundsFact(lhs ast.Expr) {
-	id, ok := lhs.(*ast.IdentExpr)
-	if !ok {
-		return
-	}
-	c, ok := g.lookupLocal(id.Name)
-	if !ok {
-		return
-	}
-	for i := range g.boundsFacts {
-		f := &g.boundsFacts[i]
-		if f.cvar == c || (f.sliceC != "" && f.sliceC == c) {
-			f.dead = true
-		}
 	}
 }
 
@@ -5531,7 +5386,7 @@ func mayBorrow(t *types.Type, _ map[any]bool) bool {
 func (g *gen) assignValue(x *ast.AssignExpr) string {
 	// A loop variable (or the slice whose length bounded the loop) that is
 	// written anywhere in the body invalidates the range proven at the top.
-	g.killBoundsFact(x.Lhs)
+	g.killWrite(x.Lhs)
 	if x.Op == token.KindPlusEq {
 		if lt := g.info.TypeOf(x.Lhs); lt != nil && lt.Kind == types.StringKind {
 			lhs := g.value(x.Lhs)

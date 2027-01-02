@@ -139,15 +139,18 @@ automatically. Lifetimes are erased before codegen.
 
 - `[T]` is `(ptr, len)`; indexing `xs[i]` **bounds-checks** and panics on
   failure.
-- Checks are **elided** when the compiler proves `i < len`. The current C
-  backend proves a conservative subset: a `for i in 0..hi` loop (with a
-  constant `hi`, or `hi` being the length of a shared slice `s` in the same
-  scope) indexing a fixed array of at least `hi` elements, or that same `s`.
-  The fact is dropped if the loop variable or the slice is assigned or
-  borrowed exclusively inside the body, so a reassignment re-checks. `zexic
-  build|run|emit --report-bounds` prints how many checks were elided and how
-  many stayed. Elision is an optimization; soundness never depends on it — an
-  unprovable index still panics.
+- Checks are **elided** when the compiler proves `i < len`. The C backend's
+  fact analyser (`internal/codegen/c/bounds_facts.go`) proves a conservative
+  subset: a loop variable in `[lo, hi)` with a constant `lo >= 0`, from a
+  `for` range (`hi` constant, or the length of a local slice, `Vec` or array)
+  or from a guard (`while`/`if` on `i < len`, or an unsigned `i < n`, including
+  `&&` chains), indexing a local whose length covers it. A write to the index or
+  the length local (assignment, deref write, `&mut`, or a mutating method)
+  drops the fact, and each loop drops the facts its body may invalidate before
+  the body is emitted, so a later write re-arms the check on the next
+  iteration. `zexic build|run|emit --report-bounds` prints how many checks were
+  elided and how many stayed. Elision is an optimization; soundness never
+  depends on it — an unprovable index still panics.
 - **`zx_bounds` is the whole cost of hand-written sort.** `bench/sort` (a
   quicksort over a 400 000-element array, every access checked) runs in 151 ms
   against plain C's 132 ms. Replacing `zx_bounds` with an identity function in
