@@ -2546,3 +2546,37 @@ fn main() {
 		}
 	}
 }
+
+// TestInferredReturnTypes covers functions written without `->`: the return
+// type is the tail's type, callers may come first, and recursion needs `->`
+// unless the function returns `()`.
+func TestInferredReturnTypes(t *testing.T) {
+	accepted := []struct{ name, src string }{
+		{"tail-type", "fn square(n: i64) { n * n }\nfn main() -> i32 { let x: i64 = square(3); 0 }"},
+		{"caller-first", "fn main() -> i32 { let x: i64 = twice(2); 0 }\nfn twice(n: i64) { n * 2 }"},
+		{"unit-when-no-tail", "fn show(n: i64) { println(n) }\nfn main() -> i32 { show(1); 0 }"},
+		{"unit-recursion", "fn walk(n: i64) { if n > 0 { walk(n - 1) } }\nfn main() -> i32 { walk(2); 0 }"},
+		{"chain", "fn a() { b() + 1 }\nfn b() { 41 }\nfn main() -> i32 { let x: i32 = a(); 0 }"},
+	}
+	for _, tc := range accepted {
+		t.Run(tc.name, func(t *testing.T) {
+			if ok, codes := check(t, tc.src); !ok {
+				t.Fatalf("expected success, got %v", codes)
+			}
+		})
+	}
+	rejected := []struct{ name, src, code string }{
+		{"value-recursion", "fn fact(n: i64) { if n < 2 { 1 } else { n * fact(n - 1) } }\nfn main() -> i32 { let _ = fact(3); 0 }", "E0308"},
+		{"mutual-recursion", "fn ping(n: i64) { if n > 0 { pong(n - 1) } else { 0 } }\nfn pong(n: i64) { ping(n) }\nfn main() -> i32 { let _ = ping(3); 0 }", "E0308"},
+		{"return-value-without-arrow", "fn f(n: i64) { return n + 1; }\nfn main() -> i32 { let _ = f(3); 0 }", "E0308"},
+		{"bare-return-in-value-fn", "fn f(n: i64) { if n > 0 { return; } n + 1 }\nfn main() -> i32 { let _ = f(3); 0 }", "E0308"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, codes := check(t, tc.src)
+			if ok || !has(codes, tc.code) {
+				t.Fatalf("expected %s, got %v", tc.code, codes)
+			}
+		})
+	}
+}

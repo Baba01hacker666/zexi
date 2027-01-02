@@ -20,7 +20,7 @@ A directory is a project: `zexic` looks for `main.zx`, then `src/main.zx`.
 - Semicolons are optional. A newline ends a statement.
 - Interpolate with `f"...{name} has {n + 1} bytes"`. Any expression works in a hole.
 - Default and named arguments: `fn area(w: i64, h: i64 = 10) -> i64`, called as `area(5, h = 3)`.
-- A function with no return type returns `()`. The last expression is the result, so `return` is optional.
+- The return type can be omitted: it is the type of the last expression (`fn square(n: i64) { n * n }` returns `i64`). Write `-> T` when you use `return` with a value, or when the function calls itself.
 - `println` takes any printable arguments and separates them with spaces.
 - `?` returns early on `Err`: `let n = parse(s)?;`.
 - Dotted imports: `import http.server;`, then `server::Router`. Use `use name;` for a file or std module.

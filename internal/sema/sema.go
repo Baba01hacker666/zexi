@@ -47,10 +47,14 @@ type Fn struct {
 	ParamNames []string
 	Defaults   []ast.Expr
 	Ret        *types.Type
-	Self       *SelfParam
-	Recv       *types.Type // receiver type for methods (struct or enum), else nil
-	Extern     bool
-	ABI        string
+	// InferRet marks a non-generic function written without `->`: its return
+	// type is the type of its body's tail, found by checkBodies before any
+	// caller is checked (see inferReturnTypes).
+	InferRet bool
+	Self     *SelfParam
+	Recv     *types.Type // receiver type for methods (struct or enum), else nil
+	Extern   bool
+	ABI      string
 	// Variadic marks an `extern "C"` declaration whose parameter list ends
 	// with `...`: the fixed parameters are checked as usual, and any
 	// further arguments are passed through with C's default argument
@@ -299,6 +303,13 @@ type checker struct {
 	// inferredMut marks `let` bindings written without `mut` that the rest of
 	// their block mutates; they are treated as mutable (optional `mut`).
 	inferredMut map[*ast.LetStmt]bool
+	// bodyDone records functions whose bodies inferReturnTypes already checked.
+	bodyDone map[*Fn]bool
+	// bareReturn is set when the body being inferred contains `return;`.
+	bareReturn bool
+	// waitingUnit[g] lists the functions whose bodies called g while g's
+	// return type was unknown, so they assumed g returns `()`.
+	waitingUnit map[*Fn][]*Fn
 	typeEnv     map[string]*types.Type // in-scope type parameters (name -> type)
 	cur         *Fn
 	loopDepth   int
@@ -896,6 +907,7 @@ func (c *checker) collectImpl(d *ast.ImplBlock) {
 			}
 			c.info.Methods[name][m.Name] = fn
 			if !fn.Generic {
+				markInferRet(fn)
 				c.info.FnOrder = append(c.info.FnOrder, fn)
 			}
 		}
@@ -1074,6 +1086,7 @@ func (c *checker) collectFn(d *ast.FnDecl, extern bool, abi string) {
 	}
 	c.info.Fns[d.Name] = fn
 	if !fn.Generic {
+		markInferRet(fn)
 		c.info.FnOrder = append(c.info.FnOrder, fn)
 	}
 }
@@ -1359,50 +1372,178 @@ func (c *checker) checkCBody(fn *Fn, cb *ast.CBodyExpr) {
 }
 
 func (c *checker) checkBodies() {
+	c.inferReturnTypes()
 	// A worklist: instantiating a generic call appends the concrete function to
 	// FnOrder, and it must be checked in turn. `len` is re-evaluated on every
 	// iteration on purpose, so the bound must not be hoisted (intrange would
 	// range over a snapshot of the original length).
 	for i := 0; i < len(c.info.FnOrder); i++ { //nolint:intrange // FnOrder grows during the loop
 		fn := c.info.FnOrder[i]
-		if fn.Decl.Body == nil {
+		if fn.Decl.Body == nil || c.bodyDone[fn] {
 			continue
 		}
-		c.cur = fn
-		c.scope = c.scope[:0]
-		c.pushScope()
-		for i, p := range fn.Decl.Params {
-			if i >= len(fn.Params) {
-				break
-			}
-			c.declare(p.Name, fn.Params[i])
+		c.checkFnBody(fn)
+	}
+}
+
+// checkFnBody type-checks one function body against its signature and returns
+// the type of the body block.
+func (c *checker) checkFnBody(fn *Fn) *types.Type {
+	var bt *types.Type
+	c.cur = fn
+	c.scope = c.scope[:0]
+	c.pushScope()
+	for i, p := range fn.Decl.Params {
+		if i >= len(fn.Params) {
+			break
 		}
-		if fn.Self != nil && fn.Self.ByRef && !fn.Self.Mut {
-			// `&self` methods may not mutate the receiver.
-			c.markMut("self", false)
+		c.declare(p.Name, fn.Params[i])
+	}
+	if fn.Self != nil && fn.Self.ByRef && !fn.Self.Mut {
+		// `&self` methods may not mutate the receiver.
+		c.markMut("self", false)
+	}
+	var want *types.Type
+	if fn.Ret.Kind != types.Unit {
+		want = fn.Ret
+	}
+	c.cbodyOK = cbodyOf(fn.Decl.Body)
+	c.withBindings(fn.Bindings, func() {
+		bt = c.checkBlockWith(fn.Decl.Body, want)
+		if cb := cbodyOf(fn.Decl.Body); cb != nil && c.info.Types[cb] != nil && c.info.Types[cb].Kind != types.Invalid {
+			c.checkCBody(fn, cb)
 		}
-		var want *types.Type
+		c.cbodyOK = nil
 		if fn.Ret.Kind != types.Unit {
-			want = fn.Ret
-		}
-		c.cbodyOK = cbodyOf(fn.Decl.Body)
-		c.withBindings(fn.Bindings, func() {
-			bt := c.checkBlockWith(fn.Decl.Body, want)
-			if cb := cbodyOf(fn.Decl.Body); cb != nil && c.info.Types[cb] != nil && c.info.Types[cb].Kind != types.Invalid {
-				c.checkCBody(fn, cb)
-			}
-			c.cbodyOK = nil
-			if fn.Ret.Kind != types.Unit {
-				// An invalid body type has already been diagnosed; don't pile on.
-				if !c.exprAlwaysReturns(fn.Decl.Body) && bt.Kind != types.Never && bt.Kind != types.Invalid {
-					if !c.assignable(fn.Ret, bt) {
-						c.errf(fn.Decl.Body.Sp, "E0308", "function `%s` returns `%s` but its body has type `%s`", fn.Name, fn.Ret, bt)
-					}
+			// An invalid body type has already been diagnosed; don't pile on.
+			if !c.exprAlwaysReturns(fn.Decl.Body) && bt.Kind != types.Never && bt.Kind != types.Invalid {
+				if !c.assignable(fn.Ret, bt) {
+					c.errf(fn.Decl.Body.Sp, "E0308", "function `%s` returns `%s` but its body has type `%s`", fn.Name, fn.Ret, bt)
 				}
 			}
-		})
-		c.popScope()
+		}
+	})
+	c.popScope()
+	return bt
+}
+
+// markInferRet flags a non-generic function that has a body but no `->`.
+// `main` keeps its established rule (no annotation means `()`).
+func markInferRet(fn *Fn) {
+	fn.InferRet = fn.Decl.Ret == nil && fn.Decl.Body != nil && !fn.Extern && fn.QualName != "main"
+}
+
+// inferReturnTypes checks the bodies of every InferRet function, callees
+// before callers, so that each caller sees the inferred type. A cycle among
+// inferred functions cannot be ordered, so it is an error: one of them needs
+// an explicit `->`.
+func (c *checker) inferReturnTypes() {
+	c.bodyDone = map[*Fn]bool{}
+	c.waitingUnit = map[*Fn][]*Fn{}
+	var todo []*Fn
+	byName := map[string][]*Fn{}
+	for _, fn := range c.info.FnOrder {
+		if fn.InferRet && fn.Decl.Body != nil {
+			todo = append(todo, fn)
+			byName[fn.Name] = append(byName[fn.Name], fn)
+		}
 	}
+	// Name matching only orders the work: `x.push()` may be any `push`, so a
+	// name cycle is not yet an error. inferBody reports a real cycle from the
+	// calls that type checking resolved (see recursiveCallee).
+	state := map[*Fn]int{}
+	var visit func(fn *Fn)
+	visit = func(fn *Fn) {
+		if state[fn] != 0 {
+			return
+		}
+		state[fn] = 1
+		for name := range calledNames(fn.Decl.Body) {
+			for _, callee := range byName[name] {
+				visit(callee)
+			}
+		}
+		c.inferBody(fn)
+		state[fn] = 2
+	}
+	for _, fn := range todo {
+		visit(fn)
+	}
+}
+
+// inferBody checks an InferRet function's body and records its return type:
+// the type of the tail expression, or `()` when the body has no value.
+func (c *checker) inferBody(fn *Fn) {
+	c.bareReturn = false
+	bt := c.checkFnBody(fn)
+	ret := types.UnitT
+	switch {
+	case bt == nil, bt.Kind == types.Never, bt.Kind == types.Unit:
+	case bt.Kind == types.Invalid:
+		ret = types.InvalidT
+	default:
+		ret = bt
+	}
+	if c.bareReturn && ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		c.errf(fn.Decl.Sp, "E0308", "`%s` returns `%s`, so its `return` needs a value: write `-> %s`", fn.Name, ret, ret)
+	}
+	// A call to a function whose type is still unknown was checked as `()`.
+	// That is consistent only if the final type is `()` too, so the assumption
+	// is recorded and checked when the callee is known.
+	selfCall := false
+	for _, g := range c.unknownCallees(fn) {
+		if g == fn {
+			selfCall = true
+			continue
+		}
+		c.waitingUnit[g] = append(c.waitingUnit[g], fn)
+	}
+	if selfCall && ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		c.errf(fn.Decl.Sp, "E0282", "recursive function `%s` needs an explicit return type: write `-> T`", fn.Name)
+		ret = types.InvalidT
+	}
+	fn.Ret = ret
+	c.bodyDone[fn] = true
+	if ret.Kind != types.Unit && ret.Kind != types.Invalid {
+		for _, f := range c.waitingUnit[fn] {
+			c.errf(f.Decl.Sp, "E0282", "`%s` calls `%s` before its return type was known, so it assumed `()`: write `-> %s` on `%s`", f.Name, fn.Name, ret, fn.Name)
+		}
+	}
+}
+
+// unknownCallees returns the functions fn's body calls whose return type is
+// still being inferred, fn itself included.
+func (c *checker) unknownCallees(fn *Fn) []*Fn {
+	var out []*Fn
+	seen := map[*Fn]bool{}
+	ast.Walk(fn.Decl.Body, func(e ast.Expr) {
+		target := c.info.Resolved[e]
+		if target != nil && target.InferRet && !c.bodyDone[target] && !seen[target] {
+			seen[target] = true
+			out = append(out, target)
+		}
+	})
+	return out
+}
+
+// calledNames collects the identifiers a body refers to: callees, methods
+// called, and names used as values. Over-approximating is safe here: it can
+// only add ordering edges.
+func calledNames(body *ast.Block) map[string]bool {
+	names := map[string]bool{}
+	ast.Walk(body, func(e ast.Expr) {
+		switch x := e.(type) {
+		case *ast.IdentExpr:
+			names[x.Name] = true
+		case *ast.PathExpr:
+			if n := len(x.Segments); n > 0 {
+				names[x.Segments[n-1]] = true
+			}
+		case *ast.MethodCallExpr:
+			names[x.Name] = true
+		}
+	})
+	return names
 }
 
 // exprAlwaysReturns reports whether evaluating e diverges via `return`.
@@ -5755,6 +5896,15 @@ func (c *checker) returnType() *types.Type {
 func (c *checker) inferJump(x *ast.JumpExpr) *types.Type {
 	switch x.Kind {
 	case token.KindReturn:
+		if c.cur != nil && c.cur.InferRet && len(c.lambdas) == 0 {
+			if x.Val != nil {
+				c.checkExpr(x.Val, nil)
+				c.errf(x.Sp, "E0308", "this function has no `-> T`, so `return` cannot take a value; write the return type")
+			} else {
+				c.bareReturn = true
+			}
+			return types.NeverT
+		}
 		if c.returnType() == nil {
 			return types.NeverT
 		}

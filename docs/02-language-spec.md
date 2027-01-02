@@ -315,8 +315,12 @@ type is an error (`E0599`/`E0308`), never a silently wrong answer. A unit payloa
 ## 2.4 Type system rules
 
 - **Static, strong, nominal** for structs/enums; `dyn Trait` is structural.
-- **Inference:** bidirectional (like Rust). Only *local* inference; function
-  signatures are always explicit. Un-annotated integer literals default `i32`,
+- **Inference:** bidirectional (like Rust). A function's parameter types are
+  always written. Its return type may be omitted when the function is not
+  generic and is not `main`: the return type is then the type of the body's
+  tail expression, or `()` when there is none (see "Return types" below). A
+  function that calls itself, directly or through others, must write `-> T`
+  (E0282). Un-annotated integer literals default `i32`,
   but wherever the expected type is known — a `let` annotation, a function's
   return type, an `if`/`match` branch in such a position, a call argument — an
   integer literal adopts it (`fn f() -> i64 { 5 }` and
@@ -458,8 +462,16 @@ only trailing parameters may have them, and the default must be a constant
 expression. Calls may omit defaulted arguments and may pass any argument
 **by name** (`area(h = 4, w = 2)`), in any order, for functions and methods;
 an unknown name (E0061), a duplicated argument (E0062), or a missing
-required argument (E0061) is an error. A function whose return type is
-omitted returns `()`. An interpolated string `f"...{expr}..."` evaluates to
+required argument (E0061) is an error.
+
+**Return types.** Write `-> T` for any function that uses `return` with a
+value. Without `->`, a function's return type is the type of its tail
+expression (`fn square(n: i64) { n * n }` returns `i64`). A body with no tail
+returns `()`, and so does `main` when it has no `->`. Inside a function without
+`->`, `return value` is E0308, and a bare `return;` is allowed only when the
+tail is `()`. Generic functions keep the rule that an omitted return type means
+`()`. Callers are checked after the callee's type is known, so declaration
+order does not matter. An interpolated string `f"...{expr}..."` evaluates to
 an owning `String`; interpolated values are borrowed (never moved) and must
 be printable (numbers, `bool`, `char`, `str`, `String`). A hole holds a full
 expression, so it may contain its own string or char literal, its own braces,
